@@ -35,7 +35,85 @@ impl std::error::Error for ImageError {}
 pub fn decode(data: &[u8]) -> Result<Image, ImageError> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") { return decode_png(data); }
     if data.starts_with(b"BM") { return decode_bmp(data); }
+    if data.starts_with(&[0xff, 0xd8]) { return decode_jpeg(data); }
+    if data.starts_with(b"GIF8") { return decode_gif(data); }
+    if data.len() > 16 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" { return decode_webp(data); }
     Err(ImageError::Unsupported("unknown image format".into()))
+}
+
+pub fn decode_jpeg(data: &[u8]) -> Result<Image, ImageError> {
+    use std::io::Cursor;
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(data));
+    decoder.read_info().map_err(|e| ImageError::Parse(format!("JPEG header: {e}")))?;
+    let info = decoder.info().ok_or_else(|| ImageError::Parse("JPEG info missing".into()))?;
+    let raw = decoder.decode().map_err(|e| ImageError::Parse(format!("JPEG decode: {e}")))?;
+    let mut img = Image::new(info.width as usize, info.height as usize);
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            for i in 0..info.width as usize * info.height as usize {
+                let p = i * 3;
+                img.data[i * 4..i * 4 + 4].copy_from_slice(&[raw[p], raw[p + 1], raw[p + 2], 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            for i in 0..info.width as usize * info.height as usize {
+                let g = raw[i];
+                img.data[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::L16 => {
+            for i in 0..info.width as usize * info.height as usize {
+                let g = raw[i * 2 + 1];
+                img.data[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            for i in 0..info.width as usize * info.height as usize {
+                let p = i * 4;
+                let r = (255u16.saturating_sub(raw[p] as u16) * 255u16.saturating_sub(raw[p + 3] as u16) / 255) as u8;
+                let g = (255u16.saturating_sub(raw[p + 1] as u16) * 255u16.saturating_sub(raw[p + 3] as u16) / 255) as u8;
+                let b = (255u16.saturating_sub(raw[p + 2] as u16) * 255u16.saturating_sub(raw[p + 3] as u16) / 255) as u8;
+                img.data[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+    }
+    Ok(img)
+}
+
+pub fn decode_gif(data: &[u8]) -> Result<Image, ImageError> {
+    use std::io::Cursor;
+    let mut opts = gif::DecodeOptions::new();
+    opts.set_color_output(gif::ColorOutput::RGBA);
+    let mut decoder = opts.read_info(Cursor::new(data)).map_err(|e| ImageError::Parse(format!("GIF info: {e}")))?;
+    let mut img = Image::new(decoder.width() as usize, decoder.height() as usize);
+    while let Some(frame) = decoder.read_next_frame().map_err(|e| ImageError::Parse(format!("GIF frame: {e}")))? {
+        for y in 0..frame.height as usize {
+            for x in 0..frame.width as usize {
+                let src = (y * frame.width as usize + x) * 4;
+                let px = [frame.buffer[src], frame.buffer[src + 1], frame.buffer[src + 2], frame.buffer[src + 3]];
+                if px[3] != 0 {
+                    img.blend(frame.left as usize + x, frame.top as usize + y, px);
+                }
+            }
+        }
+    }
+    Ok(img)
+}
+
+pub fn decode_webp(data: &[u8]) -> Result<Image, ImageError> {
+    let decoder = webp::Decoder::new(data);
+    let decoded = decoder.decode().ok_or_else(|| ImageError::Parse("WebP decode failed".into()))?;
+    let has_alpha = webp::BitstreamFeatures::new(data).map(|f| f.has_alpha()).unwrap_or(false);
+    let bytes: &[u8] = &decoded;
+    let mut img = Image::new(decoded.width() as usize, decoded.height() as usize);
+    if has_alpha {
+        img.data.copy_from_slice(bytes);
+    } else {
+        for (i, px) in bytes.chunks_exact(3).enumerate() {
+            img.data[i * 4..i * 4 + 4].copy_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+    }
+    Ok(img)
 }
 
 fn be32(b: &[u8]) -> usize { u32::from_be_bytes(b.try_into().unwrap()) as usize }

@@ -187,7 +187,9 @@ impl Huffman {
             code = (code + counts[bits - 1] as u32) << 1;
             next_code[bits] = code as u16;
         }
-        let mut symbols = vec![0u16; lengths.len()];
+        // Canonical codes are indexed by code value, which may be much larger
+        // than the number of symbols when lengths are sparse.
+        let mut symbols = vec![0u16; 1 << 15];
         for (sym, &l) in lengths.iter().enumerate() {
             if l > 0 {
                 symbols[next_code[l as usize] as usize] = sym as u16;

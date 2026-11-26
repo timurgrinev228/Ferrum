@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 ferrum-compress.workspace = true
+gif = "0.14.2"
+jpeg-decoder = "0.3.2"
+webp = "0.3.1"

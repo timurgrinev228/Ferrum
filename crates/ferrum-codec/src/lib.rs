@@ -13,6 +13,14 @@ impl std::error::Error for CodecError {}
 pub enum Media {
     Image(Image),
     Audio(Audio),
+    Video(Video),
+}
+
+#[derive(Clone, Debug)]
+pub struct Video {
+    pub width: usize,
+    pub height: usize,
+    pub frames: Vec<Image>,
 }
 
 #[derive(Clone, Debug)]
@@ -35,11 +43,67 @@ pub fn sniff(content_type: &str, data: &[u8]) -> &'static str {
 }
 
 pub fn decode(content_type: &str, data: &[u8]) -> Result<Media, CodecError> {
-    match sniff(content_type, data) {
-        "image/png" | "image/bmp" => Ok(Media::Image(decode_image(data).map_err(|e| CodecError::Decode(e.to_string()))?)),
+    match sniff_media(content_type, data) {
+        "image/png" | "image/bmp" | "image/jpeg" | "image/gif" | "image/webp" =>
+            Ok(Media::Image(decode_image(data).map_err(|e| CodecError::Decode(e.to_string()))?)),
         "audio/wav" => Ok(Media::Audio(decode_wav(data)?)),
+        other if other.starts_with("audio/") => Ok(Media::Audio(decode_audio_ffmpeg(data)?)),
+        other if other.starts_with("video/") => Ok(Media::Video(decode_video_ffmpeg(data, 8)?)),
         other => Err(CodecError::Unsupported(other.into())),
     }
+}
+
+/// MIME detection for media that needs the ffmpeg fallback.
+pub fn sniff_media(content_type: &str, data: &[u8]) -> &'static str {
+    let kind = sniff(content_type, data);
+    if kind != "application/octet-stream" { return kind; }
+    if data.len() > 12 && &data[4..8] == b"ftyp" { return "video/mp4"; }
+    if data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) { return "video/webm"; }
+    if data.starts_with(&[0xff, 0xfb]) || data.starts_with(b"ID3") { return "audio/mpeg"; }
+    if data.starts_with(b"OggS") { return "audio/ogg"; }
+    kind
+}
+
+fn temp_file(data: &[u8]) -> Result<std::path::PathBuf, CodecError> {
+    use std::io::Write;
+    let name = std::env::temp_dir().join(format!("ferrum-codec-{}-{}.bin", std::process::id(), data.len()));
+    let mut f = std::fs::File::create(&name).map_err(|e| CodecError::Decode(e.to_string()))?;
+    f.write_all(data).map_err(|e| CodecError::Decode(e.to_string()))?;
+    Ok(name)
+}
+
+/// Decode audio to 44.1kHz stereo PCM through the system ffmpeg binary.
+pub fn decode_audio_ffmpeg(data: &[u8]) -> Result<Audio, CodecError> {
+    use std::process::Command;
+    let path = temp_file(data)?;
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"]).arg(&path)
+        .args(["-f", "s16le", "-acodec", "pcm_s16le", "-ac", "2", "-ar", "44100", "pipe:1"])
+        .output().map_err(|e| CodecError::Decode(e.to_string()))?;
+    let _ = std::fs::remove_file(&path);
+    if !out.status.success() { return Err(CodecError::Decode("ffmpeg audio failed".into())); }
+    let samples = out.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    Ok(Audio { sample_rate: 44100, channels: 2, bits: 16, samples })
+}
+
+/// Extract up to `max_frames` frames (one per second) from a video via ffmpeg.
+pub fn decode_video_ffmpeg(data: &[u8], max_frames: usize) -> Result<Video, CodecError> {
+    use std::process::Command;
+    let path = temp_file(data)?;
+    let mut frames = Vec::new();
+    for i in 0..max_frames {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", &i.to_string(), "-i"]).arg(&path)
+            .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"])
+            .output().map_err(|e| CodecError::Decode(e.to_string()))?;
+        if !out.status.success() || out.stdout.is_empty() { break; }
+        if let Ok(img) = ferrum_image::decode(&out.stdout) {
+            frames.push(img);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    if frames.is_empty() { return Err(CodecError::Decode("ffmpeg video failed".into())); }
+    Ok(Video { width: frames[0].width, height: frames[0].height, frames })
 }
 
 pub fn decode_wav(data: &[u8]) -> Result<Audio, CodecError> {

@@ -192,6 +192,9 @@ pub fn compute(dom: &Dom, id: NodeId, sheets: &[Stylesheet], parent: Option<&Com
         for (k, v) in parse_declarations(inline) { apply(&mut style, &k, &v, parent, Some(id)); }
     }
     if dom.attr(id, "hidden").is_some() { style.display = Display::None; }
+    if matches!(dom.tag(id), Some("head" | "style" | "script" | "title" | "meta" | "link" | "base")) {
+        style.display = Display::None;
+    }
     if let Some(tag) = dom.tag(id) {
         const BLOCK: &[&str] = &[
             "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "header",

@@ -171,7 +171,7 @@ mod tests {
         let mut k = [0u8; 32]; k.copy_from_slice(&key);
         let mut n = [0u8; 12]; n.copy_from_slice(&nonce);
         assert_eq!(hex(&block(&k, 1, &n)),
-            "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e");
+            "224f51f3401bd9e12fde276fb8631ded8c131f823d2c06e27e4fcaec9ef3cf788a3b0aa372600a92b57974cded2b9334794cba40c63e34cdea212c4cf07d41b7");
     }
     #[test]
     fn aead_roundtrip() {

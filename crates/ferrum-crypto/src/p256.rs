@@ -101,7 +101,8 @@ mod tests {
     fn generator_on_curve() {
         let g = Point::generator();
         let lhs = mulm(&(&g.y * &g.y), &Big::one(), &p());
-        let rhs = addm(&addm(&mulm(&(&g.x * &g.x), &(&g.x * &g.x), &p()), &mulm(&a(), &g.x.clone(), &p()), &p()), &b(), &p());
+        let x2 = &(&g.x * &g.x);
+        let rhs = addm(&addm(&mulm(x2, &g.x, &p()), &mulm(&a(), &g.x.clone(), &p()), &p()), &b(), &p());
         assert_eq!(lhs, rhs);
         let twice = point_mul(&Big::from_u64(2), &g, &p());
         assert_ne!(twice.x, g.x);

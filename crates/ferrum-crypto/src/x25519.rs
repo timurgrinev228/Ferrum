@@ -24,21 +24,29 @@ fn cmp(a: &Fe, b: &Fe) -> std::cmp::Ordering {
 fn from_wide(v: &[u32]) -> Fe {
     let mut a = vec![0u32; v.len().max(33)];
     a[..v.len()].copy_from_slice(v);
-    // Fold bits ≥256: 2^256 ≡ 38 (mod p).
-    while a.len() > 32 {
-        let hi = a.pop().unwrap();
-        a[0] += hi * 38;
-        // Re-normalise carries inside the 32 limbs.
-        for i in 0..31 {
-            a[i + 1] += a[i] >> 8;
+    // Normalise to base 2^8, then fold every limb at index >= 32 back into
+    // limb (i - 32). Since 2^256 ≡ 38 (mod p), limb i contributes hi*38
+    // at limb i-32; folding to limb 0 would be wrong.
+    loop {
+        for i in 0..a.len() - 1 {
+            let carry = a[i] >> 8;
             a[i] &= 255;
+            a[i + 1] += carry;
         }
-        let extra = a[31] >> 8;
-        a[31] &= 255;
-        if extra != 0 { a.push(extra * 38); }
+        let last = a.len() - 1;
+        if a[last] >> 8 != 0 {
+            let carry = a[last] >> 8;
+            a[last] &= 255;
+            let target = if last >= 32 { last - 32 } else { 0 };
+            a[target] += carry * 38;
+            continue;
+        }
+        if a.len() == 32 { break; }
+        let hi = a.pop().unwrap(); // index was a.len() after pop
+        let idx = a.len();
+        a[idx - 32] += hi * 38;
     }
     let mut r: Fe = a[..32].iter().map(|&x| (x & 255) as u8).collect::<Vec<_>>().try_into().unwrap();
-    r[31] &= 0x7f;
     let pv = p();
     while cmp(&r, &pv) != std::cmp::Ordering::Less {
         let mut borrow = 0i16;
@@ -48,6 +56,7 @@ fn from_wide(v: &[u32]) -> Fe {
             borrow = (x >> 8) & 1;
         }
     }
+    r[31] &= 0x7f;
     r
 }
 
@@ -59,12 +68,22 @@ fn add(a: &Fe, b: &Fe) -> Fe {
 
 fn sub(a: &Fe, b: &Fe) -> Fe {
     let pv = p();
-    let mut v = vec![0u32; 33];
+    let mut r = [0u8; 32];
+    let mut borrow = 0i16;
     for i in 0..32 {
-        // a + 2p - b stays nonnegative.
-        v[i] = a[i] as u32 + 2u32 * pv[i] as u32 - b[i] as u32;
+        let v = a[i] as i16 - b[i] as i16 - borrow;
+        r[i] = v as u8;
+        borrow = (v >> 8) & 1;
     }
-    from_wide(&v)
+    if borrow != 0 {
+        let mut carry = 0i16;
+        for i in 0..32 {
+            let v = r[i] as i16 + pv[i] as i16 + carry;
+            r[i] = v as u8;
+            carry = v >> 8;
+        }
+    }
+    r
 }
 
 fn mul(a: &Fe, b: &Fe) -> Fe {
@@ -83,9 +102,10 @@ fn inv(a: &Fe) -> Fe {
     let mut e = p();
     e[0] = 235; // p[0] = 237; subtract 2 with borrow
     e[1] = 255;
-    let mut r: Fe = [1u8; 32];
+    let mut r: Fe = [0u8; 32];
+    r[0] = 1;
     let mut base = *a;
-    for byte in e.iter() {
+    for byte in e.iter().rev() {
         for bit in (0..8).rev() {
             r = sq(&r);
             if (byte >> bit) & 1 != 0 { r = mul(&r, &base); }
@@ -103,16 +123,19 @@ fn cswap(a: &mut Fe, b: &mut Fe, swap: u8) {
     }
 }
 
+fn fe_one() -> Fe { let mut f = [0u8; 32]; f[0] = 1; f }
+
 pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     let mut k = *scalar;
     k[0] &= 248;
     k[31] &= 127;
     k[31] |= 64;
-    let x1 = *point;
-    let (mut x2, mut z2, mut x3, mut z3): (Fe, Fe, Fe, Fe) = ([1u8; 32], [0u8; 32], x1, [1u8; 32]);
+    let mut x1 = *point;
+    x1[31] &= 0x7f;
+    let (mut x2, mut z2, mut x3, mut z3): (Fe, Fe, Fe, Fe) = (fe_one(), [0u8; 32], x1, fe_one());
     let mut swap = 0u8;
     let mut e121665 = [0u8; 32];
-    e121665[0] = 109; e121665[1] = 213; e121665[2] = 1;
+    e121665[0] = 0x41; e121665[1] = 0xdb; e121665[2] = 0x01; // 121665
     for t in (0..255).rev() {
         let kt = (k[t / 8] >> (t % 8)) & 1;
         swap ^= kt;

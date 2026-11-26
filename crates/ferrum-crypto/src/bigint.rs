@@ -10,7 +10,7 @@ impl Big {
     pub fn zero() -> Self { Self(Vec::new()) }
     pub fn one() -> Self { Self(vec![1]) }
     pub fn from_u64(v: u64) -> Self {
-        if v == 0 { Self::zero() } else { Self(vec![v as u32, (v >> 32) as u32]) }
+        if v == 0 { Self::zero() } else { Self(vec![v as u32, (v >> 32) as u32]).norm() }
     }
     pub fn from_bytes_be(b: &[u8]) -> Self {
         let mut limbs = Vec::with_capacity((b.len() + 3) / 4);
@@ -19,7 +19,7 @@ impl Big {
             for &x in chunk { v = (v << 8) | x as u32; }
             limbs.push(v);
         }
-        Self(limbs)
+        Self(limbs).norm()
     }
     pub fn to_bytes_be(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.0.len() * 4);
@@ -128,13 +128,16 @@ impl Big {
         if self.cmp(other) == Ordering::Less { return (Self::zero(), self.clone()); }
         let mut q = Self::zero();
         let mut r = Self::zero();
+        fn set_low_bit(v: &mut Big) {
+            if v.0.is_empty() { v.0.push(1); } else { v.0[0] |= 1; }
+        }
         for i in (0..self.bit_len()).rev() {
             r = r.shl1();
-            if self.bit(i) { r.0.insert(0, 1); }
+            if self.bit(i) { set_low_bit(&mut r); }
             if r.cmp(other) != Ordering::Less {
                 r = r.sub(other);
                 q = q.shl1();
-                q.0.insert(0, 1);
+                set_low_bit(&mut q);
             } else {
                 q = q.shl1();
             }
@@ -152,9 +155,9 @@ impl Big {
         }
         result
     }
+    /// Modular inverse via Fermat (modulus is prime in our P-256 use).
     pub fn modinv(&self, modulus: &Self) -> Option<Self> {
         if self.is_zero() { return None; }
-        // Fermat: modulus is prime in our use (P-256 group order).
         Some(self.modpow(&modulus.sub(&Self::from_u64(2)), modulus))
     }
     pub fn odd(&self) -> bool { self.0.first().map(|v| v & 1 != 0).unwrap_or(false) }
@@ -167,6 +170,7 @@ impl Mul for &Big { type Output = Big; fn mul(self, o: &Big) -> Big { Big::mul(s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::hex_decode;
     #[test]
     fn arithmetic() {
         let a = Big::from_u64(1234567890123456789);
@@ -176,6 +180,12 @@ mod tests {
         assert_eq!(a.div_rem2(&b).0.mul(&b).add(&a.div_rem2(&b).1), a);
         let p = Big::from_bytes_be(&[0xff; 32]);
         assert_eq!(Big::from_u64(3).modpow(&Big::from_u64(5), &p), Big::from_u64(243));
+    }
+    #[test]
+    fn modinv_prime_field() {
+        let m = Big::from_bytes_be(&hex_decode("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff").unwrap());
+        let x = Big::from_u64(3).modinv(&m).unwrap();
+        assert_eq!(Big::from_u64(3).mul(&x).div_rem2(&m).1, Big::one());
     }
     #[test]
     fn bytes() {

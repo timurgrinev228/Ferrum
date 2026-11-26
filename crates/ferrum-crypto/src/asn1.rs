@@ -61,9 +61,10 @@ pub fn oid(t: Tlv<'_>) -> Result<String, DerError> {
     if t.tag != 0x06 || t.val.is_empty() { return Err(DerError("not OID")); }
     let mut out = String::new();
     let first = t.val[0] as u32;
-    out.push_str(&(first / 40).min(2).to_string());
+    let arc0 = (first / 40).min(2);
+    out.push_str(&arc0.to_string());
     out.push('.');
-    out.push_str(&(first % 40 + if first / 40 >= 2 { 40 } else { 0 }).to_string());
+    out.push_str(&(first - arc0 * 40).to_string());
     let mut v = 0u64;
     for &b in &t.val[1..] {
         v = (v << 7) | (b & 0x7f) as u64;

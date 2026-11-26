@@ -267,6 +267,7 @@ mod tests {
     #[test]
     fn system_roots_parse() {
         let roots = load_system_roots();
+        let parsed: Vec<Certificate> = roots.iter().filter_map(|r| Certificate::parse(r).ok()).collect();
         if !roots.is_empty() {
             assert!(Certificate::parse(&roots[0]).is_ok());
             assert!(roots.iter().filter_map(|r| Certificate::parse(r).ok()).any(|c| c.ca));

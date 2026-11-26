@@ -31,11 +31,11 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     let mut t = Vec::new();
     let mut counter = 1u8;
     while out.len() < len {
-        let mut h = Sha256::new();
-        h.update(&t);
-        h.update(info);
-        h.update(&[counter]);
-        t = h.finish().to_vec();
+        let mut data = Vec::with_capacity(t.len() + info.len() + 1);
+        data.extend_from_slice(&t);
+        data.extend_from_slice(info);
+        data.push(counter);
+        t = hmac_sha256(prk, &data).to_vec();
         out.extend_from_slice(&t);
         counter = counter.wrapping_add(1);
     }
@@ -85,6 +85,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::hex_decode;
     use crate::sha256::hex;
     #[test]
     fn hmac_vector() {

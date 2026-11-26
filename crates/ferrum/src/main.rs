@@ -311,6 +311,8 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 .with_inner_size(PhysicalSize::new(self.opts.width as u32, self.opts.height as u32))).unwrap());
             let context = softbuffer::Context::new(win.clone()).unwrap();
             let surface = softbuffer::Surface::new(&context, win.clone()).unwrap();
+            win.set_visible(true);
+            win.focus_window();
             self.window = Some(win);
             self.context = Some(context);
             self.surface = Some(surface);
@@ -386,6 +388,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                             let target = self.address.clone();
                             self.navigate(target, false);
                         } else if mx > 94.0 {
+                            if let Some(win) = &self.window { win.focus_window(); }
                             self.editing = true;
                             self.selection = true;
                             self.dirty = true;
@@ -415,6 +418,9 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         }
     }
 
+    // Use X11/XWayland when available: the compositor then gives the window
+    // keyboard focus normally, so typing into the address bar works.
+    if std::env::var("DISPLAY").is_ok() { unsafe { std::env::remove_var("WAYLAND_DISPLAY"); } }
     let event_loop = EventLoop::new().unwrap();
     let address = page.url.to_string();
     let history = vec![address.clone()];

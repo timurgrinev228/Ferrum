@@ -277,6 +277,12 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         hist_idx: usize,
     }
     impl<'a> App<'a> {
+        fn submit_address(&mut self) {
+            let mut target = self.address.trim().to_string();
+            if !target.is_empty() && !target.contains("://") { target = format!("http://{target}"); }
+            self.selection = false;
+            self.navigate(target, true);
+        }
         fn navigate(&mut self, target: String, push: bool) {
             match load_page(self.client, &target, (self.opts.width - 16) as f32) {
                 Ok(p) => {
@@ -329,9 +335,11 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                     let mut consumed = false;
                     if self.editing {
                         if let Some(t) = text {
-                            // Backspace/Delete can arrive as control characters in
-                            // the text field; they are keys, not printable input.
-                            if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
+                            // Some X11 backends deliver Enter as text "\r".
+                            if t.contains('\r') || t.contains('\n') {
+                                self.submit_address();
+                                consumed = true;
+                            } else if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
                                 if self.selection { self.address.clear(); self.selection = false; }
                                 self.address.push_str(&t);
                                 self.dirty = true;
@@ -342,10 +350,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                     if consumed { return; }
                     match logical_key {
                         Key::Named(NamedKey::Enter) => {
-                            let mut target = self.address.trim().to_string();
-                            if !target.is_empty() && !target.contains("://") { target = format!("http://{target}"); }
-                            self.selection = false;
-                            self.navigate(target, true);
+                            self.submit_address();
                         }
                         Key::Named(NamedKey::Escape) => {
                             self.editing = true;

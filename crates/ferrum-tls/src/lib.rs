@@ -4,7 +4,8 @@
 //! X25519 key exchange, ECDSA/RSA certificate verification, SNI and ALPN.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferrum_crypto as crypto;
@@ -153,8 +154,18 @@ pub struct TlsStream {
 
 impl TlsStream {
     pub fn connect(host: &str, port: u16, cfg: &TlsConfig) -> Result<Self, TlsError> {
-        let mut tcp = TcpStream::connect((host, port))?;
+        let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(TlsError::Io)?.collect();
+        let mut connected = None;
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                Ok(s) => { connected = Some(s); break; }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut tcp = connected.ok_or_else(|| last_err.map(TlsError::Io).unwrap_or_else(|| TlsError::Parse("no address".into())))?;
         tcp.set_nodelay(true)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
         let mut rng = [0u8; 64];
         crypto::random::fill(&mut rng)?;
         let private: [u8; 32] = rng[..32].try_into().unwrap();

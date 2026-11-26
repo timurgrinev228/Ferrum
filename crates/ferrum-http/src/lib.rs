@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use ferrum_compress as compress;
 use ferrum_tls::{TlsConfig, TlsStream};
@@ -131,7 +132,21 @@ impl Client {
         let mut stream = if url.is_secure() {
             Stream::Tls(TlsStream::connect(&host, port, &self.tls)?)
         } else if url.scheme == "http" || url.scheme == "ws" {
-            Stream::Plain(TcpStream::connect((host.as_str(), port))?)
+            let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs()?.collect();
+            let mut connected = None;
+            let mut last_err = None;
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+                    Ok(s) => { connected = Some(s); break; }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let mut s = connected.ok_or_else(|| {
+                last_err.map(HttpError::Io).unwrap_or_else(|| HttpError::Parse("no address".into()))
+            })?;
+            s.set_read_timeout(Some(Duration::from_secs(15)))?;
+            s.set_write_timeout(Some(Duration::from_secs(5)))?;
+            Stream::Plain(s)
         } else {
             return Err(HttpError::UnsupportedScheme(url.scheme.clone()));
         };

@@ -374,7 +374,7 @@ impl TlsStream {
             match typ {
                 21 => return Err(alert_error(&body)),
                 23 => {
-                    let aad = record_header(23, body.len());
+            let aad = record_header(23, body.len());
                     let plain = self.read_keys.open(&aad, &body)
                         .ok_or_else(|| TlsError::Crypto("record decryption failed".into()))?;
                     if !plain.is_empty() {

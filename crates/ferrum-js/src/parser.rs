@@ -15,7 +15,11 @@ pub fn parse(src: &str) -> PResult<Vec<Stmt>> {
 impl Parser {
     fn cur(&self) -> &Token { &self.toks[self.pos] }
     fn peek(&self, n: usize) -> &Token { &self.toks[(self.pos + n).min(self.toks.len() - 1)] }
-    fn is(&self, s: &str) -> bool { self.cur().is(s) }
+    fn kind_ok(t: &Token, s: &str) -> bool {
+        let keyword = s.chars().next().map(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$').unwrap_or(false);
+        if keyword { t.kind == Kind::Ident } else { t.kind == Kind::Punct }
+    }
+    fn is(&self, s: &str) -> bool { self.cur().is(s) && Self::kind_ok(self.cur(), s) }
     fn eat(&mut self, s: &str) -> bool { if self.is(s) { self.pos += 1; true } else { false } }
     fn expect(&mut self, s: &str) -> PResult<()> {
         if self.eat(s) { Ok(()) } else { Err(format!("expected {s}, got {:?}", self.cur().text)) }
@@ -33,6 +37,9 @@ impl Parser {
     fn statement(&mut self) -> PResult<Stmt> {
         if self.eat(";") { return Ok(Stmt::Empty); }
         if self.is("{") { return Ok(Stmt::Block(self.block()?)); }
+        if matches!(self.cur().kind, Kind::Str | Kind::Num | Kind::Template) {
+            let e = self.expr(0)?; self.eat(";"); return Ok(Stmt::Expr(e));
+        }
         match self.cur().text.as_str() {
             "var" | "let" | "const" => {
                 let kind = self.cur().text.clone(); self.pos += 1;
@@ -152,6 +159,7 @@ impl Parser {
     fn expr(&mut self, min_prec: u8) -> PResult<Expr> {
         let mut left = self.unary()?;
         loop {
+            if self.cur().kind != Kind::Punct { break; }
             let (op, prec, right_assoc) = match self.cur().text.as_str() {
                 "=" | "+=" | "-=" | "*=" | "/=" | "%=" => (self.cur().text.clone(), 1, true),
                 "?" => ("?".into(), 2, true),
@@ -192,7 +200,8 @@ impl Parser {
     }
 
     fn unary(&mut self) -> PResult<Expr> {
-        if matches!(self.cur().text.as_str(), "!" | "-" | "+" | "~" | "typeof" | "void" | "delete") {
+        if (self.cur().kind == Kind::Punct && matches!(self.cur().text.as_str(), "!" | "-" | "+" | "~"))
+            || (self.cur().kind == Kind::Ident && matches!(self.cur().text.as_str(), "typeof" | "void" | "delete")) {
             let op = self.cur().text.clone(); self.pos += 1;
             return Ok(Expr::Unary { op, expr: Box::new(self.unary()?) });
         }

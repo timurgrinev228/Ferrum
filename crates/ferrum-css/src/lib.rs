@@ -74,6 +74,8 @@ fn strip_comments(s: &str) -> String {
     out
 }
 
+pub fn parse_declarations_public(s: &str) -> Vec<(String, String)> { parse_declarations(s) }
+
 fn parse_declarations(s: &str) -> Vec<(String, String)> {
     s.split(';').filter_map(|d| {
         let (k, v) = d.split_once(':')?;

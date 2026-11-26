@@ -21,6 +21,7 @@ pub enum Expr {
     Call { callee: Box<Expr>, args: Vec<Expr> },
     New { callee: Box<Expr>, args: Vec<Expr> },
     Member { obj: Box<Expr>, prop: String, computed: bool },
+    Index { obj: Box<Expr>, index: Box<Expr> },
     Sequence(Vec<Expr>),
 }
 

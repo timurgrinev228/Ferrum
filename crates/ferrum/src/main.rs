@@ -329,7 +329,9 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                     let mut consumed = false;
                     if self.editing {
                         if let Some(t) = text {
-                            if !t.is_empty() {
+                            // Backspace/Delete can arrive as control characters in
+                            // the text field; they are keys, not printable input.
+                            if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
                                 if self.selection { self.address.clear(); self.selection = false; }
                                 self.address.push_str(&t);
                                 self.dirty = true;
@@ -351,7 +353,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                             self.selection = false;
                             self.dirty = true;
                         }
-                        Key::Named(NamedKey::Backspace) => {
+                        Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => {
                             if self.editing {
                                 if self.selection { self.address.clear(); self.selection = false; }
                                 else { self.address.pop(); }
@@ -359,7 +361,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                             }
                         }
                         Key::Character(c) => {
-                            if self.editing {
+                            if self.editing && !c.chars().any(|ch| ch.is_control()) {
                                 if self.selection { self.address.clear(); self.selection = false; }
                                 self.address.push_str(&c);
                                 self.dirty = true;

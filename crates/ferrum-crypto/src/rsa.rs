@@ -53,8 +53,13 @@ impl RsaPublicKey {
         if last != 0xbc { return false; }
         let (masked_db, h) = em.split_at(em.len() - 1 - hlen);
         let mask = mgf1(&h[..hlen], masked_db.len());
-        let db: Vec<u8> = masked_db.iter().zip(&mask).map(|(a, b)| a ^ b).collect();
-        let expected_zeros = db.len().checked_sub(salt_len + 1 + hlen);
+        let mut db: Vec<u8> = masked_db.iter().zip(&mask).map(|(a, b)| a ^ b).collect();
+        // EMSA-PSS-VERIFY: clear the unused top bits of DB (8*emLen - emBits).
+        let em_bits = self.bits.saturating_sub(1);
+        let excess = em.len() * 8 - em_bits;
+        if excess > 0 && !db.is_empty() { db[0] &= 0xffu8 >> excess.min(8); }
+        // DB = PS || 0x01 || salt (the hash H is separate, not part of DB).
+        let expected_zeros = db.len().checked_sub(salt_len + 1);
         let Some(n) = expected_zeros else { return false; };
         if db[..n].iter().any(|&b| b != 0) || db[n] != 1 { return false; }
         let salt = &db[n + 1..n + 1 + salt_len];

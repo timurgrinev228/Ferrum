@@ -257,7 +257,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
     use winit::application::ApplicationHandler;
     use winit::dpi::PhysicalSize;
     use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
-    use winit::event_loop::{ActiveEventLoop, EventLoop};
+    use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
     use winit::keyboard::{Key, NamedKey};
     use winit::window::{Window, WindowId};
 
@@ -275,6 +275,9 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         cursor: (f32, f32),
         history: Vec<String>,
         hist_idx: usize,
+        tx: std::sync::mpsc::Sender<Result<Page, String>>,
+        rx: std::sync::mpsc::Receiver<Result<Page, String>>,
+        pending: bool,
     }
     impl<'a> App<'a> {
         fn submit_address(&mut self) {
@@ -284,29 +287,23 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
             self.navigate(target, true);
         }
         fn navigate(&mut self, target: String, push: bool) {
-            match load_page(self.client, &target, (self.opts.width - 16) as f32) {
-                Ok(p) => {
-                    *self.page = p;
-                    self.address = self.page.url.to_string();
-                    self.editing = true;
-                    self.selection = false;
-                    if push {
-                        self.history.truncate(self.hist_idx + 1);
-                        self.history.push(self.address.clone());
-                        self.hist_idx = self.history.len() - 1;
-                    }
-                    self.dirty = true;
-                }
-                Err(e) => {
-                    eprintln!("nav error: {e}");
-                    let html = format!("<html><body><h1>Could not load page</h1><p>{e}</p></body></html>");
-                    *self.page = builtin_page(&html, "ferrum://error", (self.opts.width - 16) as f32);
-                    self.address = target;
-                    self.editing = true;
-                    self.selection = false;
-                    self.dirty = true;
-                }
+            if push {
+                self.history.truncate(self.hist_idx + 1);
+                self.history.push(target.clone());
+                self.hist_idx = self.history.len() - 1;
             }
+            self.address = target.clone();
+            self.selection = false;
+            self.editing = true;
+            self.pending = true;
+            self.dirty = true;
+            let mut client = self.client.clone();
+            let width = (self.opts.width - 16) as f32;
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let result = load_page(&mut client, &target, width);
+                let _ = tx.send(result);
+            });
         }
     }
     impl<'a> ApplicationHandler for App<'a> {
@@ -408,7 +405,25 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 _ => {}
             }
         }
-        fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+            el.set_control_flow(if self.pending { ControlFlow::Poll } else { ControlFlow::Wait });
+            if self.pending {
+                if let Ok(result) = self.rx.try_recv() {
+                    self.pending = false;
+                    match result {
+                        Ok(p) => {
+                            self.address = p.url.to_string();
+                            *self.page = p;
+                        }
+                        Err(e) => {
+                            let html = format!("<html><body><h1>Could not load page</h1><p>{e}</p></body></html>");
+                            *self.page = builtin_page(&html, "ferrum://error", (self.opts.width - 16) as f32);
+                        }
+                    }
+                    self.selection = false;
+                    self.dirty = true;
+                }
+            }
             if !self.dirty { return; }
             self.dirty = false;
             if let (Some(win), Some(surface)) = (&self.window, &mut self.surface) {
@@ -431,10 +446,11 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
     let event_loop = EventLoop::new().unwrap();
     let address = page.url.to_string();
     let history = vec![address.clone()];
+    let (tx, rx) = std::sync::mpsc::channel();
     let mut app = App {
         client, page, opts, window: None, surface: None, context: None,
         address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0),
-        history, hist_idx: 0,
+        history, hist_idx: 0, tx, rx, pending: false,
     };
     event_loop.run_app(&mut app).unwrap();
 }

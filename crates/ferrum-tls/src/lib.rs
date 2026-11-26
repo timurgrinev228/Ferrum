@@ -181,13 +181,15 @@ impl TlsStream {
         ch.push(1); ch.push(0); // compression methods
 
         let mut exts = Vec::new();
-        // server_name
-        let mut sni = Vec::new();
-        sni.extend_from_slice(&(host.len() as u16 + 3).to_u16_be());
-        sni.push(0);
-        sni.extend_from_slice(&(host.len() as u16).to_be_bytes());
-        sni.extend_from_slice(host.as_bytes());
-        exts.extend_from_slice(&ext(0, &sni));
+        // server_name (IP literals are not valid SNI).
+        if host.parse::<std::net::IpAddr>().is_err() {
+            let mut sni = Vec::new();
+            sni.extend_from_slice(&(host.len() as u16 + 3).to_u16_be());
+            sni.push(0);
+            sni.extend_from_slice(&(host.len() as u16).to_be_bytes());
+            sni.extend_from_slice(host.as_bytes());
+            exts.extend_from_slice(&ext(0, &sni));
+        }
         // supported_groups + key_share
         let groups = [0x001du16];
         let mut g = Vec::new(); g.extend_from_slice(&2u16.to_be_bytes()); g.extend_from_slice(&groups[0].to_be_bytes());
@@ -276,7 +278,9 @@ impl TlsStream {
             let aad = record_header(23, body.len());
             let plain = server_hs.open(&aad, &body)
                 .ok_or_else(|| TlsError::Crypto("handshake decryption failed".into()))?;
-            msgs.push(&plain);
+            // TLS 1.3 inner plaintext ends with the real content type.
+            let hs_plain = if plain.last() == Some(&22) { &plain[..plain.len() - 1] } else { &plain[..] };
+            msgs.push(hs_plain);
             while let Some((kind, data)) = msgs.next() {
                 match kind {
                     4 => {} // NewSessionTicket
@@ -299,12 +303,12 @@ impl TlsStream {
                         }
                     }
                     15 => {
-                        // CertificateVerify
+                        // CertificateVerify: signature scheme (2), signature (u16)
+                        // RSA-PSS signatures are raw bytes, not DER, so no 0x30 marker.
                         if certs.is_empty() { return Err(TlsError::Parse("CertificateVerify before Certificate".into())); }
                         if data.len() < 4 { return Err(TlsError::Parse("bad CertificateVerify".into())); }
                         let scheme = u16be(&data[..2])?;
                         let sig_len = u16be(&data[2..])? as usize;
-                        if data.len() < 4 + sig_len { return Err(TlsError::Parse("bad CV signature".into())); }
                         let mut signed = vec![0x20u8; 64];
                         signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
                         signed.push(0);

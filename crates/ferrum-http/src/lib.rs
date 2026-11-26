@@ -144,7 +144,7 @@ impl Client {
             let mut s = connected.ok_or_else(|| {
                 last_err.map(HttpError::Io).unwrap_or_else(|| HttpError::Parse("no address".into()))
             })?;
-            s.set_read_timeout(Some(Duration::from_secs(15)))?;
+            s.set_read_timeout(Some(Duration::from_secs(6)))?;
             s.set_write_timeout(Some(Duration::from_secs(5)))?;
             Stream::Plain(s)
         } else {

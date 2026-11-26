@@ -142,7 +142,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     })
 }
 
-fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool) -> Raster {
+fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool, selected: bool) -> Raster {
     let mut r = Raster::new(width, height, 0xfff5f5f5);
     if browser {
         r.rect(0, 0, width as i32, TOOLBAR_H, 0xffe8e8e8);
@@ -155,9 +155,15 @@ fn render_page(page: &Page, width: usize, height: usize, address: &str, browser:
         r.text(69, 13, "R", 0xff222222, 10.0, false);
         r.rect(94, 8, (width as i32 - 104).max(20), 26, 0xffffffff);
         r.border(94, 8, (width as i32 - 104).max(20), 26, 0xff999999, 1);
-        let shown = if address.is_empty() && editing { "Type a URL and press Enter" } else { address };
-        r.text(100, 13, shown, if address.is_empty() { 0xff777777 } else { 0xff222222 }, 10.0, false);
-        if editing {
+        let shown = if address.is_empty() && editing && !selected { "Type a URL and press Enter" } else { address };
+        if selected && !address.is_empty() {
+            let w = r.text_width(shown, 10.0);
+            r.rect(98, 10, w + 4, 24, 0xff2a5fcc);
+            r.text(100, 13, shown, 0xffffffff, 10.0, false);
+        } else {
+            r.text(100, 13, shown, if address.is_empty() { 0xff777777 } else { 0xff222222 }, 10.0, false);
+        }
+        if editing && !selected {
             let caret = 100 + r.text_width(address, 10.0);
             r.rect(caret, 12, 2, 18, 0xff222222);
         }
@@ -221,7 +227,7 @@ fn main() {
         Ok(mut page) => {
             if opts.dump_dom { println!("{}", page.dom.serialize(page.dom.root)); }
             if opts.headless || opts.screenshot.is_some() {
-                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false);
+                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false, false);
                 if let Some(path) = &opts.screenshot {
                     if let Err(e) = raster.save_png(path) { eprintln!("screenshot error: {e}"); }
                 }
@@ -264,6 +270,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         context: Option<softbuffer::Context<std::sync::Arc<Window>>>,
         address: String,
         editing: bool,
+        selection: bool,
         dirty: bool,
         cursor: (f32, f32),
         history: Vec<String>,
@@ -275,6 +282,8 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 Ok(p) => {
                     *self.page = p;
                     self.address = self.page.url.to_string();
+                    self.editing = true;
+                    self.selection = false;
                     if push {
                         self.history.truncate(self.hist_idx + 1);
                         self.history.push(self.address.clone());
@@ -287,6 +296,8 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                     let html = format!("<html><body><h1>Could not load page</h1><p>{e}</p></body></html>");
                     *self.page = builtin_page(&html, "ferrum://error", (self.opts.width - 16) as f32);
                     self.address = target;
+                    self.editing = true;
+                    self.selection = false;
                     self.dirty = true;
                 }
             }
@@ -316,7 +327,12 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                     let mut consumed = false;
                     if self.editing {
                         if let Some(t) = text {
-                            if !t.is_empty() { self.address.push_str(&t); self.dirty = true; consumed = true; }
+                            if !t.is_empty() {
+                                if self.selection { self.address.clear(); self.selection = false; }
+                                self.address.push_str(&t);
+                                self.dirty = true;
+                                consumed = true;
+                            }
                         }
                     }
                     if consumed { return; }
@@ -324,19 +340,28 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                         Key::Named(NamedKey::Enter) => {
                             let mut target = self.address.trim().to_string();
                             if !target.is_empty() && !target.contains("://") { target = format!("http://{target}"); }
-                            self.editing = false;
+                            self.selection = false;
                             self.navigate(target, true);
                         }
                         Key::Named(NamedKey::Escape) => {
-                            self.editing = false;
+                            self.editing = true;
                             self.address = self.page.url.to_string();
+                            self.selection = false;
                             self.dirty = true;
                         }
                         Key::Named(NamedKey::Backspace) => {
-                            if self.editing { self.address.pop(); self.dirty = true; }
+                            if self.editing {
+                                if self.selection { self.address.clear(); self.selection = false; }
+                                else { self.address.pop(); }
+                                self.dirty = true;
+                            }
                         }
                         Key::Character(c) => {
-                            if self.editing { self.address.push_str(&c); self.dirty = true; }
+                            if self.editing {
+                                if self.selection { self.address.clear(); self.selection = false; }
+                                self.address.push_str(&c);
+                                self.dirty = true;
+                            }
                         }
                         _ => {}
                     }
@@ -362,7 +387,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                             self.navigate(target, false);
                         } else if mx > 94.0 {
                             self.editing = true;
-                            self.address.clear();
+                            self.selection = true;
                             self.dirty = true;
                         }
                     } else if let Some(href) = link_at(self.page, mx, my - TOOLBAR_H as f32) {
@@ -380,7 +405,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 let size = win.inner_size();
                 let _ = surface.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap());
                 if let Ok(mut buf) = surface.buffer_mut() {
-                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true, self.editing);
+                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true, self.editing, self.selection);
                     for (dst, src) in buf.iter_mut().zip(raster.pixels.chunks_exact(4)) {
                         *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16 | (src[1] as u32) << 8 | src[2] as u32;
                     }
@@ -391,11 +416,11 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
     }
 
     let event_loop = EventLoop::new().unwrap();
-    let address = String::new();
-    let history = vec![page.url.to_string()];
+    let address = page.url.to_string();
+    let history = vec![address.clone()];
     let mut app = App {
         client, page, opts, window: None, surface: None, context: None,
-        address, editing: true, dirty: true, cursor: (0.0, 0.0),
+        address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0),
         history, hist_idx: 0,
     };
     event_loop.run_app(&mut app).unwrap();

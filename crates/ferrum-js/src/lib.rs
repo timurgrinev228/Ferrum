@@ -44,6 +44,16 @@ mod tests {
         assert_eq!(it.logs, vec!["log: hi", "log: clicked"]);
     }
     #[test]
+    fn for_of_and_json() {
+        assert_eq!(run("let s=0; for (const x of [1,2,3]) s+=x; console.log(s);"), "log: 6");
+        assert_eq!(run("console.log(JSON.stringify({a:1,b:[2,3]}));"), "log: {\"a\":1,\"b\":[2,3]}");
+        assert_eq!(run("console.log(Array.isArray([1]), Array.isArray({}));"), "log: true false");
+    }
+    #[test]
+    fn object_methods() {
+        assert_eq!(run("let o={x:2, double(){return this.x*2}}; console.log(o.double());"), "log: 4");
+    }
+    #[test]
     fn strings_and_conditionals() {
         assert_eq!(run("let s='Hello'.toLowerCase(); console.log(s.includes('ell') ? 'yes':'no');"), "log: yes");
     }

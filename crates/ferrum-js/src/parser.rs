@@ -143,6 +143,12 @@ impl Parser {
                 let body = Box::new(self.statement()?);
                 return Ok(Stmt::ForIn { name, iterable, body });
             }
+            if self.eat("of") {
+                let iterable = self.expr(0)?;
+                self.expect(")")?;
+                let body = Box::new(self.statement()?);
+                return Ok(Stmt::ForOf { name, iterable, body });
+            }
             let init_val = if self.eat("=") { Some(self.expr(0)?) } else { None };
             self.eat(";");
             Some(Box::new(Stmt::Var { kind, name, init: init_val }))
@@ -314,6 +320,10 @@ impl Parser {
                         } else { self.ident()? };
                         if self.eat(":") {
                             props.push((key, self.expr(1)?));
+                        } else if self.is("(") {
+                            // Object method shorthand: foo(a) { ... }
+                            let (params, body) = self.function_tail()?;
+                            props.push((key, Expr::Function { name: None, params, body }));
                         } else {
                             props.push((key.clone(), Expr::Ident(key)));
                         }

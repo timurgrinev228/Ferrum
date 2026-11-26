@@ -38,6 +38,7 @@ pub enum Stmt {
     DoWhile { body: Box<Stmt>, cond: Expr },
     For { init: Option<Box<Stmt>>, cond: Option<Expr>, update: Option<Expr>, body: Box<Stmt> },
     ForIn { name: String, iterable: Expr, body: Box<Stmt> },
+    ForOf { name: String, iterable: Expr, body: Box<Stmt> },
     Function { name: String, params: Vec<String>, body: Vec<Stmt> },
     Return(Option<Expr>),
     Break,

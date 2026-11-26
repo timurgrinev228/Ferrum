@@ -147,6 +147,21 @@ impl Interp {
                 }
                 Ok(Value::Num(1.0))
             })));
+            g.define("setInterval", Value::Native(Rc::new(|it, a, _| {
+                if let Some(Value::Func(f)) = a.first() {
+                    it.listeners.push((usize::MAX, "timer".into(), Value::Func(f.clone())));
+                }
+                Ok(Value::Num(1.0))
+            })));
+            let json = JsObject::new(ObjKind::Plain);
+            json.borrow_mut().props.insert("stringify".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(Value::Str(json_stringify(a.first().unwrap_or(&Value::Undefined))))
+            })));
+            json.borrow_mut().props.insert("parse".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(json_parse(&a.first().map(to_string).unwrap_or_default()).unwrap_or(Value::Null))
+            })));
+            g.define("JSON", Value::Object(json));
+
             g.define("alert", Value::Native(Rc::new(|_, a, _| {
                 Ok(Value::Str(a.first().map(to_string).unwrap_or_default()))
             })));
@@ -291,6 +306,20 @@ impl Interp {
                 }
                 Flow::Normal
             }
+            Stmt::ForOf { name, iterable, body } => {
+                let obj = match self.eval(iterable, env.clone(), this.clone()) { Ok(v) => v, Err(v) => return Flow::Throw(v) };
+                let values = self.values(&obj);
+                for value in values {
+                    env.borrow_mut().define(name, value);
+                    match self.exec(body, Env::new(Some(env.clone())), this.clone()) {
+                        Flow::Normal | Flow::Continue => {}
+                        Flow::Break => break,
+                        Flow::Return(v) => return Flow::Return(v),
+                        Flow::Throw(v) => return Flow::Throw(v),
+                    }
+                }
+                Flow::Normal
+            }
             Stmt::ForIn { name, iterable, body } => {
                 let obj = match self.eval(iterable, env.clone(), this.clone()) { Ok(v) => v, Err(v) => return Flow::Throw(v) };
                 let keys = self.keys(&obj);
@@ -333,6 +362,23 @@ impl Interp {
                 }
                 flow
             }
+        }
+    }
+
+    fn values(&self, obj: &Value) -> Vec<Value> {
+        match obj {
+            Value::Object(o) => {
+                let b = o.borrow();
+                match b.kind {
+                    ObjKind::Array => {
+                        let n = to_num(b.props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                        (0..n).map(|i| b.props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect()
+                    }
+                    _ => b.props.values().cloned().collect(),
+                }
+            }
+            Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -565,6 +611,13 @@ impl Interp {
                     ObjKind::Plain => {
                         if let Some(p) = b.props.get(key) { return Some(p.clone()); }
                     }
+                }
+            }
+            Value::Native(_) => {
+                if key == "isArray" {
+                    return Some(Value::Native(Rc::new(|_, a, _| {
+                        Ok(Value::Bool(matches!(a.first(), Some(Value::Object(o)) if o.borrow().kind == ObjKind::Array)))
+                    })));
                 }
             }
             _ => {}
@@ -888,6 +941,113 @@ fn binary_op(op: &str, l: &Value, r: &Value) -> Result<Value, Value> {
         ">>" => Value::Num((to_num(l) as i64 >> (to_num(r) as u32 & 63)) as f64),
         _ => Value::Undefined,
     })
+}
+
+fn json_stringify(v: &Value) -> String {
+    match v {
+        Value::Undefined | Value::Null | Value::Func(_) | Value::Native(_) => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Num(n) => if n.is_finite() { n.to_string() } else { "null".into() },
+        Value::Str(s) => {
+            let mut out = String::from("\"");
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"),
+                    _ => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        Value::Object(o) => {
+            let b = o.borrow();
+            if b.kind == ObjKind::Array {
+                let n = to_num(b.props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                let items: Vec<String> = (0..n).map(|i| json_stringify(b.props.get(&i.to_string()).unwrap_or(&Value::Null))).collect();
+                format!("[{}]", items.join(","))
+            } else {
+                let mut keys: Vec<&String> = b.props.keys().collect();
+                keys.sort();
+                let items: Vec<String> = keys.iter().map(|k| format!("{}:{}", json_stringify(&Value::Str((*k).clone())), json_stringify(&b.props[*k]))).collect();
+                format!("{{{}}}", items.join(","))
+            }
+        }
+    }
+}
+
+struct JsonParser<'a> { s: &'a [u8], pos: usize }
+impl<'a> JsonParser<'a> {
+    fn ws(&mut self) { while self.pos < self.s.len() && self.s[self.pos].is_ascii_whitespace() { self.pos += 1; } }
+    fn eat(&mut self, c: u8) -> bool { self.ws(); if self.s.get(self.pos) == Some(&c) { self.pos += 1; true } else { false } }
+    fn string(&mut self) -> Option<String> {
+        if !self.eat(b'"') { return None; }
+        let mut out = String::new();
+        while self.pos < self.s.len() {
+            let c = self.s[self.pos]; self.pos += 1;
+            match c {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let e = *self.s.get(self.pos)?; self.pos += 1;
+                    match e { b'n' => out.push('\n'), b'r' => out.push('\r'), b't' => out.push('\t'), b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'), _ => out.push(e as char) }
+                }
+                _ => out.push(c as char),
+            }
+        }
+        None
+    }
+    fn value(&mut self) -> Option<Value> {
+        self.ws();
+        match *self.s.get(self.pos)? {
+            b'"' => Some(Value::Str(self.string()?)),
+            b'{' => {
+                self.pos += 1;
+                let o = JsObject::new(ObjKind::Plain);
+                if self.eat(b'}') { return Some(Value::Object(o)); }
+                loop {
+                    let k = self.string()?;
+                    if !self.eat(b':') { return None; }
+                    let v = self.value()?;
+                    o.borrow_mut().props.insert(k, v);
+                    if self.eat(b'}') { break; }
+                    if !self.eat(b',') { return None; }
+                }
+                Some(Value::Object(o))
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut vals = Vec::new();
+                if self.eat(b']') { return Some(Value::Object(array_of(vals))); }
+                loop {
+                    vals.push(self.value()?);
+                    if self.eat(b']') { break; }
+                    if !self.eat(b',') { return None; }
+                }
+                Some(Value::Object(array_of(vals)))
+            }
+            b't' => { self.pos += 4; Some(Value::Bool(true)) }
+            b'f' => { self.pos += 5; Some(Value::Bool(false)) }
+            b'n' => { self.pos += 4; Some(Value::Null) }
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                while self.pos < self.s.len() && matches!(self.s[self.pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') { self.pos += 1; }
+                Some(Value::Num(String::from_utf8_lossy(&self.s[start..self.pos]).parse().ok()?))
+            }
+            _ => None,
+        }
+    }
+}
+fn array_of(vals: Vec<Value>) -> Rc<RefCell<JsObject>> {
+    let o = JsObject::new(ObjKind::Array);
+    for (i, v) in vals.iter().enumerate() { o.borrow_mut().props.insert(i.to_string(), v.clone()); }
+    o.borrow_mut().props.insert("length".into(), Value::Num(vals.len() as f64));
+    o
+}
+fn json_parse(s: &str) -> Option<Value> {
+    let mut p = JsonParser { s: s.as_bytes(), pos: 0 };
+    let v = p.value()?;
+    p.ws();
+    if p.pos == p.s.len() { Some(v) } else { None }
 }
 
 fn string_prop(s: &str, key: &str) -> Option<Value> {

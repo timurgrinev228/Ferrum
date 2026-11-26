@@ -28,14 +28,14 @@ pub struct Layout {
     pub height: f32,
 }
 
+/// Width of a text run in pixels. Uses the same font metrics as the rasteriser.
 pub fn measure(text: &str, font_size: f32) -> f32 {
-    let mut w = 0.0;
-    for c in text.chars() {
-        // The bitmap font advances 6 pixels per 8-pixel em (0.75em).
-        let _ = c;
-        w += font_size * 0.75;
-    }
-    w
+    ferrum_render::measure_text(text, font_size, false)
+}
+
+/// Styled variant of [`measure`], used for bold runs and wrapping.
+pub fn measure_styled(text: &str, font_size: f32, bold: bool) -> f32 {
+    ferrum_render::measure_text(text, font_size, bold)
 }
 
 pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
@@ -74,7 +74,7 @@ fn layout_children(
         for line in lines {
             let mut cursor = x;
             for (node, text, style) in line {
-                let w = measure(&text, style.font_size);
+                let w = measure_styled(&text, style.font_size, style.font_weight >= 600);
                 let line_h = style.line_height.max(style.font_size * 1.1);
                 let idx = l.runs.len();
                 l.runs.push(Run { text, x: cursor, y: *y + (line_h - style.font_size) * 0.75, width: w, height: line_h, style, node });
@@ -155,15 +155,38 @@ fn wrap_lines(items: &[(NodeId, String, ComputedStyle)], max_width: f32) -> Vec<
     let mut lines = Vec::new();
     let mut current: Vec<(NodeId, String, ComputedStyle)> = Vec::new();
     let mut width = 0.0;
+    let max_width = max_width.max(1.0);
     for (node, text, style) in items {
-        for word in split_words(text) {
-            let w = measure(&word, style.font_size);
+        let bold = style.font_weight >= 600;
+        for token in split_words(text) {
+            if token.trim().is_empty() && current.is_empty() { continue; }
+            let w = measure_styled(&token, style.font_size, bold);
             if width + w > max_width && !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
                 width = 0.0;
+                if token.trim().is_empty() { continue; }
             }
-            width += w;
-            current.push((*node, word, style.clone()));
+            if w <= max_width {
+                width += w;
+                current.push((*node, token, style.clone()));
+                continue;
+            }
+            // A single word wider than the line: break it at character boundaries.
+            let mut chunk = String::new();
+            for ch in token.chars() {
+                let char_w = measure_styled(&ch.to_string(), style.font_size, bold);
+                let chunk_w = measure_styled(&chunk, style.font_size, bold);
+                if !chunk.is_empty() && width + chunk_w + char_w > max_width {
+                    current.push((*node, std::mem::take(&mut chunk), style.clone()));
+                    lines.push(std::mem::take(&mut current));
+                    width = 0.0;
+                }
+                chunk.push(ch);
+            }
+            if !chunk.is_empty() {
+                width += measure_styled(&chunk, style.font_size, bold);
+                current.push((*node, chunk, style.clone()));
+            }
         }
     }
     if !current.is_empty() { lines.push(current); }
@@ -195,5 +218,35 @@ mod tests {
         assert!(l.runs.len() > 1);
         assert!(l.runs.iter().any(|r| r.text.contains("second")));
         assert!(l.height > 16.0);
+    }
+
+    #[test]
+    fn cyrillic_measure_uses_renderer_metrics() {
+        let w = measure("Привет мир — batya@server", 16.0);
+        assert!(w > 100.0, "implausibly narrow: {w}");
+        assert_eq!(w, ferrum_render::measure_text("Привет мир — batya@server", 16.0, false));
+        assert!(measure("Ш", 16.0) > measure("I", 16.0));
+    }
+
+    #[test]
+    fn cyrillic_text_wraps_inside_box() {
+        let dom = ferrum_html::parse(
+            "<html><body><div style='width:100px'>Привет мир, это длинный русский текст для переноса</div></body></html>",
+        );
+        let l = layout(&dom, &[], 240.0);
+        assert!(l.runs.len() > 2, "expected several wrapped lines");
+        assert!(l.runs.iter().any(|r| r.text.contains("Привет")));
+        for run in &l.runs {
+            assert!(run.width <= 101.0, "run overflows its 100px box: {:?}", run);
+        }
+    }
+
+    #[test]
+    fn long_word_is_broken() {
+        let items = vec![(0usize, "Оченьдлинноенеразрывноеслово".into(),
+            ferrum_css::ComputedStyle { font_size: 16.0, ..Default::default() })];
+        let lines = wrap_lines(&items, 40.0);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().flatten().all(|(_, text, _)| measure(text, 16.0) <= 41.0));
     }
 }

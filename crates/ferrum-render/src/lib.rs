@@ -1,8 +1,291 @@
-//! Software rasteriser: RGBA surface, rectangle/line drawing and a bitmap font.
+//! Software rasteriser: RGBA surface, rectangle/line drawing and Unicode text.
+//!
+//! Text is rendered with TTF outlines through `fontdue`. System fonts are
+//! discovered at runtime (DejaVu Sans first, then Noto/Liberation/Adwaita);
+//! a small symbol fallback font covers characters absent from the main face.
+//! The original 5x7 bitmap font remains as a last-resort fallback.
 
 use ferrum_image::{Image, encode_png};
+use fontdue::{Font, FontSettings};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub fn rgba(c: u32) -> [u8; 4] { [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8] }
+
+/// Glyph slots: 0 = regular face, 1 = bold face, 2.. = fallback faces, 255 = bitmap.
+const SLOT_BITMAP: u8 = 255;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey { ch: char, size_q: u16, slot: u8 }
+
+#[derive(Clone)]
+struct Glyph {
+    xmin: i32,
+    ymin: i32,
+    width: usize,
+    height: usize,
+    bitmap: Vec<u8>,
+}
+
+struct FontSet {
+    regular: Option<Font>,
+    bold: Option<Font>,
+    fallbacks: Vec<Font>,
+}
+
+impl FontSet {
+    fn load() -> Self {
+        let regular = load_font(&font_names(&[
+            "DejaVuSans.ttf", "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf",
+            "AdwaitaSans-Regular.ttf", "FreeSans.ttf", "Arial.ttf",
+        ]));
+        let bold = load_font(&font_names(&[
+            "DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf", "LiberationSans-Bold.ttf",
+            "AdwaitaSans-Bold.ttf", "FreeSansBold.ttf", "Arial-Bold.ttf",
+        ]));
+        // Outline-only faces that cover symbols and emoji-like pictographs
+        // (Noto Color Emoji is a bitmap CBDT face and cannot be rasterised here).
+        let mut fallbacks = Vec::new();
+        for name in [
+            "NotoSansSymbols2-Regular.ttf", "NotoSansSymbols-Regular.ttf",
+            "DejaVuSans.ttf", "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf",
+            "MesloLGSNF-Regular.ttf", "Symbola.ttf",
+        ] {
+            if let Some(font) = load_font(&font_names(&[name])) { fallbacks.push(font); }
+        }
+        Self { regular, bold, fallbacks }
+    }
+
+    fn has_ttf(&self) -> bool { self.regular.is_some() }
+
+    fn font(&self, slot: u8) -> Option<&Font> {
+        match slot {
+            0 => self.regular.as_ref(),
+            1 => self.bold.as_ref(),
+            n => self.fallbacks.get(n as usize - 2),
+        }
+    }
+}
+
+thread_local! {
+    static FONTS: RefCell<Option<FontSet>> = const { RefCell::new(None) };
+    static GLYPHS: RefCell<HashMap<GlyphKey, Arc<Glyph>>> = RefCell::new(HashMap::new());
+}
+
+fn font_names(names: &[&str]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some(env) = std::env::var_os("FERRUM_FONT") { out.push(PathBuf::from(env)); }
+    if let Some(env) = std::env::var_os("FERRUM_FONT_BOLD") { out.push(PathBuf::from(env)); }
+    // Directories first: cheap and covers the usual distro layouts.
+    for dir in ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu",
+                "/usr/share/fonts/noto", "/usr/share/fonts/liberation",
+                "/usr/share/fonts/Adwaita", "/usr/share/fonts/truetype/freefont"] {
+        for name in names {
+            let path = Path::new(dir).join(name);
+            if path.is_file() { out.push(path); }
+        }
+    }
+    if !out.is_empty() { return out; }
+    // Fall back to a bounded walk for unusual font installations.
+    let mut roots = vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        roots.push(home.join(".fonts"));
+        roots.push(home.join(".local/share/fonts"));
+    }
+    roots.push(PathBuf::from("/bedrock/cross/fonts"));
+    for root in roots {
+        for name in names {
+            if let Some(path) = find_file(&root, name, 0) { out.push(path); }
+        }
+    }
+    out
+}
+
+fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    if depth > 5 { return None; }
+    let mut subdirs = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() { subdirs.push(path); continue; }
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)) {
+            return Some(path);
+        }
+    }
+    for dir in subdirs {
+        if let Some(found) = find_file(&dir, name, depth + 1) { return Some(found); }
+    }
+    None
+}
+
+fn load_font(paths: &[PathBuf]) -> Option<Font> {
+    for path in paths {
+        if !path.is_file() { continue; }
+        if let Ok(data) = std::fs::read(path) {
+            if let Ok(font) = Font::from_bytes(data, FontSettings::default()) { return Some(font); }
+        }
+    }
+    None
+}
+
+fn quantize(size: f32) -> f32 {
+    ((size.max(1.0) * 4.0).round() / 4.0).max(1.0)
+}
+
+fn size_key(px: f32) -> u16 { (px * 4.0).round() as u16 }
+
+fn covers(font: &Font, ch: char) -> bool { font.chars().contains_key(&ch) }
+
+struct Resolved { slot: u8, advance: f32 }
+
+fn resolve(set: &FontSet, ch: char, px: f32, bold: bool) -> Resolved {
+    let primary = if bold && set.bold.as_ref().is_some_and(|f| covers(f, ch)) {
+        1
+    } else if set.regular.as_ref().is_some_and(|f| covers(f, ch)) {
+        0
+    } else {
+        SLOT_BITMAP
+    };
+    if primary != SLOT_BITMAP {
+        let advance = set.font(primary).map(|f| f.metrics(ch, px).advance_width).unwrap_or(px * 0.5);
+        return Resolved { slot: primary, advance };
+    }
+    for (i, font) in set.fallbacks.iter().enumerate() {
+        if covers(font, ch) {
+            return Resolved { slot: (i + 2) as u8, advance: font.metrics(ch, px).advance_width };
+        }
+    }
+    if let Some(scale) = bitmap_scale(ch, px) {
+        return Resolved { slot: SLOT_BITMAP, advance: 6.0 * scale };
+    }
+    // Unknown codepoint: prefer the face's own "missing glyph" over the
+    // 5x7 bitmap question mark, but keep a usable advance.
+    if let Some(font) = set.regular.as_ref().or(set.bold.as_ref()) {
+        return Resolved { slot: 0, advance: font.metrics(ch, px).advance_width };
+    }
+    Resolved { slot: SLOT_BITMAP, advance: px * 0.5 }
+}
+
+fn rasterize_glyph(set: &FontSet, key: GlyphKey, px: f32) -> Arc<Glyph> {
+    if let Some(font) = set.font(key.slot) {
+        let (m, bitmap) = font.rasterize(key.ch, px);
+        return Arc::new(Glyph {
+            xmin: m.xmin, ymin: m.ymin, width: m.width, height: m.height, bitmap,
+        });
+    }
+    let scale = bitmap_scale(key.ch, px).unwrap_or_else(|| (px / 8.0).max(1.0));
+    Arc::new(bitmap_glyph(key.ch, scale))
+}
+
+fn bitmap_scale(ch: char, px: f32) -> Option<f32> {
+    if FONT.iter().any(|(c, _)| *c == ch) { Some((px / 8.0).max(1.0)) } else { None }
+}
+
+fn bitmap_glyph(ch: char, scale: f32) -> Glyph {
+    let rows = glyph(ch);
+    let w = ((5.0 * scale).ceil() as usize).max(1);
+    let h = ((7.0 * scale).ceil() as usize).max(1);
+    let mut bitmap = vec![0u8; w * h];
+    let pixel = (scale * 0.8).ceil().max(1.0) as usize;
+    for (row, bits) in rows.iter().enumerate() {
+        for col in 0..5 {
+            if bits & (1 << (4 - col)) == 0 { continue; }
+            let px = (col as f32 * scale) as usize;
+            let py = (row as f32 * scale) as usize;
+            for y in py..(py + pixel).min(h) {
+                for x in px..(px + pixel).min(w) { bitmap[y * w + x] = 255; }
+            }
+        }
+    }
+    Glyph { xmin: 0, ymin: 0, width: w, height: h, bitmap }
+}
+
+struct Placement { line: u16, x: f32, slot: u8, glyph: Arc<Glyph> }
+
+struct TextShape {
+    placements: Vec<Placement>,
+    width: f32,
+    ascent: f32,
+}
+
+/// Shape text with real font metrics. When `raster` is false only widths are
+/// computed (used for measuring and wrapping); the pen logic is identical.
+fn shape_text(text: &str, size: f32, bold: bool, raster: bool) -> TextShape {
+    let px = quantize(size);
+    FONTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let set = slot.get_or_insert_with(FontSet::load);
+        let ascent = set.font(if bold { 1 } else { 0 })
+            .or(set.regular.as_ref())
+            .and_then(|f| f.horizontal_line_metrics(px))
+            .map(|m| m.ascent)
+            .unwrap_or(px * 0.875);
+        GLYPHS.with(|cache_cell| {
+            let mut cache = cache_cell.borrow_mut();
+            let mut placements = Vec::new();
+            let mut pen: f32 = 0.0;
+            let mut width: f32 = 0.0;
+            let mut line_w: f32 = 0.0;
+            let mut line = 0u16;
+            let mut prev: Option<(char, u8)> = None;
+            for ch in text.chars() {
+                match ch {
+                    '\n' => {
+                        width = width.max(line_w);
+                        line_w = 0.0; pen = 0.0; prev = None; line += 1;
+                        continue;
+                    }
+                    '\r' => continue,
+                    '\t' => {
+                        let space = resolve(set, ' ', px, bold).advance;
+                        pen += space * 4.0;
+                        line_w = line_w.max(pen);
+                        prev = None;
+                        continue;
+                    }
+                    _ => {}
+                }
+                let r = resolve(set, ch, px, bold);
+                if let Some((left, left_slot)) = prev {
+                    if left_slot == r.slot {
+                        pen += set.font(r.slot)
+                            .and_then(|f| f.horizontal_kern(left, ch, px))
+                            .unwrap_or(0.0);
+                    }
+                }
+                if raster {
+                    let key = GlyphKey { ch, size_q: size_key(px), slot: r.slot };
+                    let glyph = cache.entry(key).or_insert_with(|| rasterize_glyph(set, key, px)).clone();
+                    placements.push(Placement { line, x: pen, slot: r.slot, glyph });
+                }
+                pen += r.advance;
+                line_w = line_w.max(pen);
+                prev = Some((ch, r.slot));
+            }
+            width = width.max(line_w);
+            TextShape { placements, width, ascent }
+        })
+    })
+}
+
+/// Width of a text run in pixels using real font metrics, including kerning.
+pub fn measure_text(text: &str, size: f32, bold: bool) -> f32 {
+    shape_text(text, size, bold, false).width
+}
+
+/// Ascent of the currently selected font at `size` (pixels above baseline).
+pub fn font_ascent(size: f32) -> f32 { shape_text("", size, false, false).ascent }
+
+/// True when a TTF face with outlines was loaded from the system.
+pub fn has_ttf_font() -> bool {
+    FONTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let set = slot.get_or_insert_with(FontSet::load);
+        set.has_ttf()
+    })
+}
 
 pub struct Raster { pub width: usize, pub height: usize, pub pixels: Vec<u8> }
 impl Raster {
@@ -53,26 +336,49 @@ impl Raster {
             }
         }
     }
+
+    /// Draw a text run. `x, y` is the top-left of the line box; glyphs are
+    /// placed relative to the font baseline derived from it.
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: u32, size: f32, bold: bool) {
-        let scale = (size / 8.0).max(1.0);
-        let mut cx = x;
-        for ch in text.chars() {
-            let glyph = glyph(ch);
-            for (row, bits) in glyph.iter().enumerate() {
-                for col in 0..5 {
-                    if bits & (1 << (4 - col)) != 0 {
-                        let px = cx + (col as f32 * scale) as i32;
-                        let py = y + (row as f32 * scale) as i32;
-                        let w = (scale * 0.8).ceil().max(1.0) as i32;
-                        self.rect(px, py, w, w, color);
-                        if bold { self.rect(px + 1, py, w, w, color); }
-                    }
-                }
+        let shaped = shape_text(text, size, bold, true);
+        let line_step = (shaped.ascent * 1.35).round().max(1.0);
+        for p in shaped.placements {
+            // fontdue's ymin is measured upward from the baseline, screen y grows down.
+            let gx = (x as f32 + p.x + p.glyph.xmin as f32).round() as i32;
+            let gy = (y as f32 + p.line as f32 * line_step + shaped.ascent
+                - p.glyph.ymin as f32 - p.glyph.height as f32).round() as i32;
+            self.blit(gx, gy, &p.glyph, color, 255);
+            // Synthetic bold when no real bold face is available for this glyph.
+            if bold && p.slot != 1 && p.slot != SLOT_BITMAP {
+                self.blit(gx + 1, gy, &p.glyph, color, 110);
             }
-            cx += (6.0 * scale) as i32;
         }
     }
-    pub fn text_width(&self, text: &str, size: f32) -> i32 { (text.chars().count() as f32 * 6.0 * (size / 8.0).max(1.0)) as i32 }
+
+    fn blit(&mut self, x: i32, y: i32, glyph: &Glyph, color: u32, gain: u32) {
+        let src = rgba(color);
+        let base_alpha = if src[3] == 0 { 255 } else { src[3] } as u32;
+        let out_color = color & 0x00ff_ffff;
+        for row in 0..glyph.height {
+            for col in 0..glyph.width {
+                let coverage = glyph.bitmap[row * glyph.width + col] as u32;
+                if coverage == 0 { continue; }
+                let alpha = (coverage * base_alpha / 255 * gain / 255).clamp(0, 255);
+                if alpha == 0 { continue; }
+                self.set(x + col as i32, y + row as i32, out_color | (alpha << 24));
+            }
+        }
+    }
+
+    pub fn text_width(&self, text: &str, size: f32) -> i32 {
+        measure_text(text, size, false).ceil() as i32
+    }
+
+    /// Width with an explicit style (bold faces have different advances).
+    pub fn text_width_styled(&self, text: &str, size: f32, bold: bool) -> i32 {
+        measure_text(text, size, bold).ceil() as i32
+    }
+
     pub fn to_image(&self) -> Image {
         let mut img = Image::new(self.width, self.height);
         img.data.copy_from_slice(&self.pixels);
@@ -116,6 +422,7 @@ const FONT: &[(char, [u8; 7])] = &[
     ('y', [0,17,17,15,1,1,14]), ('z', [0,0,31,2,4,8,31]), ('{', [2,4,4,8,4,4,2]),
     ('|', [4,4,4,4,4,4,4]), ('}', [8,4,4,2,4,4,8]), ('~', [0,0,0,10,0,0,0]),
 ];
+
 fn glyph(c: char) -> [u8; 7] {
     FONT.iter().find(|(ch, _)| *ch == c).map(|(_, g)| *g)
         .unwrap_or([14, 17, 1, 2, 4, 0, 4]) // '?' for unsupported characters
@@ -124,6 +431,16 @@ fn glyph(c: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn coverage(ch: char, size: f32, bold: bool) -> Vec<u8> {
+        let shaped = shape_text(&ch.to_string(), size, bold, true);
+        shaped.placements.first().map(|p| p.glyph.bitmap.clone()).unwrap_or_default()
+    }
+
+    fn ink(ch: char, size: f32, bold: bool) -> usize {
+        coverage(ch, size, bold).iter().filter(|&&v| v > 0).count()
+    }
+
     #[test]
     fn raster_drawing() {
         let mut r = Raster::new(40, 20, 0xffffffff);
@@ -131,5 +448,57 @@ mod tests {
         assert_eq!(r.pixels[(2 * 40 + 2) * 4..(2 * 40 + 2) * 4 + 3], [0x11, 0x22, 0x33]);
         r.text(1, 1, "Hi", 0xff000000, 8.0, false);
         r.save_png("/tmp/ferrum-render-test.png").unwrap();
+    }
+
+    #[test]
+    fn ttf_font_is_loaded() {
+        assert!(has_ttf_font(), "expected a system TTF font with Cyrillic support");
+    }
+
+    #[test]
+    fn cyrillic_glyphs_are_not_boxes() {
+        for ch in ['П', 'р', 'и', 'в', 'е', 'т', 'м', 'и', 'р', '—', 'ё'] {
+            assert!(ink(ch, 16.0, false) > 0, "empty glyph for {ch}");
+        }
+        assert_ne!(coverage('П', 16.0, false), coverage('Ш', 16.0, false));
+        assert_ne!(coverage('П', 16.0, false), coverage('?', 16.0, false));
+        assert!(measure_text("Привет мир", 16.0, false) > 0.0);
+    }
+
+    #[test]
+    fn login_screen_text_measures_and_draws() {
+        let text = "Вход — batya@server";
+        let w = measure_text(text, 16.0, false);
+        assert!(w > 100.0, "implausibly narrow: {w}");
+        let shaped = shape_text(text, 16.0, false, true);
+        assert!(shaped.placements.len() > 10);
+        assert!(shaped.placements.iter().all(|p| p.glyph.bitmap.iter().any(|&v| v > 0)
+            || p.glyph.width == 0));
+        let mut r = Raster::new(w.ceil() as usize + 8, 32, 0xffffffff);
+        r.text(4, 2, text, 0xff000000, 16.0, false);
+        assert!(r.pixels.chunks_exact(4).any(|p| p[0] < 200), "nothing was drawn");
+        r.save_png("/tmp/ferrum-cyrillic-test.png").unwrap();
+    }
+
+    #[test]
+    fn mixed_scripts_and_punctuation() {
+        let text = "Привет, batya@server! 123 — готово.";
+        let w = measure_text(text, 14.0, false);
+        assert!(w > 150.0, "implausibly narrow: {w}");
+        let bold_w = measure_text(text, 14.0, true);
+        assert!(bold_w > 0.0 && (bold_w - w).abs() < w * 0.5);
+        assert!(ink('⚡', 16.0, false) > 0, "symbol fallback missing for ⚡");
+        assert!(ink('👁', 16.0, false) > 0, "symbol fallback missing for 👁");
+    }
+
+    #[test]
+    fn width_tracks_wrapping_and_newlines() {
+        let one = measure_text("Привет мир", 16.0, false);
+        let two = measure_text("Привет мир Привет мир", 16.0, false);
+        assert!(two > one * 1.8);
+        let two_lines = measure_text("Привет\nмир", 16.0, false);
+        assert!(two_lines < two);
+        assert_eq!(shape_text("a\nb", 16.0, false, true).placements.iter()
+            .map(|p| p.line).max().unwrap_or(0), 1);
     }
 }

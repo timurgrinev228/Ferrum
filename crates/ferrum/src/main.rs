@@ -199,7 +199,14 @@ fn draw_box(r: &mut Raster, page: &Page, b: &LayoutBox, oy: i32) {
         r.border(x, y, w, h, b.style.border_color, b.style.border_width.top.ceil() as i32);
     }
     if let Some(id) = b.node {
-        if let Some(img) = page.images.get(&id) { r.image(x, y, img); }
+        if let Some(img) = page.images.get(&id) {
+            if w > 0 && h > 0 && (img.width != w as usize || img.height != h as usize) {
+                let scaled = img.resize_nearest(w as usize, h as usize);
+                r.image(x, y, &scaled);
+            } else {
+                r.image(x, y, img);
+            }
+        }
     }
 }
 

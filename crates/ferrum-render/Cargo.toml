@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 ferrum-image.workspace = true
+fontdue = "0.9.5"

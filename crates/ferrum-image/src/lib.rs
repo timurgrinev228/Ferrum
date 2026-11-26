@@ -17,6 +17,19 @@ impl Image {
         let i = (y * self.width + x) * 4;
         self.data[i..i + 4].try_into().unwrap()
     }
+    /// Nearest-neighbour resize; browsers need this to fit images into layout boxes.
+    pub fn resize_nearest(&self, width: usize, height: usize) -> Image {
+        let mut out = Image::new(width, height);
+        for y in 0..height {
+            let sy = (y * self.height / height.max(1)).min(self.height.saturating_sub(1));
+            for x in 0..width {
+                let sx = (x * self.width / width.max(1)).min(self.width.saturating_sub(1));
+                out.data[(y * width + x) * 4..(y * width + x) * 4 + 4]
+                    .copy_from_slice(&self.data[(sy * self.width + sx) * 4..(sy * self.width + sx) * 4 + 4]);
+            }
+        }
+        out
+    }
     pub fn blend(&mut self, x: usize, y: usize, rgba: [u8; 4]) {
         let old = self.get(x, y);
         let a = rgba[3] as u16;

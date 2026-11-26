@@ -202,6 +202,7 @@ pub fn compute(dom: &Dom, id: NodeId, sheets: &[Stylesheet], parent: Option<&Com
             "table", "tr", "hr", "body", "html", "center",
         ];
         if BLOCK.contains(&tag) && style.display == Display::Inline { style.display = Display::Block; }
+        if tag == "img" && style.display == Display::Inline { style.display = Display::InlineBlock; }
         match tag {
             "h1" => style.font_size = 32.0,
             "h2" => style.font_size = 24.0,

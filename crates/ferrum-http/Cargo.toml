@@ -1,0 +1,10 @@
+[package]
+name = "ferrum-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrum-url.workspace = true
+ferrum-compress.workspace = true
+ferrum-tls.workspace = true

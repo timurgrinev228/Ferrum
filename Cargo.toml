@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ferrum-url",
+    "crates/ferrum-compress",
+    "crates/ferrum-crypto",
+    "crates/ferrum-tls",
+    "crates/ferrum-http",
+    "crates/ferrum-html",
+    "crates/ferrum-css",
+    "crates/ferrum-js",
+    "crates/ferrum-layout",
+    "crates/ferrum-image",
+    "crates/ferrum-render",
+    "crates/ferrum-codec",
+    "crates/ferrum",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Ferrum contributors"]
+repository = "https://github.com/timurgrinev228/Ferrum"
+
+[workspace.dependencies]
+ferrum-url = { path = "crates/ferrum-url" }
+ferrum-compress = { path = "crates/ferrum-compress" }
+ferrum-crypto = { path = "crates/ferrum-crypto" }
+ferrum-tls = { path = "crates/ferrum-tls" }
+ferrum-http = { path = "crates/ferrum-http" }
+ferrum-html = { path = "crates/ferrum-html" }
+ferrum-css = { path = "crates/ferrum-css" }
+ferrum-js = { path = "crates/ferrum-js" }
+ferrum-layout = { path = "crates/ferrum-layout" }
+ferrum-image = { path = "crates/ferrum-image" }
+ferrum-render = { path = "crates/ferrum-render" }
+ferrum-codec = { path = "crates/ferrum-codec" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,8 @@
+[package]
+name = "ferrum-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrum-image.workspace = true

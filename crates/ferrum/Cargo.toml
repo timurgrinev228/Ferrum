@@ -1,0 +1,22 @@
+[package]
+name = "ferrum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ferrum"
+path = "src/main.rs"
+
+[dependencies]
+ferrum-url.workspace = true
+ferrum-http.workspace = true
+ferrum-html.workspace = true
+ferrum-css.workspace = true
+ferrum-js.workspace = true
+ferrum-layout.workspace = true
+ferrum-render.workspace = true
+ferrum-image.workspace = true
+ferrum-codec.workspace = true
+winit = "0.30"
+softbuffer = "0.4"

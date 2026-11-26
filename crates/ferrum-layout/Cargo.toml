@@ -1,0 +1,9 @@
+[package]
+name = "ferrum-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrum-html.workspace = true
+ferrum-css.workspace = true

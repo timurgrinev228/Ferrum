@@ -25,7 +25,7 @@ struct Options {
 
 fn parse_args() -> Options {
     let mut o = Options {
-        url: "https://example.com".into(), headless: false, screenshot: None,
+        url: "ferrum://home".into(), headless: false, screenshot: None,
         dump_dom: false, insecure: false, width: 1024, height: 768,
     };
     let mut args = std::env::args().skip(1);
@@ -59,7 +59,22 @@ struct Page {
     html: String,
 }
 
+const HOME_HTML: &str = "<html><head><title>Ferrum</title><style>body{font-size:16px}h1{font-size:28px}#box{width:600px;padding:12px}a{color:#0645ad}</style></head><body><div id='box'><h1>Ferrum</h1><p>A browser written from scratch in Rust.</p><p>Type a URL in the address bar and press Enter to navigate.</p><p>Try http://example.com or a local server.</p></div></body></html>";
+
+fn builtin_page(html: &str, url: &str, width: f32) -> Page {
+    let dom = ferrum_html::parse(html);
+    let title = dom.title();
+    let layout = layout(&dom, &[], width);
+    Page {
+        url: Url::parse(url).unwrap_or_else(|_| Url::parse("about:blank").unwrap()),
+        title, dom, scripts: Vec::new(), sheets: Vec::new(), layout,
+        images: HashMap::new(), html: html.to_string(),
+    }
+}
+
 fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String> {
+    if url == "about:blank" { return Ok(builtin_page("<html><body></body></html>", url, width)); }
+    if url.starts_with("ferrum://") { return Ok(builtin_page(HOME_HTML, url, width)); }
     let response: Response = client.get(url).map_err(|e| e.to_string())?;
     let base = response.url.clone();
     let html = response.text();
@@ -127,7 +142,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     })
 }
 
-fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool) -> Raster {
+fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool) -> Raster {
     let mut r = Raster::new(width, height, 0xfff5f5f5);
     if browser {
         r.rect(0, 0, width as i32, TOOLBAR_H, 0xffe8e8e8);
@@ -140,7 +155,12 @@ fn render_page(page: &Page, width: usize, height: usize, address: &str, browser:
         r.text(69, 13, "R", 0xff222222, 10.0, false);
         r.rect(94, 8, (width as i32 - 104).max(20), 26, 0xffffffff);
         r.border(94, 8, (width as i32 - 104).max(20), 26, 0xff999999, 1);
-        r.text(100, 13, address, 0xff222222, 10.0, false);
+        let shown = if address.is_empty() && editing { "Type a URL and press Enter" } else { address };
+        r.text(100, 13, shown, if address.is_empty() { 0xff777777 } else { 0xff222222 }, 10.0, false);
+        if editing {
+            let caret = 100 + r.text_width(address, 10.0);
+            r.rect(caret, 12, 2, 18, 0xff222222);
+        }
     }
     let oy = if browser { TOOLBAR_H } else { 0 };
     for b in &page.layout.boxes {
@@ -201,7 +221,7 @@ fn main() {
         Ok(mut page) => {
             if opts.dump_dom { println!("{}", page.dom.serialize(page.dom.root)); }
             if opts.headless || opts.screenshot.is_some() {
-                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless);
+                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false);
                 if let Some(path) = &opts.screenshot {
                     if let Err(e) = raster.save_png(path) { eprintln!("screenshot error: {e}"); }
                 }
@@ -217,7 +237,13 @@ fn main() {
             }
             run_gui(&mut client, &mut page, &opts);
         }
-        Err(e) => { eprintln!("load failed: {e}"); std::process::exit(1); }
+        Err(e) => {
+            eprintln!("load failed: {e}");
+            if opts.headless || opts.screenshot.is_some() { std::process::exit(1); }
+            let html = format!("<html><head><title>Error</title><style>body{{font-size:16px}}</style></head><body><h1>Could not load page</h1><p>{e}</p></body></html>");
+            let mut page = builtin_page(&html, "ferrum://error", (opts.width - 16) as f32);
+            run_gui(&mut client, &mut page, &opts);
+        }
     }
 }
 
@@ -240,6 +266,31 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         editing: bool,
         dirty: bool,
         cursor: (f32, f32),
+        history: Vec<String>,
+        hist_idx: usize,
+    }
+    impl<'a> App<'a> {
+        fn navigate(&mut self, target: String, push: bool) {
+            match load_page(self.client, &target, (self.opts.width - 16) as f32) {
+                Ok(p) => {
+                    *self.page = p;
+                    self.address = self.page.url.to_string();
+                    if push {
+                        self.history.truncate(self.hist_idx + 1);
+                        self.history.push(self.address.clone());
+                        self.hist_idx = self.history.len() - 1;
+                    }
+                    self.dirty = true;
+                }
+                Err(e) => {
+                    eprintln!("nav error: {e}");
+                    let html = format!("<html><body><h1>Could not load page</h1><p>{e}</p></body></html>");
+                    *self.page = builtin_page(&html, "ferrum://error", (self.opts.width - 16) as f32);
+                    self.address = target;
+                    self.dirty = true;
+                }
+            }
+        }
     }
     impl<'a> ApplicationHandler for App<'a> {
         fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -261,34 +312,62 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                     if let Some(s) = &mut self.surface { let _ = s.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap()); }
                     self.dirty = true;
                 }
-                WindowEvent::KeyboardInput { event: KeyEvent { state: ElementState::Pressed, logical_key, .. }, .. } => {
+                WindowEvent::KeyboardInput { event: KeyEvent { state: ElementState::Pressed, logical_key, text, .. }, .. } => {
+                    let mut consumed = false;
+                    if self.editing {
+                        if let Some(t) = text {
+                            if !t.is_empty() { self.address.push_str(&t); self.dirty = true; consumed = true; }
+                        }
+                    }
+                    if consumed { return; }
                     match logical_key {
                         Key::Named(NamedKey::Enter) => {
-                            let target = self.address.clone();
+                            let mut target = self.address.trim().to_string();
+                            if !target.is_empty() && !target.contains("://") { target = format!("http://{target}"); }
                             self.editing = false;
-                            match load_page(self.client, &target, (self.opts.width - 16) as f32) {
-                                Ok(p) => { *self.page = p; self.dirty = true; }
-                                Err(e) => eprintln!("nav error: {e}"),
-                            }
+                            self.navigate(target, true);
                         }
-                        Key::Named(NamedKey::Backspace) => { self.address.pop(); self.dirty = true; }
-                        Key::Character(c) => { self.address.push_str(&c); self.dirty = true; }
+                        Key::Named(NamedKey::Escape) => {
+                            self.editing = false;
+                            self.address = self.page.url.to_string();
+                            self.dirty = true;
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            if self.editing { self.address.pop(); self.dirty = true; }
+                        }
+                        Key::Character(c) => {
+                            if self.editing { self.address.push_str(&c); self.dirty = true; }
+                        }
                         _ => {}
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => { self.cursor = (position.x as f32, position.y as f32); }
                 WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                     let (mx, my) = self.cursor;
-                    if my >= TOOLBAR_H as f32 {
-                        if let Some(href) = link_at(self.page, mx, my - TOOLBAR_H as f32) {
-                            let target = self.page.url.join(&href).map(|u| u.to_string()).unwrap_or(href);
-                            match load_page(self.client, &target, (self.opts.width - 16) as f32) {
-                                Ok(p) => { *self.page = p; self.address = self.page.url.to_string(); self.dirty = true; }
-                                Err(e) => eprintln!("nav error: {e}"),
+                    if my < TOOLBAR_H as f32 {
+                        if mx < 30.0 {
+                            if self.hist_idx > 0 {
+                                self.hist_idx -= 1;
+                                let target = self.history[self.hist_idx].clone();
+                                self.navigate(target, false);
                             }
+                        } else if mx < 58.0 {
+                            if self.hist_idx + 1 < self.history.len() {
+                                self.hist_idx += 1;
+                                let target = self.history[self.hist_idx].clone();
+                                self.navigate(target, false);
+                            }
+                        } else if mx < 86.0 {
+                            let target = self.address.clone();
+                            self.navigate(target, false);
+                        } else if mx > 94.0 {
+                            self.editing = true;
+                            self.address.clear();
+                            self.dirty = true;
                         }
-                    } else if mx > 94.0 {
-                        self.editing = true;
+                    } else if let Some(href) = link_at(self.page, mx, my - TOOLBAR_H as f32) {
+                        let target = self.page.url.join(&href).map(|u| u.to_string()).unwrap_or(href);
+                        self.navigate(target, true);
                     }
                 }
                 _ => {}
@@ -301,7 +380,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 let size = win.inner_size();
                 let _ = surface.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap());
                 if let Ok(mut buf) = surface.buffer_mut() {
-                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true);
+                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true, self.editing);
                     for (dst, src) in buf.iter_mut().zip(raster.pixels.chunks_exact(4)) {
                         *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16 | (src[1] as u32) << 8 | src[2] as u32;
                     }
@@ -312,10 +391,12 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
     }
 
     let event_loop = EventLoop::new().unwrap();
-    let address = page.url.to_string();
+    let address = String::new();
+    let history = vec![page.url.to_string()];
     let mut app = App {
         client, page, opts, window: None, surface: None, context: None,
-        address, editing: false, dirty: true, cursor: (0.0, 0.0),
+        address, editing: true, dirty: true, cursor: (0.0, 0.0),
+        history, hist_idx: 0,
     };
     event_loop.run_app(&mut app).unwrap();
 }

@@ -353,10 +353,7 @@ pub fn parse(input: &str) -> Dom {
                     }
                 }
                 if matches!(tag.as_str(), "p" | "li" | "dt" | "dd" | "tr" | "td" | "th" | "option") {
-                    while stack.len() > 1 {
-                        let t = dom.tag(*stack.last().unwrap()).unwrap_or("").to_string();
-                        if t == tag { stack.pop(); break; }
-                        if matches!(t.as_str(), "html" | "body" | "table" | "ul" | "ol" | "select") { break; }
+                    while stack.len() > 1 && dom.tag(*stack.last().unwrap()) == Some(tag.as_str()) {
                         stack.pop();
                     }
                 }

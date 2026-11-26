@@ -111,15 +111,7 @@ impl Dom {
     pub fn matches(&self, id: NodeId, selector: &str) -> bool {
         let selector = selector.trim();
         if selector.is_empty() { return false; }
-        let simple = |s: &str| -> bool {
-            if let Some(tag) = s.strip_prefix('*') { return tag.is_empty() || self.tag(id) == Some(tag); }
-            if let Some(cls) = s.strip_prefix('.') {
-                return self.attr(id, "class").map(|c| c.split_whitespace().any(|x| x == cls)).unwrap_or(false);
-            }
-            if let Some(ids) = s.strip_prefix('#') { return self.attr(id, "id") == Some(ids); }
-            self.tag(id).map(|t| t.eq_ignore_ascii_case(s)).unwrap_or(false)
-        };
-        if let Some(parts) = selector.strip_suffix('*') { let _ = parts; }
+        let simple = |s: &str| -> bool { match_simple(self, id, s) };
         if selector.contains(' ') {
             let parts: Vec<&str> = selector.split_whitespace().collect();
             if !simple(parts.last().unwrap()) { return false; }
@@ -163,12 +155,52 @@ impl Dom {
     }
 }
 
-fn simple_at(dom: &Dom, id: NodeId, s: &str) -> bool {
-    if let Some(cls) = s.strip_prefix('.') {
-        return dom.attr(id, "class").map(|c| c.split_whitespace().any(|x| x == cls)).unwrap_or(false);
+fn simple_at(dom: &Dom, id: NodeId, s: &str) -> bool { match_simple(dom, id, s) }
+
+/// Match a compound selector: `div.foo#bar[data-x]:first-child`.
+fn match_simple(dom: &Dom, id: NodeId, s: &str) -> bool {
+    if !dom.is_element(id) { return false; }
+    let bytes = s.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'*')) { end += 1; }
+    let tag = &s[..end];
+    if !tag.is_empty() && tag != "*" && !dom.tag(id).map(|t| t.eq_ignore_ascii_case(tag)).unwrap_or(false) { return false; }
+    let mut rest = &s[end..];
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('.') {
+            let n = r.find(|c: char| c == '.' || c == '#' || c == '[' || c == ':').unwrap_or(r.len());
+            let cls = &r[..n];
+            if !dom.attr(id, "class").map(|c| c.split_whitespace().any(|x| x == cls)).unwrap_or(false) { return false; }
+            rest = &r[n..];
+        } else if let Some(r) = rest.strip_prefix('#') {
+            let n = r.find(|c: char| c == '.' || c == '#' || c == '[' || c == ':').unwrap_or(r.len());
+            if dom.attr(id, "id") != Some(&r[..n]) { return false; }
+            rest = &r[n..];
+        } else if let Some(r) = rest.strip_prefix('[') {
+            let n = r.find(']').unwrap_or(r.len());
+            let expr = &r[..n];
+            let (name, want) = expr.split_once('=').unwrap_or((expr, ""));
+            match dom.attr(id, name) {
+                Some(v) => if v != want { return false; },
+                None => return false,
+            }
+            rest = &r[(n + 1).min(r.len())..];
+        } else if rest.starts_with(':') {
+            // Pseudo-classes other than first-child/last-child are not matched here.
+            rest = &rest[1..];
+            let n = rest.find(|c: char| c == '.' || c == '#' || c == '[' || c == ':').unwrap_or(rest.len());
+            let name = &rest[..n];
+            let parent = dom.nodes[id].parent;
+            let ok = match name {
+                "first-child" => parent.and_then(|p| dom.nodes[p].children.first()) == Some(&id),
+                "last-child" => parent.and_then(|p| dom.nodes[p].children.last()) == Some(&id),
+                _ => true,
+            };
+            if !ok { return false; }
+            rest = &rest[n..];
+        } else { return false; }
     }
-    if let Some(i) = s.strip_prefix('#') { return dom.attr(id, "id") == Some(i); }
-    dom.tag(id).map(|t| t.eq_ignore_ascii_case(s)).unwrap_or(false)
+    true
 }
 
 fn escape_text(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }

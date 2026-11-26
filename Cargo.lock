@@ -374,6 +374,7 @@ name = "ferrum"
 version = "0.1.0"
 dependencies = [
  "ferrum-codec",
+ "ferrum-crypto",
  "ferrum-css",
  "ferrum-html",
  "ferrum-http",

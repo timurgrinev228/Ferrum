@@ -119,6 +119,7 @@ fn poly1305(msg: &[u8], key: &[u8; 32]) -> [u8; 16] {
     out
 }
 
+#[derive(Clone)]
 pub struct ChaCha20Poly1305([u8; 32]);
 impl ChaCha20Poly1305 {
     pub fn new(key: &[u8; 32]) -> Self { Self(*key) }

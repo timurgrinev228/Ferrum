@@ -3,6 +3,7 @@
 use crate::aes::Aes;
 use crate::kdf::constant_time_eq;
 
+#[derive(Clone)]
 pub struct AesGcm { cipher: Aes }
 
 impl AesGcm {
@@ -101,6 +102,7 @@ fn gmul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::hex_decode;
     use crate::sha256::hex;
     #[test]
     fn nist_vectors() {
@@ -117,6 +119,15 @@ mod tests {
         assert_eq!(hex(&tag2), "ab6e47d42cec13bdf53a67b21257bddf");
         assert_eq!(g.decrypt(&nonce, &[], &ct2, &tag2).unwrap(), vec![0u8; 16]);
         tag2[0] ^= 1;
+        assert!(g.decrypt(&nonce, &[], &ct2, &tag2).is_none());
+
+        // Random key, non-empty AAD (TLS record header shape).
+        let k: [u8; 16] = std::array::from_fn(|i| (i + 1) as u8);
+        let iv: [u8; 12] = std::array::from_fn(|i| (15 - i) as u8);
+        let g2 = AesGcm::new(&k).unwrap();
+        let mut tag3 = [0u8; 16];
+        let ct3 = g2.encrypt(&iv, &[0x17, 3, 3, 0, 21], b"hello", &mut tag3);
+        assert_eq!([ct3.clone(), tag3.to_vec()].concat(), hex_decode("388458bb539d322f1d8b95c746e4f919458d2f9bf8").unwrap());
         assert!(g.decrypt(&nonce, &[], &ct2, &tag2).is_none());
     }
 }

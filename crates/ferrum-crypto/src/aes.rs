@@ -25,6 +25,7 @@ const INV: [u8; 256] = {
     inv
 };
 
+#[derive(Clone)]
 pub struct Aes {
     round_keys: Vec<[u8; 16]>,
     rounds: usize,
@@ -150,6 +151,9 @@ mod tests {
         let ct = aes.encrypt(&b);
         assert_eq!(hex(&ct), "69c4e0d86a7b0430d8cdb78070b4c55a");
         assert_eq!(aes.decrypt(&ct), b);
+        let key2: [u8; 16] = std::array::from_fn(|i| (i + 1) as u8);
+        let aes2 = Aes::new(&key2).unwrap();
+        assert_eq!(hex(&aes2.encrypt(&b)), "132cf6b5593efc9d46f9f6c50b420fdf");
     }
     #[test]
     fn aes256() {

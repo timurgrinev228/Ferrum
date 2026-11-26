@@ -118,6 +118,7 @@ pub fn sha224(data: &[u8]) -> [u8; 28] {
     e.finish().try_into().unwrap()
 }
 
+#[derive(Clone)]
 pub struct Sha256(Engine);
 impl Sha256 {
     pub fn new() -> Self { Self(Engine::new(32)) }

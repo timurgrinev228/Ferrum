@@ -25,3 +25,23 @@ pub use kdf::{hkdf_expand_label, hmac_sha256};
 pub use sha256::sha256;
 pub use x25519::{X25519_BASEPOINT, x25519};
 pub use x509::{Certificate, VerifyError, load_system_roots, verify_chain};
+
+/// Extract the DER SubjectPublicKeyInfo from a DER X.509 certificate.
+pub fn spki_from_certificate(cert_der: &[u8]) -> Option<Vec<u8>> {
+    let t = asn1::one(cert_der).ok()?;
+    let top = asn1::children(t.val).ok()?;
+    let mut fields = asn1::children(top.first()?.val).ok()?;
+    if fields.first()?.tag == 0xa0 { fields.remove(0); }
+    Some(fields.get(5)?.raw.to_vec())
+}
+
+/// Verify a raw TLS-style signature over `msg` with a DER SubjectPublicKeyInfo.
+/// `scheme` uses the TLS SignatureScheme registry (e.g. 0x0403 = P-256 SHA-256).
+pub fn verify_signature(spki: &[u8], scheme: u16, msg: &[u8], sig: &[u8]) -> bool {
+    match scheme {
+        0x0403 => p256::P256PublicKey::from_spki(spki).map(|k| k.verify_sha256(msg, sig)).unwrap_or(false),
+        0x0401 => rsa::RsaPublicKey::from_spki(spki).map(|k| k.verify_pkcs1v15_sha256(msg, sig)).unwrap_or(false),
+        0x0804 => rsa::RsaPublicKey::from_spki(spki).map(|k| k.verify_pss_sha256(msg, sig, 32)).unwrap_or(false),
+        _ => false,
+    }
+}

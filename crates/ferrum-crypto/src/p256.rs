@@ -30,33 +30,62 @@ fn subm(a: &Big, b: &Big, m: &Big) -> Big {
 fn mulm(a: &Big, b: &Big, m: &Big) -> Big { a.mul(b).div_rem2(m).1 }
 fn invm(a: &Big, m: &Big) -> Big { a.modinv(m).unwrap_or_else(Big::zero) }
 
-fn point_add(p1: &Point, p2: &Point, curve: &Big) -> Point {
-    if p1.is_identity() { return p2.clone(); }
-    if p2.is_identity() { return p1.clone(); }
-    let lambda = if p1.x.cmp(&p2.x) == std::cmp::Ordering::Equal {
-        if p1.y.cmp(&p2.y) == std::cmp::Ordering::Equal {
-            let num = addm(&mulm(&(&(&p1.x * &p1.x)), &Big::from_u64(3), curve), &a(), curve);
-            let den = invm(&mulm(&p1.y, &Big::from_u64(2), curve), curve);
-            mulm(&num, &den, curve)
-        } else { return Point::identity(); }
-    } else {
-        let num = subm(&p2.y, &p1.y, curve);
-        let den = invm(&subm(&p2.x, &p1.x, curve), curve);
-        mulm(&num, &den, curve)
-    };
-    let x3 = subm(&subm(&mulm(&lambda, &lambda, curve), &p1.x, curve), &p2.x, curve);
-    let y3 = subm(&mulm(&lambda, &subm(&p1.x, &x3, curve), curve), &p1.y, curve);
-    Point { x: x3, y: y3 }
-}
-
-fn point_mul(k: &Big, point: &Point, curve: &Big) -> Point {
-    let mut r = Point::identity();
-    let mut base = point.clone();
-    for i in 0..k.bit_len() {
-        if k.bit(i) { r = point_add(&r, &base, curve); }
-        base = point_add(&base, &base, curve);
+/// Jacobian coordinates avoid a field inversion per point operation.
+#[derive(Clone)]
+struct JPoint { x: Big, y: Big, z: Big }
+impl JPoint {
+    fn identity() -> Self { Self { x: Big::one(), y: Big::one(), z: Big::zero() } }
+    fn is_identity(&self) -> bool { self.z.is_zero() }
+    fn affine(&self, m: &Big) -> Point {
+        let zi = invm(&self.z, m);
+        let zi2 = mulm(&zi, &zi, m);
+        Point { x: mulm(&self.x, &zi2, m), y: mulm(&self.y, &mulm(&zi2, &zi, m), m) }
     }
-    r
+}
+fn j_double(p: &JPoint, m: &Big) -> JPoint {
+    if p.is_identity() { return p.clone(); }
+    let yy = mulm(&p.y, &p.y, m);
+    let s = mulm(&Big::from_u64(4), &mulm(&p.x, &yy, m), m);
+    let zz = mulm(&p.z, &p.z, m);
+    let mm = addm(&mulm(&Big::from_u64(3), &mulm(&p.x, &p.x, m), m), &mulm(&a(), &mulm(&zz, &zz, m), m), m);
+    let x3 = subm(&mulm(&mm, &mm, m), &mulm(&Big::from_u64(2), &s, m), m);
+    let y3 = subm(&mulm(&mm, &subm(&s, &x3, m), m), &mulm(&Big::from_u64(8), &mulm(&yy, &yy, m), m), m);
+    let z3 = mulm(&Big::from_u64(2), &mulm(&p.y, &p.z, m), m);
+    JPoint { x: x3, y: y3, z: z3 }
+}
+fn j_add(p: &JPoint, q: &JPoint, m: &Big) -> JPoint {
+    if p.is_identity() { return q.clone(); }
+    if q.is_identity() { return p.clone(); }
+    let z1z1 = mulm(&p.z, &p.z, m);
+    let z2z2 = mulm(&q.z, &q.z, m);
+    let u1 = mulm(&p.x, &z2z2, m);
+    let u2 = mulm(&q.x, &z1z1, m);
+    let s1 = mulm(&p.y, &mulm(&q.z, &z2z2, m), m);
+    let s2 = mulm(&q.y, &mulm(&p.z, &z1z1, m), m);
+    let h = subm(&u2, &u1, m);
+    let r = subm(&s2, &s1, m);
+    if h.is_zero() { return if r.is_zero() { j_double(p, m) } else { JPoint::identity() }; }
+    let hh = mulm(&h, &h, m);
+    let hhh = mulm(&hh, &h, m);
+    let u1hh = mulm(&u1, &hh, m);
+    let x3 = subm(&subm(&mulm(&r, &r, m), &hhh, m), &mulm(&Big::from_u64(2), &u1hh, m), m);
+    let y3 = subm(&mulm(&r, &subm(&u1hh, &x3, m), m), &mulm(&s1, &hhh, m), m);
+    let z3 = mulm(&mulm(&p.z, &q.z, m), &h, m);
+    JPoint { x: x3, y: y3, z: z3 }
+}
+fn point_add(p1: &Point, p2: &Point, m: &Big) -> Point {
+    let a = JPoint { x: p1.x.clone(), y: p1.y.clone(), z: Big::one() };
+    let b = JPoint { x: p2.x.clone(), y: p2.y.clone(), z: Big::one() };
+    j_add(&a, &b, m).affine(m)
+}
+fn point_mul(k: &Big, point: &Point, m: &Big) -> Point {
+    let mut r = JPoint::identity();
+    let mut base = JPoint { x: point.x.clone(), y: point.y.clone(), z: Big::one() };
+    for i in 0..k.bit_len() {
+        if k.bit(i) { r = j_add(&r, &base, m); }
+        base = j_double(&base, m);
+    }
+    r.affine(m)
 }
 
 #[derive(Clone, Debug)]

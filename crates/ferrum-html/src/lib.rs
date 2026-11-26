@@ -324,13 +324,21 @@ pub fn decode_entities(s: &str) -> String {
             } else if let Some(dec) = name.strip_prefix('#') {
                 dec.parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
             } else {
-                match name {
-                    "amp" => Some("&".into()), "lt" => Some("<".into()), "gt" => Some(">".into()),
-                    "quot" => Some("\"".into()), "apos" => Some("'".into()), "nbsp" => Some('\u{a0}'.to_string()),
-                    "copy" => Some("©".into()), "reg" => Some("®".into()), "trade" => Some("™".into()),
-                    "mdash" => Some("—".into()), "ndash" => Some("–".into()), "hellip" => Some("…".into()),
-                    _ => None,
-                }
+                let named = match name {
+                    "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'",
+                    "nbsp" => "\u{a0}", "copy" => "©", "reg" => "®", "trade" => "™",
+                    "mdash" => "—", "ndash" => "–", "hellip" => "…", "laquo" => "«",
+                    "raquo" => "»", "lsquo" => "‘", "rsquo" => "’", "ldquo" => "“", "rdquo" => "”",
+                    "minus" => "−", "times" => "×", "divide" => "÷", "plusmn" => "±",
+                    "euro" => "€", "pound" => "£", "yen" => "¥", "cent" => "¢", "rub" | "rouble" => "₽",
+                    "deg" => "°", "sect" => "§", "para" => "¶", "middot" => "·", "bull" => "•",
+                    "sim" => "∼", "ne" => "≠", "le" => "≤", "ge" => "≥", "infin" => "∞",
+                    "larr" => "←", "rarr" => "→", "uarr" => "↑", "darr" => "↓", "harr" => "↔",
+                    "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ",
+                    "pi" => "π", "sigma" => "σ", "omega" => "ω",
+                    _ => "",
+                };
+                if named.is_empty() { None } else { Some(named.to_string()) }
             };
             if let Some(d) = decoded { out.push_str(&d); rest = &rest[j + 1..]; continue; }
         }
@@ -443,6 +451,7 @@ mod tests {
     #[test]
     fn entities() {
         assert_eq!(decode_entities("a&amp;b&#65;&#x42;&nbsp;"), "a&bAB\u{a0}");
+        assert_eq!(decode_entities("&laquo;Привет&raquo;&mdash;&#x42;&rub;"), "«Привет»—B₽");
     }
     #[test]
     fn tree() {

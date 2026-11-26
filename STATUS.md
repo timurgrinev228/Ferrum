@@ -19,8 +19,9 @@ implemented in this repository and all unit/integration tests pass.
 
 - TLS 1.3 application-data records after the handshake are not yet decrypted
   successfully by the client, so HTTPS page bodies may be empty. The handshake
-  and certificate checks do complete; debugging the traffic-secret derivation
-  is the next task.
+  against a local server (https://0.0.0.0/) now completes end to end, including
+  RSA-PSS CertificateVerify verification and multiple handshake records.
+  Debugging the application traffic-secret derivation is the next task.
 - JPEG, GIF, WebP, video and HTTP/2 are not implemented.
 - CSS supports a practical subset: no grid, flexbox layout engine, transforms,
   or full selector syntax.

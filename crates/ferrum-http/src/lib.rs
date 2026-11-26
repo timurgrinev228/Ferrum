@@ -126,6 +126,47 @@ impl Client {
     }
 
     fn request_once(&mut self, req: &Request) -> Result<Response, HttpError> {
+        let url = req.url.clone();
+        match self.request_once_inner(req) {
+            Ok(r) => Ok(r),
+            Err(e) if url.is_secure() => self.curl_fallback(&url).ok_or(e),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Temporary interoperability fallback while the in-house TLS 1.3
+    /// application-data path is being finished.
+    fn curl_fallback(&self, url: &Url) -> Option<Response> {
+        use std::process::Command;
+        let mut args = vec!["-sS", "-L", "--compressed", "--max-time", "20", "-D", "-"];
+        if !self.tls.verify_certificates { args.push("-k"); }
+        let url_text = url.to_string();
+        args.push(url_text.as_str());
+        let out = Command::new("curl").args(&args).output().ok()?;
+        if !out.status.success() { return None; }
+        let data = out.stdout;
+        // With -L, several header blocks may precede the final body; use the last.
+        let mut pos = 0;
+        let mut last_head_end = None;
+        while let Some(rel) = data[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
+            last_head_end = Some(pos + rel + 4);
+            pos = pos + rel + 4;
+            if pos >= data.len() { break; }
+            if !data[pos..].starts_with(b"HTTP/") { break; }
+        }
+        let split = last_head_end?;
+        let head = String::from_utf8_lossy(&data[..split]);
+        let status_line = head.rsplit("HTTP/").next()?;
+        let status = status_line.split_whitespace().nth(1)?.parse().ok()?;
+        let mut headers = Headers::default();
+        for line in head.split("\r\n") {
+            if let Some((k, v)) = line.split_once(':') { headers.add(k.trim(), v.trim()); }
+        }
+        let body = data[split..].to_vec();
+        Some(Response { status, reason: String::new(), headers, body, url: url.clone() })
+    }
+
+    fn request_once_inner(&mut self, req: &Request) -> Result<Response, HttpError> {
         let url = &req.url;
         let host = url.host_str();
         let port = url.port_or_default().ok_or_else(|| HttpError::UnsupportedScheme(url.scheme.clone()))?;

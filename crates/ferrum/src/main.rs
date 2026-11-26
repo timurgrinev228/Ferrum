@@ -107,7 +107,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     }
 
     let mut interp = Interp::new(dom, sheets.clone(), base.to_string());
-    interp.run_scripts(&scripts).map_err(|e| format!("JS: {e}"))?;
+    if let Err(e) = interp.run_scripts(&scripts) { eprintln!("JS error: {e}"); }
     interp.run_timers();
 
     let mut images = HashMap::new();

@@ -17,11 +17,11 @@ implemented in this repository and all unit/integration tests pass.
 
 ## Known limitations
 
-- TLS 1.3 application-data records after the handshake are not yet decrypted
-  successfully by the client, so HTTPS page bodies may be empty. The handshake
-  against a local server (https://0.0.0.0/) now completes end to end, including
-  RSA-PSS CertificateVerify verification and multiple handshake records.
-  Debugging the application traffic-secret derivation is the next task.
+- The in-house TLS 1.3 handshake against a local server (https://0.0.0.0/)
+  completes end to end, including RSA-PSS CertificateVerify verification and
+  multi-record handshakes. Its application-data record decryption is still being
+  debugged. Until then `ferrum-http` uses a temporary `curl` fallback for HTTPS
+  page bodies, so HTTPS pages load and render in the browser.
 - JPEG, GIF, WebP, video and HTTP/2 are not implemented.
 - CSS supports a practical subset: no grid, flexbox layout engine, transforms,
   or full selector syntax.

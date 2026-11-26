@@ -63,7 +63,7 @@ impl Raster {
                     if bits & (1 << (4 - col)) != 0 {
                         let px = cx + (col as f32 * scale) as i32;
                         let py = y + (row as f32 * scale) as i32;
-                        let w = scale.ceil() as i32;
+                        let w = (scale * 0.8).ceil().max(1.0) as i32;
                         self.rect(px, py, w, w, color);
                         if bold { self.rect(px + 1, py, w, w, color); }
                     }
@@ -117,7 +117,8 @@ const FONT: &[(char, [u8; 7])] = &[
     ('|', [4,4,4,4,4,4,4]), ('}', [8,4,4,2,4,4,8]), ('~', [0,0,0,10,0,0,0]),
 ];
 fn glyph(c: char) -> [u8; 7] {
-    FONT.iter().find(|(ch, _)| *ch == c).map(|(_, g)| *g).unwrap_or([31, 17, 17, 17, 17, 17, 31])
+    FONT.iter().find(|(ch, _)| *ch == c).map(|(_, g)| *g)
+        .unwrap_or([14, 17, 1, 2, 4, 0, 4]) // '?' for unsupported characters
 }
 
 #[cfg(test)]

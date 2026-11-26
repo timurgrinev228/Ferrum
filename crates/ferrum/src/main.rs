@@ -11,7 +11,7 @@ use ferrum_layout::{Box as LayoutBox, Layout, layout};
 use ferrum_render::Raster;
 use ferrum_url::Url;
 
-const TOOLBAR_H: i32 = 44;
+const TOOLBAR_H: i32 = 48;
 
 struct Options {
     url: String,
@@ -147,25 +147,25 @@ fn render_page(page: &Page, width: usize, height: usize, address: &str, browser:
     if browser {
         r.rect(0, 0, width as i32, TOOLBAR_H, 0xffe8e8e8);
         r.line(0, TOOLBAR_H, width as i32, TOOLBAR_H, 0xffb0b0b0);
-        r.rect(8, 8, 22, 26, 0xffdcdcdc);
-        r.text(15, 13, "<", 0xff222222, 10.0, true);
-        r.rect(36, 8, 22, 26, 0xffdcdcdc);
-        r.text(42, 13, ">", 0xff222222, 10.0, true);
-        r.rect(64, 8, 22, 26, 0xffdcdcdc);
-        r.text(69, 13, "R", 0xff222222, 10.0, false);
-        r.rect(94, 8, (width as i32 - 104).max(20), 26, 0xffffffff);
-        r.border(94, 8, (width as i32 - 104).max(20), 26, 0xff999999, 1);
+        r.rect(8, 10, 22, 28, 0xffdcdcdc);
+        r.text(15, 16, "<", 0xff222222, 12.0, true);
+        r.rect(36, 10, 22, 28, 0xffdcdcdc);
+        r.text(42, 16, ">", 0xff222222, 12.0, true);
+        r.rect(64, 10, 22, 28, 0xffdcdcdc);
+        r.text(69, 16, "R", 0xff222222, 12.0, false);
+        r.rect(94, 10, (width as i32 - 104).max(20), 28, 0xffffffff);
+        r.border(94, 10, (width as i32 - 104).max(20), 28, 0xff999999, 1);
         let shown = if address.is_empty() && editing && !selected { "Type a URL and press Enter" } else { address };
         if selected && !address.is_empty() {
-            let w = r.text_width(shown, 10.0);
-            r.rect(98, 10, w + 4, 24, 0xff2a5fcc);
-            r.text(100, 13, shown, 0xffffffff, 10.0, false);
+            let w = r.text_width(shown, 14.0);
+            r.rect(98, 12, w + 4, 24, 0xff2a5fcc);
+            r.text(100, 16, shown, 0xffffffff, 14.0, false);
         } else {
-            r.text(100, 13, shown, if address.is_empty() { 0xff777777 } else { 0xff222222 }, 10.0, false);
+            r.text(100, 16, shown, if address.is_empty() { 0xff777777 } else { 0xff222222 }, 14.0, false);
         }
         if editing && !selected {
-            let caret = 100 + r.text_width(address, 10.0);
-            r.rect(caret, 12, 2, 18, 0xff222222);
+            let caret = 100 + r.text_width(address, 14.0);
+            r.rect(caret, 14, 2, 20, 0xff222222);
         }
     }
     let oy = if browser { TOOLBAR_H } else { 0 };

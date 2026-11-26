@@ -18,5 +18,6 @@ ferrum-layout.workspace = true
 ferrum-render.workspace = true
 ferrum-image.workspace = true
 ferrum-codec.workspace = true
+ferrum-crypto.workspace = true
 winit = "0.30"
 softbuffer = "0.4"

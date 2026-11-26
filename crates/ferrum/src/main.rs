@@ -1,1 +1,321 @@
-fn main() {}
+//! Ferrum browser shell: headless renderer and a minimal GUI window.
+
+use std::collections::HashMap;
+use std::io::Write;
+
+use ferrum_css::Stylesheet;
+use ferrum_http::{Client, Response};
+use ferrum_image::Image;
+use ferrum_js::Interp;
+use ferrum_layout::{Box as LayoutBox, Layout, layout};
+use ferrum_render::Raster;
+use ferrum_url::Url;
+
+const TOOLBAR_H: i32 = 44;
+
+struct Options {
+    url: String,
+    headless: bool,
+    screenshot: Option<String>,
+    dump_dom: bool,
+    insecure: bool,
+    width: usize,
+    height: usize,
+}
+
+fn parse_args() -> Options {
+    let mut o = Options {
+        url: "https://example.com".into(), headless: false, screenshot: None,
+        dump_dom: false, insecure: false, width: 1024, height: 768,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--headless" => o.headless = true,
+            "--dump-dom" => o.dump_dom = true,
+            "--insecure" => o.insecure = true,
+            "--screenshot" => o.screenshot = args.next(),
+            "--width" => { if let Some(v) = args.next() { o.width = v.parse().unwrap_or(1024); } }
+            "--height" => { if let Some(v) = args.next() { o.height = v.parse().unwrap_or(768); } }
+            "--help" => {
+                println!("ferrum [options] [url]\n  --headless       render without a window\n  --screenshot P   write PNG\n  --dump-dom       print serialized DOM\n  --insecure       skip certificate checks\n  --width N        viewport width\n  --height N       viewport height");
+                std::process::exit(0);
+            }
+            _ if a.starts_with('-') => eprintln!("unknown option {a}"),
+            _ => o.url = a,
+        }
+    }
+    o
+}
+
+struct Page {
+    url: Url,
+    title: String,
+    dom: ferrum_html::Dom,
+    scripts: Vec<(String, String)>,
+    sheets: Vec<Stylesheet>,
+    layout: Layout,
+    images: HashMap<usize, Image>,
+    html: String,
+}
+
+fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String> {
+    let response: Response = client.get(url).map_err(|e| e.to_string())?;
+    let base = response.url.clone();
+    let html = response.text();
+    let dom = ferrum_html::parse(&html);
+
+    let mut sheets = Vec::new();
+    for id in dom.query_selector_all("style") {
+        sheets.push(ferrum_css::parse(&dom.text_content(id)));
+    }
+    for id in dom.query_selector_all("link") {
+        let rel = dom.attr(id, "rel").unwrap_or("").to_ascii_lowercase();
+        if rel == "stylesheet" {
+            if let Some(href) = dom.attr(id, "href") {
+                let u = base.join(href).map_err(|e| e.to_string())?;
+                if let Ok(r) = client.get(&u.to_string()) { sheets.push(ferrum_css::parse(&r.text())); }
+            }
+        }
+    }
+
+    let mut scripts: Vec<(String, String)> = Vec::new();
+    for id in dom.query_selector_all("script") {
+        let code = dom.text_content(id);
+        if let Some(src) = dom.attr(id, "src") {
+            if let Ok(u) = base.join(src) {
+                if let Ok(r) = client.get(&u.to_string()) { scripts.push((r.text(), u.to_string())); }
+            }
+        } else if !code.trim().is_empty() {
+            scripts.push((code, base.to_string()));
+        }
+    }
+
+    let mut interp = Interp::new(dom, sheets.clone(), base.to_string());
+    interp.run_scripts(&scripts).map_err(|e| format!("JS: {e}"))?;
+    interp.run_timers();
+
+    let mut images = HashMap::new();
+    for id in interp.dom.query_selector_all("img") {
+        if let Some(src) = interp.dom.attr(id, "src") {
+            if let Ok(u) = base.join(src) {
+                if let Ok(data_uri) = Url::parse(src) {
+                    if data_uri.scheme == "data" {
+                        if let Some((head, payload)) = data_uri.path.split_once(',') {
+                            if head.ends_with("base64") {
+                                if let Some(bytes) = ferrum_crypto::encoding::base64_decode(payload) {
+                                    if let Ok(img) = ferrum_image::decode(&bytes) { images.insert(id, img); }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(r) = client.get(&u.to_string()) {
+                    if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
+                        images.insert(id, img);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width); }
+
+    let layout = layout(&interp.dom, &interp.sheets, width);
+    let title = interp.dom.title();
+    Ok(Page {
+        url: base, title, dom: interp.dom, scripts, sheets, layout, images, html,
+    })
+}
+
+fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool) -> Raster {
+    let mut r = Raster::new(width, height, 0xfff5f5f5);
+    if browser {
+        r.rect(0, 0, width as i32, TOOLBAR_H, 0xffe8e8e8);
+        r.line(0, TOOLBAR_H, width as i32, TOOLBAR_H, 0xffb0b0b0);
+        r.rect(8, 8, 22, 26, 0xffdcdcdc);
+        r.text(15, 13, "<", 0xff222222, 10.0, true);
+        r.rect(36, 8, 22, 26, 0xffdcdcdc);
+        r.text(42, 13, ">", 0xff222222, 10.0, true);
+        r.rect(64, 8, 22, 26, 0xffdcdcdc);
+        r.text(69, 13, "R", 0xff222222, 10.0, false);
+        r.rect(94, 8, (width as i32 - 104).max(20), 26, 0xffffffff);
+        r.border(94, 8, (width as i32 - 104).max(20), 26, 0xff999999, 1);
+        r.text(100, 13, address, 0xff222222, 10.0, false);
+    }
+    let oy = if browser { TOOLBAR_H } else { 0 };
+    for b in &page.layout.boxes {
+        draw_box(&mut r, page, b, oy);
+    }
+    for run in &page.layout.runs {
+        let color = run.style.color;
+        let alpha = (color >> 24) & 0xff;
+        let c = if alpha == 0 { 0xff000000 } else { color };
+        let y = (run.y as i32) + oy;
+        r.text(run.x as i32, y, &run.text, c, run.style.font_size, run.style.font_weight >= 600);
+        if run.style.text_decoration == "underline" {
+            let w = r.text_width(&run.text, run.style.font_size);
+            r.line(run.x as i32, y + run.style.font_size as i32, run.x as i32 + w, y + run.style.font_size as i32, c);
+        }
+    }
+    r
+}
+
+fn draw_box(r: &mut Raster, page: &Page, b: &LayoutBox, oy: i32) {
+    let x = b.x as i32;
+    let y = b.y as i32 + oy;
+    let w = b.width as i32;
+    let h = b.height as i32;
+    let bg = b.style.background;
+    if (bg >> 24) != 0 {
+        r.rect(x, y, w, h, bg);
+    }
+    if b.style.border_width.top > 0.0 {
+        r.border(x, y, w, h, b.style.border_color, b.style.border_width.top.ceil() as i32);
+    }
+    if let Some(id) = b.node {
+        if let Some(img) = page.images.get(&id) { r.image(x, y, img); }
+    }
+}
+
+fn link_at(page: &Page, x: f32, y: f32) -> Option<String> {
+    for run in &page.layout.runs {
+        if x >= run.x && x <= run.x + run.width && y >= run.y && y <= run.y + run.height {
+            let mut id = run.node;
+            while let Some(p) = page.dom.nodes[id].parent {
+                if let Some(href) = page.dom.attr(id, "href") {
+                    if page.dom.tag(id) == Some("a") { return Some(href.to_string()); }
+                }
+                id = p;
+            }
+        }
+    }
+    None
+}
+
+fn main() {
+    let opts = parse_args();
+    let mut client = Client::new();
+    if opts.insecure { client = client.insecure(); }
+
+    match load_page(&mut client, &opts.url, (opts.width - 16) as f32) {
+        Ok(mut page) => {
+            if opts.dump_dom { println!("{}", page.dom.serialize(page.dom.root)); }
+            if opts.headless || opts.screenshot.is_some() {
+                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless);
+                if let Some(path) = &opts.screenshot {
+                    if let Err(e) = raster.save_png(path) { eprintln!("screenshot error: {e}"); }
+                }
+                if opts.headless {
+                    println!("title: {}", page.title);
+                    println!("url: {}", page.url);
+                    println!("boxes: {} text runs: {}", page.layout.boxes.len(), page.layout.runs.len());
+                    for run in page.layout.runs.iter().take(20) { println!("  {} @({:.0},{:.0})", run.text, run.x, run.y); }
+                    for log in &[] as &[String] { println!("{log}"); }
+                }
+                if !opts.screenshot.is_some() { let _ = std::io::stdout().flush(); }
+                return;
+            }
+            run_gui(&mut client, &mut page, &opts);
+        }
+        Err(e) => { eprintln!("load failed: {e}"); std::process::exit(1); }
+    }
+}
+
+fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
+    use winit::application::ApplicationHandler;
+    use winit::dpi::PhysicalSize;
+    use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+    use winit::event_loop::{ActiveEventLoop, EventLoop};
+    use winit::keyboard::{Key, NamedKey};
+    use winit::window::{Window, WindowId};
+
+    struct App<'a> {
+        client: &'a mut Client,
+        page: &'a mut Page,
+        opts: &'a Options,
+        window: Option<std::sync::Arc<Window>>,
+        surface: Option<softbuffer::Surface<std::sync::Arc<Window>, std::sync::Arc<Window>>>,
+        context: Option<softbuffer::Context<std::sync::Arc<Window>>>,
+        address: String,
+        editing: bool,
+        dirty: bool,
+        cursor: (f32, f32),
+    }
+    impl<'a> ApplicationHandler for App<'a> {
+        fn resumed(&mut self, el: &ActiveEventLoop) {
+            if self.window.is_some() { return; }
+            let win = std::sync::Arc::new(el.create_window(Window::default_attributes()
+                .with_title(format!("Ferrum — {}", self.page.title))
+                .with_inner_size(PhysicalSize::new(self.opts.width as u32, self.opts.height as u32))).unwrap());
+            let context = softbuffer::Context::new(win.clone()).unwrap();
+            let surface = softbuffer::Surface::new(&context, win.clone()).unwrap();
+            self.window = Some(win);
+            self.context = Some(context);
+            self.surface = Some(surface);
+            self.dirty = true;
+        }
+        fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+            match event {
+                WindowEvent::CloseRequested => std::process::exit(0),
+                WindowEvent::Resized(size) => {
+                    if let Some(s) = &mut self.surface { let _ = s.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap()); }
+                    self.dirty = true;
+                }
+                WindowEvent::KeyboardInput { event: KeyEvent { state: ElementState::Pressed, logical_key, .. }, .. } => {
+                    match logical_key {
+                        Key::Named(NamedKey::Enter) => {
+                            let target = self.address.clone();
+                            self.editing = false;
+                            match load_page(self.client, &target, (self.opts.width - 16) as f32) {
+                                Ok(p) => { *self.page = p; self.dirty = true; }
+                                Err(e) => eprintln!("nav error: {e}"),
+                            }
+                        }
+                        Key::Named(NamedKey::Backspace) => { self.address.pop(); self.dirty = true; }
+                        Key::Character(c) => { self.address.push_str(&c); self.dirty = true; }
+                        _ => {}
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => { self.cursor = (position.x as f32, position.y as f32); }
+                WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                    let (mx, my) = self.cursor;
+                    if my >= TOOLBAR_H as f32 {
+                        if let Some(href) = link_at(self.page, mx, my - TOOLBAR_H as f32) {
+                            let target = self.page.url.join(&href).map(|u| u.to_string()).unwrap_or(href);
+                            match load_page(self.client, &target, (self.opts.width - 16) as f32) {
+                                Ok(p) => { *self.page = p; self.address = self.page.url.to_string(); self.dirty = true; }
+                                Err(e) => eprintln!("nav error: {e}"),
+                            }
+                        }
+                    } else if mx > 94.0 {
+                        self.editing = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+            if !self.dirty { return; }
+            self.dirty = false;
+            if let (Some(win), Some(surface)) = (&self.window, &mut self.surface) {
+                let size = win.inner_size();
+                let _ = surface.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap());
+                if let Ok(mut buf) = surface.buffer_mut() {
+                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true);
+                    for (dst, src) in buf.iter_mut().zip(raster.pixels.chunks_exact(4)) {
+                        *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16 | (src[1] as u32) << 8 | src[2] as u32;
+                    }
+                    let _ = buf.present();
+                }
+            }
+        }
+    }
+
+    let event_loop = EventLoop::new().unwrap();
+    let address = page.url.to_string();
+    let mut app = App {
+        client, page, opts, window: None, surface: None, context: None,
+        address, editing: false, dirty: true, cursor: (0.0, 0.0),
+    };
+    event_loop.run_app(&mut app).unwrap();
+}

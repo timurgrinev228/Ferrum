@@ -505,6 +505,12 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                                 self.navigate(target, false);
                                 return;
                             }
+                            Key::Character(c) if c.eq_ignore_ascii_case("a") && self.focused_input.is_none() => {
+                                self.editing = true;
+                                self.selection = true;
+                                self.dirty = true;
+                                return;
+                            }
                             _ => {}
                         }
                     }

@@ -517,7 +517,7 @@ impl Interp {
                 let mut vals = Vec::new();
                 for a in args { vals.push(self.eval(a, env.clone(), this.clone())?); }
                 match &f {
-                    Value::Func(fun) => {
+                    Value::Func(_fun) => {
                         let obj = Value::Object(JsObject::new(ObjKind::Plain));
                         self.call_value(&f, obj.clone(), &vals)?;
                         Ok(obj)
@@ -658,8 +658,8 @@ impl Interp {
                 }
                 _ => { o.borrow_mut().props.insert(key.to_string(), value); }
             }
-        } else if let Value::Func(f) = &v {
-            let _ = (f, key, value);
+        } else if let Value::Func(_) = &v {
+            let _ = (key, value);
         }
     }
 
@@ -888,7 +888,7 @@ pub fn to_string(v: &Value) -> String {
         Value::Func(_) | Value::Native(_) => "function".into(),
         Value::Object(o) => {
             let b = o.borrow();
-            if let Some(v) = b.props.get("toString") { return format!("[object Object]"); }
+            if let Some(_v) = b.props.get("toString") { return format!("[object Object]"); }
             match b.kind { ObjKind::Array => "[object Array]".into(), _ => "[object Object]".into() }
         }
     }

@@ -104,7 +104,7 @@ fn inv(a: &Fe) -> Fe {
     e[1] = 255;
     let mut r: Fe = [0u8; 32];
     r[0] = 1;
-    let mut base = *a;
+    let base = *a;
     for byte in e.iter().rev() {
         for bit in (0..8).rev() {
             r = sq(&r);

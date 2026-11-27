@@ -266,7 +266,6 @@ impl TlsStream {
         // --- encrypted handshake messages ---
         let mut certs: Vec<Vec<u8>> = Vec::new();
         let mut saw_cert_verify = false;
-        let mut transcript_before_finished = transcript.clone();
         loop {
             let (rt, body) = read_record(&mut tcp)?;
             if rt == 20 { continue; }
@@ -331,9 +330,8 @@ impl TlsStream {
                             return Err(TlsError::Crypto("server Finished failed".into()));
                         }
                         transcript.add(20, &data);
-                        transcript_before_finished = transcript.clone();
                         // Derive application traffic secrets (through server Finished).
-                        let app_hash = transcript_before_finished.hash();
+                        let app_hash = transcript.hash();
                         let c_ap = kdf::derive_secret(&master, "c ap traffic", &app_hash);
                         let s_ap = kdf::derive_secret(&master, "s ap traffic", &app_hash);
                         let write_keys = Keys::new(suite, &c_ap)?;

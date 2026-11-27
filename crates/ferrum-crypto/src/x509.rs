@@ -4,7 +4,6 @@ use crate::asn1::{self, DerError, Tlv};
 use crate::kdf::constant_time_eq;
 use crate::p256::P256PublicKey;
 use crate::rsa::RsaPublicKey;
-use crate::sha256::sha256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SigAlg {

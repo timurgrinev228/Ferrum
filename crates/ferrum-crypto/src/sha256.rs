@@ -149,6 +149,7 @@ mod tests {
         assert_eq!(hex(&Sha256::new().chain_and_finish(&long)), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     }
 }
+#[cfg(test)]
 impl Sha256 {
     fn chain_and_finish(mut self, data: &[u8]) -> [u8; 32] { self.update(data); self.finish() }
 }

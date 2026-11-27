@@ -75,7 +75,6 @@ fn poly1305(msg: &[u8], key: &[u8; 32]) -> [u8; 16] {
         let d5 = d5 + c; c = d5 >> 26;
         let d6 = d6 + c; c = d6 >> 26;
         let d7 = d7 + c; c = d7 >> 26;
-        let d8 = d8 + c;
         h0 = (h0 as u64 + c * 5) as u32;
         let g = h0 >> 26; h0 &= 0x3ff_ffff;
         h1 += g as u32; let g = h1 >> 26; h1 &= 0x3ff_ffff;

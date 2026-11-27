@@ -39,6 +39,8 @@ pub fn parse(css: &str) -> Stylesheet {
             }
             b'}' => {
                 depth = depth.saturating_sub(1);
+                if rule_start > i { rule_start = i; }
+                if block_start > i || block_start < rule_start { block_start = rule_start; }
                 if depth == 0 {
                     if skipping { skipping = false; }
                     else if !clean[rule_start..i].trim_start().starts_with('@') {
@@ -271,6 +273,27 @@ fn apply(s: &mut ComputedStyle, key: &str, value: &str, parent: Option<&Computed
         }
         "background" => {
             if let Some(c) = parse_color(v) { s.background = c; }
+        }
+        "font" => {
+            // `font: <size>/<line-height> <family>` (the only shorthand handled here).
+            let mut parts = v.split_whitespace();
+            if let Some(head) = parts.next() {
+                let mut bits = head.splitn(2, '/');
+                let size_text = bits.next().unwrap_or("");
+                let leading = bits.next();
+                if let Some(size) = len(size_text, base_font) {
+                    if size > 0.0 { s.font_size = size; }
+                    if let Some(leading) = leading {
+                        if let Ok(mult) = leading.parse::<f32>() {
+                            if mult > 0.0 { s.line_height = mult * size; }
+                        } else if let Some(px) = len(leading, base_font) {
+                            s.line_height = px;
+                        }
+                    }
+                }
+                let family = parts.collect::<Vec<_>>().join(" ");
+                if !family.is_empty() { s.font_family = family; }
+            }
         }
         "font-size" => {
             if v == "smaller" { s.font_size = base_font * 0.83; }

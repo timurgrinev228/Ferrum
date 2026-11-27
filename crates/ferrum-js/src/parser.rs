@@ -14,7 +14,6 @@ pub fn parse(src: &str) -> PResult<Vec<Stmt>> {
 
 impl Parser {
     fn cur(&self) -> &Token { &self.toks[self.pos] }
-    fn peek(&self, n: usize) -> &Token { &self.toks[(self.pos + n).min(self.toks.len() - 1)] }
     fn kind_ok(t: &Token, s: &str) -> bool {
         let keyword = s.chars().next().map(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$').unwrap_or(false);
         if keyword { t.kind == Kind::Ident } else { t.kind == Kind::Punct }

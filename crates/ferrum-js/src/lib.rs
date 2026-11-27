@@ -50,6 +50,11 @@ mod tests {
         assert_eq!(run("console.log(Array.isArray([1]), Array.isArray({}));"), "log: true false");
     }
     #[test]
+    fn regex_literal_and_division() {
+        assert_eq!(run("let r=/ab+c/i; console.log(10/2, 8/4);"), "log: 5 2");
+        assert_eq!(run("let re=/[a-z]+/gi; console.log(typeof re, 9/3);"), "log: string 3");
+    }
+    #[test]
     fn object_methods() {
         assert_eq!(run("let o={x:2, double(){return this.x*2}}; console.log(o.double());"), "log: 4");
     }

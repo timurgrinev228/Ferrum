@@ -11,6 +11,16 @@ impl Token {
     pub fn is(&self, s: &str) -> bool { self.text == s }
 }
 
+fn regex_allowed(prev: Option<&Token>) -> bool {
+    match prev {
+        None => true,
+        Some(t) => {
+            let k = t.text.as_str();
+            matches!(k, "(" | "[" | "{" | "," | ";" | "=" | ":" | "!" | "&&" | "||" | "?" | "return" | "case" | "typeof" | "in" | "of" | "new" | "delete" | "void" | "==" | "===" | "!=" | "!==" | "=>" | "+" | "-" | "*" | "%" | "<" | ">" | "<=" | ">=")
+        }
+    }
+}
+
 pub fn lex(src: &str) -> Vec<Token> {
     let b = src.as_bytes();
     let mut out = Vec::new();
@@ -93,6 +103,32 @@ pub fn lex(src: &str) -> Vec<Token> {
             let kind = if quote == b'`' { Kind::Template } else { Kind::Str };
             out.push(Token { kind, text: s, num: 0.0 });
             continue;
+        }
+        // Regex literal (JavaScript) — treated as an opaque string token.
+        if c == b'/' && regex_allowed(out.last()) {
+            i += 1;
+            let mut pattern = String::new();
+            let mut in_class = false;
+            let mut closed = false;
+            while i < b.len() {
+                let ch = b[i];
+                if ch == b'\\' && i + 1 < b.len() {
+                    pattern.push(ch as char);
+                    pattern.push(b[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if ch == b'[' { in_class = true; }
+                if ch == b']' { in_class = false; }
+                if ch == b'/' && !in_class { i += 1; closed = true; break; }
+                pattern.push(ch as char);
+                i += 1;
+            }
+            if closed {
+                while i < b.len() && b[i].is_ascii_alphabetic() { i += 1; }
+                out.push(Token { kind: Kind::Str, text: pattern, num: 0.0 });
+                continue;
+            }
         }
         const OPS: &[&str] = &[
             "===", "!==", ">>>", "**=", "<<=", ">>=", "&&=", "||=", "??=",

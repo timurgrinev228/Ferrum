@@ -2,6 +2,7 @@
 //! line breaking, text alignment and simple list markers.
 
 use ferrum_css::{ComputedStyle, Display, Edge, Stylesheet, compute, parse_color};
+use std::cell::Cell;
 use std::collections::HashMap;
 use ferrum_html::{Dom, NodeId};
 use std::ops::Range;
@@ -196,6 +197,20 @@ pub struct WritingModeRequest {
 }
 
 #[derive(Clone, Debug)]
+pub struct SvgGradientRequest {
+    pub node: NodeId,
+    pub id: String,
+    pub radial: bool,
+    pub stops: Vec<(f32, u32)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SvgFillLink {
+    pub node: NodeId,
+    pub gradient_id: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct SvgImageRequest {
     pub node: NodeId,
     pub x: f32, pub y: f32, pub width: f32, pub height: f32,
@@ -251,6 +266,15 @@ pub struct FilterRequest {
     pub x: f32, pub y: f32, pub width: f32, pub height: f32,
     pub kind: String,
     pub amount: f32,
+    pub params: Vec<f32>,
+    pub color: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlendRequest {
+    pub node: NodeId,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+    pub mode: String,
 }
 
 pub struct Layout {
@@ -268,12 +292,15 @@ pub struct Layout {
     pub sticky: Vec<(NodeId, f32, f32)>,
     pub clips: Vec<ClipRequest>,
     pub masks: Vec<MaskRequest>,
+    pub blends: Vec<BlendRequest>,
     pub animations: Vec<AnimationRequest>,
     pub animation_states: Vec<AnimationState>,
     pub scroll_snaps: Vec<ScrollSnapRequest>,
     pub writing_modes: Vec<WritingModeRequest>,
     pub svg_images: Vec<SvgImageRequest>,
     pub svg_uses: Vec<SvgUseRequest>,
+    pub svg_gradients: Vec<SvgGradientRequest>,
+    pub svg_fill_links: Vec<SvgFillLink>,
     pub counter_values: HashMap<NodeId, HashMap<String, i32>>,
 }
 
@@ -538,14 +565,54 @@ fn selector_matches(dom: &Dom, id: NodeId, selector: &str) -> bool {
     })
 }
 
+thread_local! {
+    static ACTIVE_CONTAINER_WIDTH: Cell<f32> = const { Cell::new(800.0) };
+}
+
+fn container_matches(condition: &str, width: f32) -> bool {
+    let condition = condition.to_ascii_lowercase();
+    for part in condition.split("and") {
+        let part = part.trim().trim_matches(|c| c == '(' || c == ')');
+        if let Some(value) = part.strip_prefix("min-width") {
+            let value = value.trim().trim_start_matches(':').trim();
+            if let Some(px) = value.strip_suffix("px").and_then(|v| v.parse::<f32>().ok()) {
+                if width < px { return false; }
+            }
+        }
+        if let Some(value) = part.strip_prefix("max-width") {
+            let value = value.trim().trim_start_matches(':').trim();
+            if let Some(px) = value.strip_suffix("px").and_then(|v| v.parse::<f32>().ok()) {
+                if width > px { return false; }
+            }
+        }
+    }
+    true
+}
+
+fn advanced_selector(selector: &str) -> bool {
+    selector.contains(":is(") || selector.contains(":where(") || selector.contains(":not(")
+        || selector.contains("first-of-type") || selector.contains("last-of-type")
+        || selector.contains("only-child") || selector.contains("nth-child")
+        || selector.contains("hover") || selector.contains("focus")
+        || selector.contains("active") || selector.contains(":empty")
+        || selector.contains("^=") || selector.contains("$=") || selector.contains("*=")
+}
+
 fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &ComputedStyle) -> ComputedStyle {
     let tag_selector = dom.tag(node).unwrap_or("*").to_string();
     let matching: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
         rules: sheet.rules.iter()
-            .filter(|r| selector_matches(dom, node, &r.selector))
+            .filter(|r| r.container.as_deref().map_or(true, |c|
+                container_matches(c, ACTIVE_CONTAINER_WIDTH.get())))
+            .filter(|r| {
+                if advanced_selector(&r.selector) { selector_matches(dom, node, &r.selector) }
+                else { dom.matches(node, &r.selector) }
+            })
             .map(|r| ferrum_css::Rule {
-                selector: tag_selector.clone(), declarations: r.declarations.clone(),
+                selector: if advanced_selector(&r.selector) { tag_selector.clone() } else { r.selector.clone() },
+                declarations: r.declarations.clone(),
                 origin: r.origin, order: r.order, media: r.media.clone(),
+                container: r.container.clone(),
             })
             .collect(),
         keyframes: sheet.keyframes.clone(),
@@ -588,7 +655,11 @@ fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, 
     let mut out = Vec::new();
     for sheet in sheets {
         for rule in &sheet.rules {
-            if selector_matches(dom, node, &rule.selector) { out.extend(rule.declarations.iter().cloned()); }
+            if rule.container.as_deref().map_or(true, |c| container_matches(c, ACTIVE_CONTAINER_WIDTH.get()))
+                && (if advanced_selector(&rule.selector) { selector_matches(dom, node, &rule.selector) }
+                    else { dom.matches(node, &rule.selector) }) {
+                out.extend(rule.declarations.iter().cloned());
+            }
         }
     }
     if let Some(inline) = dom.attr(node, "style") {
@@ -1136,6 +1207,32 @@ fn collect_svg_nodes(l: &mut Layout, dom: &Dom, node: NodeId, ctx: &SvgCtx) {
     let scale_y = ctx.scale_y * ctx.mul;
     for child in dom.nodes[node].children.clone() {
         let ferrum_html::NodeKind::Element { tag, .. } = &dom.nodes[child].kind else { continue };
+        if tag == "defs" || tag == "symbol" {
+            collect_svg_nodes(l, dom, child, ctx);
+            continue;
+        }
+        if tag.eq_ignore_ascii_case("linearGradient") || tag.eq_ignore_ascii_case("radialGradient") {
+            let id = svg_attr(dom, child, "id").unwrap_or("").to_string();
+            let mut stops = Vec::new();
+            for stop in &dom.nodes[child].children {
+                if dom.tag(*stop) != Some("stop") { continue; }
+                let offset = svg_attr(dom, *stop, "offset")
+                    .and_then(|v| v.trim_end_matches('%').parse::<f32>().ok())
+                    .map(|n| n / 100.0)
+                    .unwrap_or(0.0);
+                let color = svg_color(svg_attr(dom, *stop, "stop-color"), 0xff000000);
+                stops.push((offset, color));
+            }
+            l.svg_gradients.push(SvgGradientRequest {
+                node: child, id, radial: tag.eq_ignore_ascii_case("radialGradient"), stops,
+            });
+            continue;
+        }
+        if let Some(fill) = svg_attr(dom, child, "fill") {
+            if let Some(id) = fill.strip_prefix("url(#").and_then(|v| v.strip_suffix(')')) {
+                l.svg_fill_links.push(SvgFillLink { node: child, gradient_id: id.to_string() });
+            }
+        }
         if tag == "image" {
             let href = svg_attr(dom, child, "href")
                 .or_else(|| svg_attr(dom, child, "xlink:href"))
@@ -1751,17 +1848,20 @@ fn control_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &Computed
     let css_pct = declared_string(dom, sheets, node, "width")
         .and_then(|v| v.strip_suffix('%')?.parse::<f32>().ok())
         .map(|n| n.clamp(0.0, 100.0) / 100.0 * available);
-    let w = css_pct.or(declared_w).unwrap_or_else(|| match tag {
+    let intrinsic = match tag {
         Some("textarea") => dom.attr(node, "cols")
             .and_then(|v| v.parse::<f32>().ok())
             .map(|n| (n * fs * 0.62 + pad_h + border).max(1.0))
             .unwrap_or(220.0),
-        Some("select") => (measure_styled(&text, fs, style.font_weight >= 600) + pad_h + border + 18.0).min(200.0),
+        Some("select") => (measure_styled(&text, fs, style.font_weight >= 600) + pad_h + border + 18.0).min(220.0),
         Some("button") => measure_styled(&text, fs, style.font_weight >= 600) + pad_h + border,
         _ => dom.attr(node, "size").and_then(|v| v.parse::<f32>().ok())
             .map(|n| n * fs * 0.62 + pad_h + border)
             .unwrap_or(160.0),
-    });
+    };
+    let w = css_pct.or(declared_w)
+        .map(|v| if matches!(tag, Some("button" | "select" | "input")) { v.max(intrinsic) } else { v })
+        .unwrap_or(intrinsic);
     let declared_h = declared_len(dom, sheets, node, "height", fs).or(style.height);
     let h = declared_h.unwrap_or_else(|| if tag == Some("textarea") {
         dom.attr(node, "rows")
@@ -1866,6 +1966,7 @@ fn media_matches(condition: &str, width: f32) -> bool {
 }
 
 pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
+    ACTIVE_CONTAINER_WIDTH.set(viewport_width);
     let sheets: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
         rules: sheet.rules.iter()
             .filter(|rule| rule.media.as_deref()
@@ -1880,9 +1981,10 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         gradients: Vec::new(), svg_shapes: Vec::new(), svg_texts: Vec::new(),
         transforms: Vec::new(),
         filters: Vec::new(), sticky: Vec::new(),
-        clips: Vec::new(), masks: Vec::new(), animations: Vec::new(),
+        clips: Vec::new(), masks: Vec::new(), blends: Vec::new(), animations: Vec::new(),
         animation_states: Vec::new(), scroll_snaps: Vec::new(),
         writing_modes: Vec::new(), svg_images: Vec::new(), svg_uses: Vec::new(),
+        svg_gradients: Vec::new(), svg_fill_links: Vec::new(),
         counter_values: HashMap::new(),
     };
     let root = dom.document_element().unwrap_or(dom.root);
@@ -2853,18 +2955,30 @@ fn layout_children(
                     });
                 }
                 if let Some(raw) = declared_string(dom, sheets, child, "filter") {
-                    let amount = raw.split(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+                    let numbers: Vec<f32> = raw.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
                         .filter(|v| !v.is_empty())
                         .filter_map(|v| v.parse::<f32>().ok())
-                        .next().unwrap_or(1.0);
+                        .collect();
+                    let amount = numbers.first().copied().unwrap_or(1.0);
                     let kind = if raw.starts_with("grayscale") { "grayscale" }
                         else if raw.starts_with("blur") { "blur" }
+                        else if raw.starts_with("drop-shadow") { "drop-shadow" }
                         else { "none" };
                     if kind != "none" {
+                        let color = raw.split_whitespace().find_map(parse_css_color).unwrap_or(0x6600_0000);
                         l.filters.push(FilterRequest {
                             node: child, x: box_x, y: box_y,
                             width: box_width, height: final_h,
                             kind: kind.into(), amount,
+                            params: numbers, color,
+                        });
+                    }
+                }
+                if let Some(mode) = declared_string(dom, sheets, child, "mix-blend-mode") {
+                    if mode == "multiply" || mode == "screen" {
+                        l.blends.push(BlendRequest {
+                            node: child, x: box_x, y: box_y,
+                            width: box_width, height: final_h, mode,
                         });
                     }
                 }
@@ -2872,7 +2986,9 @@ fn layout_children(
                     if backdrop.starts_with("blur") {
                         let mut glass = ComputedStyle::default();
                         glass.display = Display::None;
-                        glass.background = 0x18ff_ffff;
+                        let blur = backdrop.split(|c: char| !c.is_ascii_digit())
+                            .filter_map(|v| v.parse::<f32>().ok()).next().unwrap_or(4.0);
+                        glass.background = scale_alpha(0xffff_ffff, (0.10 + blur.min(10.0) * 0.02).min(0.35));
                         l.push_box(Box {
                             node: None, x: box_x, y: box_y, width: box_width, height: final_h,
                             style: glass, children: Vec::new(), runs: Vec::new(), z_index: 0,
@@ -3200,6 +3316,11 @@ fn atomic_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedS
     let h = style.height.or_else(|| attr_dim("height"))
         .or_else(|| aspect_height(dom, sheets, node, w))
         .unwrap_or_else(|| line_height(style) + style.padding.vertical());
+    let w = if dom.tag(node) == Some("img") { w } else {
+        let need = measure_styled(&dom.text_content(node), style.font_size, style.font_weight >= 600)
+            + style.padding.horizontal() + style.border_width.horizontal();
+        w.max(need).min(available.max(1.0))
+    };
     (w.max(1.0), h.max(1.0))
 }
 
@@ -3688,7 +3809,8 @@ mod tests {
         assert_eq!(l.filters.len(), 1);
         assert_eq!(l.filters[0].kind, "grayscale");
         assert!((l.filters[0].amount - 80.0).abs() < 0.1);
-        assert!(l.boxes.iter().any(|b| b.node.is_none() && b.style.background == 0x18ff_ffff));
+        assert!(l.boxes.iter().any(|b| b.node.is_none()
+            && (b.style.background >> 24) > 0x18 && (b.style.background >> 24) < 0x50));
     }
 
     #[test]
@@ -4029,6 +4151,48 @@ mod tests {
         assert!(a.start.iter().any(|(k, v)| k == "opacity" && v == "0"));
         assert!(a.end.iter().any(|(k, v)| k == "opacity" && v == "1"));
         assert!(!a.is_transition);
+    }
+
+    #[test]
+    fn drop_shadow_blend_and_stronger_backdrop_records() {
+        let sheets = vec![ferrum_css::parse(
+            ".fx{width:100px;height:40px;filter:drop-shadow(2px 3px 4px #000000);\
+             backdrop-filter:blur(8px);mix-blend-mode:multiply}",
+        )];
+        let dom = ferrum_html::parse("<html><body><div class='fx'>x</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        assert!(l.filters.iter().any(|f| f.kind == "drop-shadow" && f.params.len() >= 3));
+        assert!(l.blends.iter().any(|b| b.mode == "multiply"));
+        assert!(l.boxes.iter().any(|b| b.node.is_none()
+            && (b.style.background >> 24) > 0x18 && (b.style.background >> 24) < 0x50));
+    }
+
+    #[test]
+    fn svg_gradient_defs_and_fill_links() {
+        let dom = ferrum_html::parse(
+            "<html><body><svg width='100' height='100' viewBox='0 0 100 100'>\
+             <defs><linearGradient id='g'><stop offset='0%' stop-color='#ff0000'/>\
+             <stop offset='100%' stop-color='#0000ff'/></linearGradient></defs>\
+             <rect x='0' y='0' width='50' height='50' fill='url(#g)'/></svg></body></html>",
+        );
+        let l = layout(&dom, &[], 300.0);
+        assert_eq!(l.svg_gradients.len(), 1);
+        assert_eq!(l.svg_gradients[0].id, "g");
+        assert_eq!(l.svg_gradients[0].stops.len(), 2);
+        assert_eq!(l.svg_fill_links.len(), 1);
+        assert_eq!(l.svg_fill_links[0].gradient_id, "g");
+    }
+
+    #[test]
+    fn container_queries_filter_by_width() {
+        let sheets = vec![ferrum_css::parse(
+            "@container (min-width:400px){div{color:#ff0000}}",
+        )];
+        let dom = ferrum_html::parse("<html><body><div>x</div></body></html>");
+        let narrow = layout(&dom, &sheets, 300.0);
+        let wide = layout(&dom, &sheets, 500.0);
+        assert_ne!(narrow.runs[0].style.color, 0xffff_0000);
+        assert_eq!(wide.runs[0].style.color, 0xffff_0000);
     }
 
     #[test]

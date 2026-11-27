@@ -428,6 +428,36 @@ impl Raster {
         }
     }
 
+    pub fn drop_shadow(&mut self, x: i32, y: i32, w: i32, h: i32, dx: f32, dy: f32, blur: f32, color: u32) {
+        let layers = 3;
+        for i in 1..=layers {
+            let k = i as f32 / layers as f32;
+            let spread = (blur * (1.0 - k) * 0.5).round() as i32;
+            let alpha = ((color >> 24) as f32 * (1.0 - k) * 0.6).round().max(1.0) as u32;
+            self.rect(
+                x + (dx * k).round() as i32 - spread,
+                y + (dy * k).round() as i32 - spread,
+                w + spread * 2, h + spread * 2,
+                (color & 0x00ff_ffff) | (alpha << 24),
+            );
+        }
+    }
+
+    pub fn blend_region(&mut self, x: i32, y: i32, w: i32, h: i32, mode: &str, color: u32) {
+        let src = rgba(color);
+        for yy in y.max(0)..(y + h).min(self.height as i32) {
+            for xx in x.max(0)..(x + w).min(self.width as i32) {
+                let i = (yy as usize * self.width + xx as usize) * 4;
+                for ch in 0..3 {
+                    let dst = self.pixels[i + ch] as f32 / 255.0;
+                    let s = src[ch] as f32 / 255.0;
+                    let mixed = if mode == "screen" { 1.0 - (1.0 - dst) * (1.0 - s) } else { dst * s };
+                    self.pixels[i + ch] = (mixed * 255.0).round() as u8;
+                }
+            }
+        }
+    }
+
     /// Render text rotated 90 degrees (writing-mode: vertical-rl/lr support).
     pub fn text_vertical(
         &mut self, x: i32, y: i32, text: &str, color: u32, size: f32, bold: bool, right_to_left: bool,
@@ -697,6 +727,29 @@ impl Raster {
         }
     }
 
+    pub fn draw_radial_gradient(&mut self, x: i32, y: i32, w: i32, h: i32, stops: &[(f32, u32)]) {
+        if stops.is_empty() || w <= 0 || h <= 0 { return; }
+        let cx = x as f32 + w as f32 * 0.5;
+        let cy = y as f32 + h as f32 * 0.5;
+        let radius = (w.min(h) as f32) * 0.5;
+        for yy in y..y + h {
+            for xx in x..x + w {
+                let t = (((xx as f32 - cx).powi(2) + (yy as f32 - cy).powi(2)).sqrt() / radius).clamp(0.0, 1.0);
+                let mut left = stops[0];
+                let mut right = stops[stops.len() - 1];
+                for pair in stops.windows(2) {
+                    if t >= pair[0].0 && t <= pair[1].0 { left = pair[0]; right = pair[1]; break; }
+                }
+                let k = ((t - left.0) / (right.0 - left.0).max(0.001)).clamp(0.0, 1.0);
+                let a = rgba(left.1);
+                let b = rgba(right.1);
+                let ch = |i: usize| -> u8 { (a[i] as f32 * (1.0 - k) + b[i] as f32 * k).round() as u8 };
+                let color = (ch(3) as u32) << 24 | (ch(0) as u32) << 16 | (ch(1) as u32) << 8 | ch(2) as u32;
+                self.set(xx, yy, color);
+            }
+        }
+    }
+
     pub fn grayscale_region(&mut self, x: i32, y: i32, w: i32, h: i32, amount: f32) {
         let k = amount.clamp(0.0, 1.0);
         for yy in y.max(0)..(y + h).min(self.height as i32) {
@@ -884,6 +937,22 @@ mod tests {
 
     fn ink(ch: char, size: f32, bold: bool) -> usize {
         coverage(ch, size, bold).iter().filter(|&&v| v > 0).count()
+    }
+
+    #[test]
+    fn drop_shadow_blend_and_radial_gradient_helpers() {
+        let mut r = Raster::new(40, 40, 0xffffffff);
+        r.drop_shadow(10, 10, 10, 10, 2.0, 3.0, 4.0, 0x6600_0000);
+        assert!(r.pixels.iter().any(|&v| v < 250), "shadow should darken some pixels");
+
+        let mut b = Raster::new(4, 4, 0xffffffff);
+        b.blend_region(0, 0, 4, 4, "multiply", 0xff808080);
+        assert!(b.pixels[0] < 200, "multiply should darken white");
+
+        let mut g = Raster::new(20, 20, 0xffffffff);
+        g.draw_radial_gradient(0, 0, 20, 20, &[(0.0, 0xffff_0000), (1.0, 0xff00_00ff)]);
+        assert_eq!(g.pixels[(10 * 20 + 10) * 4], 255);
+        assert!(g.pixels[2] > 100, "radial edge should blend colour");
     }
 
     #[test]

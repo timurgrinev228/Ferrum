@@ -73,6 +73,7 @@ pub struct Interp {
     pub pending_navigation: Option<String>,
     pub logs: Vec<String>,
     pub location: String,
+    pub title: String,
     pub cookies: String,
     pub storage: HashMap<String, String>,
     pub session: HashMap<String, String>,
@@ -83,10 +84,11 @@ pub struct Interp {
 
 impl Interp {
     pub fn new(dom: Dom, sheets: Vec<Stylesheet>, location: String) -> Self {
+        let title = dom.title();
         let global = Env::new(None);
         let mut it = Self {
             dom, sheets, global: global.clone(), listeners: Vec::new(), pending_navigation: None,
-            logs: Vec::new(), location, cookies: String::new(), storage: HashMap::new(), session: HashMap::new(), seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), depth: 0,
+            logs: Vec::new(), title, location, cookies: String::new(), storage: HashMap::new(), session: HashMap::new(), seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), depth: 0,
         };
         it.install_globals();
         it
@@ -667,6 +669,7 @@ impl Interp {
             let kind = o.borrow().kind;
             match kind {
                 ObjKind::Document if key == "cookie" => { self.cookies = to_string(&value); }
+                ObjKind::Document if key == "title" => { self.title = to_string(&value); }
                 ObjKind::Dom(id) => self.set_dom_prop(id, key, value),
                 ObjKind::Style(id) => {
                     let mut decls = parse_declarations_public(self.dom.attr(id, "style").unwrap_or(""));
@@ -724,7 +727,7 @@ impl Interp {
         match key {
             "body" => self.dom.query_selector("body").map(|id| self.dom_value(id)),
             "documentElement" => self.dom.document_element().map(|id| self.dom_value(id)),
-            "title" => Some(Value::Str(self.dom.title())),
+            "title" => Some(Value::Str(if self.title.is_empty() { self.dom.title() } else { self.title.clone() })),
             "URL" => Some(Value::Str(self.location.clone())),
             "cookie" => Some(Value::Str(self.cookies.clone())),
             "location" => Some(self.location_value()),

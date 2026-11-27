@@ -212,7 +212,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
             }
         }
     }
-    let title = interp.dom.title();
+    let title = if interp.title.is_empty() { interp.dom.title() } else { interp.title.clone() };
     Ok(Page {
         url: base, title, dom: interp.dom, scripts, sheets, layout, images, bg_images, svg_images, html,
     })

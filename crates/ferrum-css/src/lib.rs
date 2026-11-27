@@ -22,12 +22,14 @@ pub struct Rule {
     pub order: usize,
     /// Raw `@media` condition, if this rule came from a media block.
     pub media: Option<String>,
+    /// Raw `@container` condition, if this rule came from a container block.
+    pub container: Option<String>,
 }
 
 pub fn parse(css: &str) -> Stylesheet {
     let clean = strip_comments(css);
     let mut sheet = Stylesheet::default();
-    parse_scope(&clean, None, &mut sheet);
+    parse_scope(&clean, None, None, &mut sheet);
     sheet
 }
 
@@ -62,7 +64,92 @@ fn parse_keyframes(name: &str, body: &str, sheet: &mut Stylesheet) {
     }
 }
 
-fn parse_scope(css: &str, media: Option<String>, sheet: &mut Stylesheet) {
+fn split_top_level(css: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut begin = 0usize;
+    for (i, c) in css.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => { out.push(&css[begin..i]); begin = i + 1; }
+            _ => {}
+        }
+    }
+    out.push(&css[begin..]);
+    out
+}
+
+fn split_body(css: &str) -> (String, Vec<(String, String)>) {
+    let mut declarations = String::new();
+    let mut nested = Vec::new();
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    let mut start = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'{' { i += 1; continue; }
+        let head_raw = css[start..i].trim();
+        let head = head_raw.rsplit(';').next().unwrap_or(head_raw).trim().to_string();
+        let mut depth = 1usize;
+        let mut end = i + 1;
+        while end < bytes.len() && depth > 0 {
+            match bytes[end] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        if depth > 0 { break; }
+        nested.push((head, css[i + 1..end - 1].to_string()));
+        i = end;
+        start = end;
+    }
+    if nested.is_empty() {
+        declarations.push_str(css);
+    } else {
+        // Declarations are the text preceding the first nested block.
+        let first = css.find('{').unwrap_or(css.len());
+        declarations.push_str(css[..first].trim());
+    }
+    (declarations, nested)
+}
+
+fn emit_rule(
+    selector: &str, declarations: &[(String, String)],
+    media: &Option<String>, container: &Option<String>, sheet: &mut Stylesheet,
+) {
+    if declarations.is_empty() { return; }
+    for selector in split_top_level(selector) {
+        let selector = selector.trim();
+        if selector.is_empty() { continue; }
+        sheet.rules.push(Rule {
+            selector: selector.to_string(), declarations: declarations.to_vec(),
+            origin: 0, order: sheet.rules.len(),
+            media: media.clone(), container: container.clone(),
+        });
+    }
+}
+
+fn expand_nested(
+    parent: &str, body: &str, media: &Option<String>, container: &Option<String>, sheet: &mut Stylesheet,
+) {
+    let (decl_text, nested) = split_body(body);
+    emit_rule(parent, &parse_declarations(&decl_text), media, container, sheet);
+    for (child, child_body) in nested {
+        for selector in split_top_level(&child) {
+            let selector = selector.trim();
+            let expanded = if selector.contains('&') {
+                selector.replace('&', parent)
+            } else {
+                format!("{parent} {selector}")
+            };
+            expand_nested(&expanded, &child_body, media, container, sheet);
+        }
+    }
+}
+
+fn parse_scope(css: &str, media: Option<String>, container: Option<String>, sheet: &mut Stylesheet) {
     let bytes = css.as_bytes();
     let mut i = 0;
     let mut start = 0;
@@ -82,34 +169,15 @@ fn parse_scope(css: &str, media: Option<String>, sheet: &mut Stylesheet) {
         if depth > 0 { break; }
         let body = &css[i + 1..end - 1];
         if let Some(condition) = head.strip_prefix("@media") {
-            parse_scope(body, Some(condition.trim().to_string()), sheet);
+            parse_scope(body, Some(condition.trim().to_string()), container.clone(), sheet);
+        } else if let Some(condition) = head.strip_prefix("@container") {
+            parse_scope(body, media.clone(), Some(condition.trim().to_string()), sheet);
         } else if let Some(name) = head.strip_prefix("@keyframes") {
             parse_keyframes(name.trim(), body, sheet);
         } else if let Some(name) = head.strip_prefix("@-webkit-keyframes") {
             parse_keyframes(name.trim(), body, sheet);
         } else if !head.starts_with('@') {
-            let decls = parse_declarations(body);
-            let mut selectors = Vec::new();
-            let mut depth = 0usize;
-            let mut begin = 0usize;
-            for (i, c) in head.char_indices() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => depth = depth.saturating_sub(1),
-                    ',' if depth == 0 => { selectors.push(&head[begin..i]); begin = i + 1; }
-                    _ => {}
-                }
-            }
-            selectors.push(&head[begin..]);
-            for selector in selectors {
-                let selector = selector.trim();
-                if !selector.is_empty() && !decls.is_empty() {
-                    sheet.rules.push(Rule {
-                        selector: selector.to_string(), declarations: decls.clone(),
-                        origin: 0, order: sheet.rules.len(), media: media.clone(),
-                    });
-                }
-            }
+            expand_nested(head, body, &media, &container, sheet);
         }
         i = end;
         start = end;
@@ -355,6 +423,7 @@ fn apply(s: &mut ComputedStyle, key: &str, value: &str, parent: Option<&Computed
         "font-size" => {
             if v == "smaller" { s.font_size = base_font * 0.83; }
             else if v == "larger" { s.font_size = base_font * 1.2; }
+            else if let Some(x) = eval_length(v, base_font, base_font) { s.font_size = x; }
             else if let Some(x) = len(v, base_font) { s.font_size = x; }
         }
         "font-weight" => s.font_weight = if v == "bold" || v == "bolder" { 700 } else { v.parse().unwrap_or(400) },
@@ -504,7 +573,8 @@ pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32
         let n = number.parse::<f32>().ok()?;
         Some(match unit {
             "" | "px" => n,
-            "em" | "rem" => n * font,
+            "em" => n * font,
+            "rem" => n * 16.0,
             "%" => n / 100.0 * pct,
             "vh" => n * 7.2,
             "vw" => n * 12.8,
@@ -520,6 +590,30 @@ pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_rules_are_flattened() {
+        let sheet = parse(".card{color:red;&:hover{color:blue}& > .child{padding:4px}}");
+        let selectors: Vec<&str> = sheet.rules.iter().map(|r| r.selector.as_str()).collect();
+        assert!(selectors.contains(&".card"), "{selectors:?}");
+        assert!(selectors.contains(&".card:hover"), "{selectors:?}");
+        assert!(selectors.contains(&".card > .child"), "{selectors:?}");
+    }
+
+    #[test]
+    fn container_condition_is_recorded() {
+        let sheet = parse("@container (min-width: 400px){.x{color:red}}");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.rules[0].container.as_deref(), Some("(min-width: 400px)"));
+    }
+
+    #[test]
+    fn font_size_accepts_clamp() {
+        let dom = ferrum_html::parse("<div style='font-size:clamp(12px, 24px, 20px)'>x</div>");
+        let id = dom.query_selector("div").unwrap();
+        let style = compute(&dom, id, &[], None);
+        assert_eq!(style.font_size, 20.0);
+    }
+
     #[test]
     fn math_functions() {
         assert_eq!(eval_length("calc(100% - 20px)", 16.0, 200.0), Some(180.0));

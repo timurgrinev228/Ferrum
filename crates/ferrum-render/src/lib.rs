@@ -380,6 +380,54 @@ impl Raster {
         }
     }
 
+    /// Nearest-neighbour scaling, matching `image-rendering: pixelated`.
+    pub fn image_pixelated(&mut self, x: i32, y: i32, img: &Image, w: usize, h: usize) {
+        if w == 0 || h == 0 || img.width == 0 || img.height == 0 { return; }
+        for row in 0..h {
+            let sy = (row * img.height / h).min(img.height - 1);
+            for col in 0..w {
+                let sx = (col * img.width / w).min(img.width - 1);
+                let p = img.get(sx, sy);
+                if p[3] == 0 { continue; }
+                let c = (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+                self.set(x + col as i32, y + row as i32, c);
+            }
+        }
+    }
+
+    /// Bilinear scaling for `image-rendering: auto|smooth`.
+    pub fn image_smooth(&mut self, x: i32, y: i32, img: &Image, w: usize, h: usize) {
+        if w == 0 || h == 0 || img.width == 0 || img.height == 0 { return; }
+        let sample = |sx: i32, sy: i32| -> [u8; 4] {
+            img.get(sx.clamp(0, img.width as i32 - 1) as usize,
+                sy.clamp(0, img.height as i32 - 1) as usize)
+        };
+        for row in 0..h {
+            let fy = ((row as f32 + 0.5) * img.height as f32 / h as f32 - 0.5).max(0.0);
+            let y0 = fy.floor() as i32;
+            let ty = fy - y0 as f32;
+            for col in 0..w {
+                let fx = ((col as f32 + 0.5) * img.width as f32 / w as f32 - 0.5).max(0.0);
+                let x0 = fx.floor() as i32;
+                let tx = fx - x0 as f32;
+                let a = sample(x0, y0);
+                let b = sample(x0 + 1, y0);
+                let c = sample(x0, y0 + 1);
+                let d = sample(x0 + 1, y0 + 1);
+                let mut out = [0u8; 4];
+                for ch in 0..4 {
+                    let top = a[ch] as f32 * (1.0 - tx) + b[ch] as f32 * tx;
+                    let bottom = c[ch] as f32 * (1.0 - tx) + d[ch] as f32 * tx;
+                    out[ch] = (top * (1.0 - ty) + bottom * ty).round() as u8;
+                }
+                if out[3] == 0 { continue; }
+                let packed = (out[3] as u32) << 24 | (out[0] as u32) << 16
+                    | (out[1] as u32) << 8 | out[2] as u32;
+                self.set(x + col as i32, y + row as i32, packed);
+            }
+        }
+    }
+
     /// Draw a text run. `x, y` is the top-left of the line box; glyphs are
     /// placed relative to the font baseline derived from it.
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: u32, size: f32, bold: bool) {
@@ -482,6 +530,22 @@ mod tests {
 
     fn ink(ch: char, size: f32, bold: bool) -> usize {
         coverage(ch, size, bold).iter().filter(|&&v| v > 0).count()
+    }
+
+    #[test]
+    fn bilinear_image_scaling() {
+        let mut img = Image::new(2, 2);
+        img.set(0, 0, [0, 0, 0, 255]);
+        img.set(1, 0, [255, 255, 255, 255]);
+        img.set(0, 1, [0, 0, 0, 255]);
+        img.set(1, 1, [255, 255, 255, 255]);
+        let mut r = Raster::new(4, 4, 0xffffffff);
+        r.image_smooth(0, 0, &img, 4, 4);
+        let mid = r.pixels[1 * 4 * 4 + 1 * 4];
+        assert!(mid > 60 && mid < 200, "bilinear blend should be grey: {mid}");
+        let mut p = Raster::new(4, 4, 0xffffffff);
+        p.image_pixelated(0, 0, &img, 4, 4);
+        assert_eq!(p.pixels[1 * 4 * 4 + 1 * 4], 0);
     }
 
     #[test]

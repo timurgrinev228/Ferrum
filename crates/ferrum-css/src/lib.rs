@@ -11,57 +11,53 @@ pub struct Rule {
     pub declarations: Vec<(String, String)>,
     pub origin: usize,
     pub order: usize,
+    /// Raw `@media` condition, if this rule came from a media block.
+    pub media: Option<String>,
 }
 
 pub fn parse(css: &str) -> Stylesheet {
     let clean = strip_comments(css);
     let mut rules = Vec::new();
-    let mut depth = 0usize;
-    let mut media_ok = true;
-    let bytes = clean.as_bytes();
-    let mut i = 0;
-    let mut rule_start = 0;
-    let mut block_start = 0;
-    let mut skipping = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => {
-                if depth == 0 {
-                    let head = clean[rule_start..i].trim();
-                    if head.starts_with('@') {
-                        skipping = !(head.starts_with("@media") && (head.contains("screen") || head.contains("all") || !head.contains('(')));
-                        if !skipping { rule_start = i + 1; }
-                    } else {
-                        block_start = i;
-                    }
-                }
-                depth += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if rule_start > i { rule_start = i; }
-                if block_start > i || block_start < rule_start { block_start = rule_start; }
-                if depth == 0 {
-                    if skipping { skipping = false; }
-                    else if !clean[rule_start..i].trim_start().starts_with('@') {
-                        let selectors = clean[rule_start..block_start].trim();
-                        let decls = parse_declarations(&clean[block_start + 1..i]);
-                        for sel in selectors.split(',') {
-                            let sel = sel.trim();
-                            if !sel.is_empty() && !decls.is_empty() {
-                                rules.push(Rule { selector: sel.to_string(), declarations: decls.clone(), origin: 0, order: rules.len() });
-                            }
-                        }
-                    }
-                    rule_start = i + 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let _ = media_ok;
+    parse_scope(&clean, None, &mut rules);
     Stylesheet { rules }
+}
+
+fn parse_scope(css: &str, media: Option<String>, rules: &mut Vec<Rule>) {
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    let mut start = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'{' { i += 1; continue; }
+        let head = css[start..i].trim();
+        let mut depth = 1usize;
+        let mut end = i + 1;
+        while end < bytes.len() && depth > 0 {
+            match bytes[end] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        if depth > 0 { break; }
+        let body = &css[i + 1..end - 1];
+        if let Some(condition) = head.strip_prefix("@media") {
+            parse_scope(body, Some(condition.trim().to_string()), rules);
+        } else if !head.starts_with('@') {
+            let decls = parse_declarations(body);
+            for selector in head.split(',') {
+                let selector = selector.trim();
+                if !selector.is_empty() && !decls.is_empty() {
+                    rules.push(Rule {
+                        selector: selector.to_string(), declarations: decls.clone(),
+                        origin: 0, order: rules.len(), media: media.clone(),
+                    });
+                }
+            }
+        }
+        i = end;
+        start = end;
+    }
 }
 
 fn strip_comments(s: &str) -> String {

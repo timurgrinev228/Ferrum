@@ -225,8 +225,7 @@ fn render_page(page: &Page, width: usize, height: usize, address: &str, browser:
         if let Some(img) = page.bg_images.get(&idx) {
             let w = bg.width.max(1.0) as usize;
             let h = bg.height.max(1.0) as usize;
-            let scaled = img.resize_nearest(w, h);
-            r.image(bg.x as i32, bg.y as i32 + oy, &scaled);
+            r.image_smooth(bg.x as i32, bg.y as i32 + oy, img, w, h);
         }
     }
     for run in &page.layout.runs {
@@ -257,9 +256,11 @@ fn draw_box(r: &mut Raster, page: &Page, b: &LayoutBox, oy: i32) {
     }
     if let Some(id) = b.node {
         if let Some(img) = page.images.get(&id) {
-            if w > 0 && h > 0 && (img.width != w as usize || img.height != h as usize) {
-                let scaled = img.resize_nearest(w as usize, h as usize);
-                r.image(x, y, &scaled);
+            if w > 0 && h > 0 {
+                let hint = page.layout.image_hints.iter().rev().find(|h| h.node == id)
+                    .map(|h| h.rendering.as_str()).unwrap_or("smooth");
+                if hint == "pixelated" { r.image_pixelated(x, y, img, w as usize, h as usize); }
+                else { r.image_smooth(x, y, img, w as usize, h as usize); }
             } else {
                 r.image(x, y, img);
             }
@@ -345,6 +346,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         dirty: bool,
         cursor: (f32, f32),
         mods: ModifiersState,
+        focused_input: Option<usize>,
         history: Vec<String>,
         hist_idx: usize,
         tx: std::sync::mpsc::Sender<Result<Page, String>>,
@@ -366,6 +368,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
             }
             self.address = target.clone();
             self.selection = false;
+            self.focused_input = None;
             self.editing = true;
             self.pending = true;
             self.dirty = true;
@@ -435,11 +438,16 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                         if let Some(t) = text {
                             // Some X11 backends deliver Enter as text "\r".
                             if t.contains('\r') || t.contains('\n') {
-                                self.submit_address();
+                                if self.focused_input.is_none() { self.submit_address(); }
                                 consumed = true;
                             } else if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
-                                if self.selection { self.address.clear(); self.selection = false; }
-                                self.address.push_str(&t);
+                                if let Some(id) = self.focused_input {
+                                    let v = self.page.dom.attr(id, "value").unwrap_or("").to_string();
+                                    self.page.dom.set_attr(id, "value", &format!("{v}{t}"));
+                                } else {
+                                    if self.selection { self.address.clear(); self.selection = false; }
+                                    self.address.push_str(&t);
+                                }
                                 self.dirty = true;
                                 consumed = true;
                             }
@@ -457,16 +465,25 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                             self.dirty = true;
                         }
                         Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => {
-                            if self.editing {
+                            if let Some(id) = self.focused_input {
+                                let mut v = self.page.dom.attr(id, "value").unwrap_or("").to_string();
+                                v.pop();
+                                self.page.dom.set_attr(id, "value", &v);
+                            } else if self.editing {
                                 if self.selection { self.address.clear(); self.selection = false; }
                                 else { self.address.pop(); }
-                                self.dirty = true;
                             }
+                            self.dirty = true;
                         }
                         Key::Character(c) => {
-                            if self.editing && !c.chars().any(|ch| ch.is_control()) {
-                                if self.selection { self.address.clear(); self.selection = false; }
-                                self.address.push_str(&c);
+                            if !c.chars().any(|ch| ch.is_control()) {
+                                if let Some(id) = self.focused_input {
+                                    let v = self.page.dom.attr(id, "value").unwrap_or("").to_string();
+                                    self.page.dom.set_attr(id, "value", &format!("{v}{c}"));
+                                } else if self.editing {
+                                    if self.selection { self.address.clear(); self.selection = false; }
+                                    self.address.push_str(&c);
+                                }
                                 self.dirty = true;
                             }
                         }
@@ -477,6 +494,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                     let (mx, my) = self.cursor;
                     if my < TOOLBAR_H as f32 {
+                        self.focused_input = None;
                         if mx < 30.0 {
                             if self.hist_idx > 0 {
                                 self.hist_idx -= 1;
@@ -498,9 +516,27 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                             self.selection = true;
                             self.dirty = true;
                         }
-                    } else if let Some(href) = link_at(self.page, mx, my - TOOLBAR_H as f32) {
-                        let target = self.page.url.join(&href).map(|u| u.to_string()).unwrap_or(href);
-                        self.navigate(target, true);
+                    } else {
+                        let px = mx;
+                        let py = my - TOOLBAR_H as f32;
+                        let mut clicked_input = None;
+                        for b in &self.page.layout.boxes {
+                            if let Some(id) = b.node {
+                                if matches!(self.page.dom.tag(id), Some("input" | "textarea"))
+                                    && px >= b.x && px <= b.x + b.width && py >= b.y && py <= b.y + b.height
+                                { clicked_input = Some(id); }
+                            }
+                        }
+                        if let Some(id) = clicked_input {
+                            self.focused_input = Some(id);
+                            self.editing = false;
+                            self.selection = false;
+                            self.dirty = true;
+                        } else if let Some(href) = link_at(self.page, px, py) {
+                            let target = self.page.url.join(&href).map(|u| u.to_string()).unwrap_or(href);
+                            self.focused_input = None;
+                            self.navigate(target, true);
+                        }
                     }
                 }
                 _ => {}
@@ -551,7 +587,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut app = App {
         client, page, opts, window: None, surface: None, context: None,
-        address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0), mods: ModifiersState::empty(),
+        address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0), mods: ModifiersState::empty(), focused_input: None,
         history, hist_idx: 0, tx, rx, pending: false,
     };
     event_loop.run_app(&mut app).unwrap();

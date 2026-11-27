@@ -148,7 +148,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     })
 }
 
-fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool, selected: bool) -> Raster {
+fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool, selected: bool, loading: bool) -> Raster {
     let mut r = Raster::new(width, height, 0xfff5f5f5);
     if browser {
         r.rect(0, 0, width as i32, TOOLBAR_H, 0xffe8e8e8);
@@ -173,6 +173,7 @@ fn render_page(page: &Page, width: usize, height: usize, address: &str, browser:
             let caret = 100 + r.text_width(address, 14.0);
             r.rect(caret, 14, 2, 20, 0xff222222);
         }
+        if loading { r.text(width as i32 - 24, 16, "…", 0xff336699, 14.0, false); }
     }
     let oy = if browser { TOOLBAR_H } else { 0 };
     for b in &page.layout.boxes {
@@ -240,7 +241,7 @@ fn main() {
         Ok(mut page) => {
             if opts.dump_dom { println!("{}", page.dom.serialize(page.dom.root)); }
             if opts.headless || opts.screenshot.is_some() {
-                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false, false);
+                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false, false, false);
                 if let Some(path) = &opts.screenshot {
                     if let Err(e) = raster.save_png(path) { eprintln!("screenshot error: {e}"); }
                 }
@@ -475,7 +476,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 let size = win.inner_size();
                 let _ = surface.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap());
                 if let Ok(mut buf) = surface.buffer_mut() {
-                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true, self.editing, self.selection);
+                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true, self.editing, self.selection, self.pending);
                     for (dst, src) in buf.iter_mut().zip(raster.pixels.chunks_exact(4)) {
                         *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16 | (src[1] as u32) << 8 | src[2] as u32;
                     }

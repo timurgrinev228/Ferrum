@@ -3,9 +3,14 @@
 
 use ferrum_css::{ComputedStyle, Display, Edge, Stylesheet, compute, parse_color};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use ferrum_html::{Dom, NodeId};
 use std::ops::Range;
+
+/// Default depth ceiling for recursive layout descent. Past this point the
+/// subtree is collapsed into an estimated height instead of recursing, so a
+/// pathological DOM chain cannot overflow the native stack.
+pub const MAX_LAYOUT_DEPTH: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct Box {
@@ -353,6 +358,9 @@ pub struct Layout {
     pub svg_gradients: Vec<SvgGradientRequest>,
     pub svg_fill_links: Vec<SvgFillLink>,
     pub counter_values: HashMap<NodeId, HashMap<String, i32>>,
+    pub fragments: Vec<FragmentRequest>,
+    pub ruby: Vec<RubyRequest>,
+    pub math: Vec<MathRequest>,
 }
 
 impl Layout {
@@ -377,6 +385,260 @@ impl Layout {
         }
         values
     }
+}
+
+/// Parameters for viewport-aware layout. `culling` skips geometry generation
+/// for subtrees that cannot intersect `[scroll_y, scroll_y + viewport_height]`;
+/// `fragment_height` enables page fragmentation requests.
+#[derive(Clone, Copy, Debug)]
+pub struct LayoutOptions {
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub scroll_y: f32,
+    pub culling: bool,
+    pub max_depth: usize,
+    pub fragment_height: Option<f32>,
+    /// When set, subtrees without a known height are skipped using this
+    /// estimate. Useful for very large uniform documents; leave `None` for
+    /// arbitrary content where height cannot be guessed safely.
+    pub fallback_height: Option<f32>,
+}
+
+impl Default for LayoutOptions {
+    fn default() -> Self {
+        Self {
+            viewport_width: 1200.0, viewport_height: 800.0, scroll_y: 0.0,
+            culling: true, max_depth: MAX_LAYOUT_DEPTH, fragment_height: None,
+            fallback_height: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FragmentRequest {
+    pub node: NodeId,
+    pub page: usize,
+    pub y: f32,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RubyRequest {
+    pub node: NodeId,
+    pub x: f32,
+    pub y: f32,
+    pub base: String,
+    pub annotation: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MathRequest {
+    pub node: NodeId,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LayoutCtx {
+    options: LayoutOptions,
+    /// Dense height table indexed by NodeId. Far cheaper to probe per child
+    /// than a hash map — the 500k culling loop touches one slot per node.
+    heights: Vec<f32>,
+    active_dom: usize,
+    dirty: HashSet<usize>,
+}
+
+thread_local! {
+    static LAYOUT_CTX: RefCell<LayoutCtx> = RefCell::new(LayoutCtx {
+        options: LayoutOptions::default(),
+        heights: Vec::new(),
+        active_dom: 0,
+        dirty: HashSet::new(),
+    });
+}
+
+#[inline]
+fn dom_key(dom: &Dom) -> usize {
+    dom as *const Dom as usize
+}
+
+/// Last known height of a node, used to skip offscreen subtrees before any
+/// style or geometry work happens. Explicit invalidation removes the hint.
+#[inline]
+fn height_hint(dom: &Dom, node: NodeId) -> Option<f32> {
+    let id = node.as_usize();
+    LAYOUT_CTX.with(|c| {
+        let ctx = c.borrow();
+        if ctx.active_dom != dom_key(dom) || ctx.dirty.contains(&id) { return None; }
+        ctx.heights.get(id).copied().filter(|h| h.is_finite())
+    })
+}
+
+fn remember_height(dom: &Dom, node: NodeId, height: f32) {
+    let id = node.as_usize();
+    LAYOUT_CTX.with(|c| {
+        let mut ctx = c.borrow_mut();
+        if ctx.active_dom != dom_key(dom) {
+            ctx.active_dom = dom_key(dom);
+            ctx.heights.clear();
+            ctx.dirty.clear();
+        }
+        if ctx.heights.len() <= id { ctx.heights.resize(id + 1, f32::NAN); }
+        ctx.heights[id] = height.max(0.0);
+    });
+}
+
+#[inline]
+fn culled_at(y: f32, height: f32, top: f32, bottom: f32) -> bool {
+    y > bottom || y + height < top
+}
+
+/// Cheap vertical margin read straight from the style attribute. This avoids
+/// matching CSS rules for nodes that are about to be culled anyway.
+fn inline_margin(dom: &Dom, node: NodeId) -> f32 {
+    let Some(style) = dom.attr(node, "style") else { return 0.0 };
+    let mut total = 0.0f32;
+    for part in style.split(';') {
+        let Some((k, v)) = part.split_once(':') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        let px = |s: &str| -> f32 {
+            s.strip_suffix("px").and_then(|n| n.parse::<f32>().ok()).unwrap_or(0.0)
+        };
+        match k {
+            "margin" | "margin-block" => {
+                let vals: Vec<&str> = v.split_whitespace().collect();
+                total += match vals.len() {
+                    1 => px(vals[0]) * 2.0,
+                    2 | 3 => px(vals[0]) + px(vals[2.min(vals.len() - 1)]),
+                    4 => px(vals[0]) + px(vals[2]),
+                    _ => 0.0,
+                };
+            }
+            "margin-top" | "margin-block-start" => total += px(v),
+            "margin-bottom" | "margin-block-end" => total += px(v),
+            _ => {}
+        }
+    }
+    total
+}
+
+/// Read one `Npx` declaration from inline style without invoking the cascade.
+fn inline_px(dom: &Dom, node: NodeId, name: &str) -> Option<f32> {
+    let style = dom.attr(node, "style")?;
+    for part in style.split(';') {
+        if let Some((k, v)) = part.split_once(':') {
+            if k.trim() == name {
+                if let Some(n) = v.trim().strip_suffix("px").and_then(|n| n.parse::<f32>().ok()) {
+                    return Some(n.max(0.0));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Height that can be established without laying the node out: a cached
+/// height from a previous pass, or an explicit inline `height: Npx`.
+fn estimated_height(dom: &Dom, node: NodeId) -> Option<f32> {
+    if let Some(h) = height_hint(dom, node) { return Some(h); }
+    if let Some(h) = inline_px(dom, node, "height") { return Some(h); }
+    ctx_options().fallback_height.map(|h| h.max(0.0))
+}
+
+/// Populate height hints for the whole DOM once, using a deliberately cheap
+/// structural estimate: no selector matching, no text shaping, no box
+/// allocation. This lets the real layout pass cull offscreen subtrees on the
+/// very first run instead of laying out every node in the document.
+fn prime_height_hints(dom: &Dom, root: NodeId) {
+    let mut stack: Vec<(NodeId, bool)> = vec![(root, false)];
+    let mut heights: Vec<f32> = Vec::with_capacity(dom.nodes.len());
+    while let Some((node, exiting)) = stack.pop() {
+        if !exiting {
+            stack.push((node, true));
+            for child in dom.children(node) { stack.push((child, false)); }
+            continue;
+        }
+        let height = match &dom.nodes[node].kind {
+            ferrum_html::NodeKind::Text(text) => {
+                let chars = text.as_str().chars().count().max(1) as f32;
+                (chars * 7.5 / 320.0).ceil().max(1.0) * 18.0
+            }
+            ferrum_html::NodeKind::Element { .. } => {
+                let mut total = 0.0f32;
+                for child in dom.children(node) {
+                    total += heights.get(child.as_usize()).copied().unwrap_or(18.0);
+                }
+                if total <= 0.0 { 18.0 }
+                else { total + inline_px(dom, node, "padding-top").unwrap_or(0.0)
+                    + inline_px(dom, node, "padding-bottom").unwrap_or(0.0) }
+            }
+            _ => 0.0,
+        };
+        let h = height.max(1.0);
+        if heights.len() <= node.as_usize() { heights.resize(node.as_usize() + 1, 18.0); }
+        heights[node.as_usize()] = h;
+        remember_height(dom, node, h);
+    }
+}
+
+fn ctx_options() -> LayoutOptions {
+    LAYOUT_CTX.with(|c| c.borrow().options)
+}
+
+fn set_ctx_options(options: LayoutOptions) {
+    LAYOUT_CTX.with(|c| {
+        let mut ctx = c.borrow_mut();
+        ctx.options = options;
+        ctx.dirty.clear();
+    });
+}
+
+/// Invalidate a node and all its descendants: style, declaration, height,
+/// shaping and bidi caches for that subtree are dropped on the next pass.
+pub fn invalidate(dom: &Dom, node: NodeId) {
+    let ids: Vec<usize> = {
+        let mut out = vec![node.as_usize()];
+        let mut i = 0;
+        while i < out.len() {
+            for child in dom.children(NodeId::from(out[i])) { out.push(child.as_usize()); }
+            i += 1;
+        }
+        out
+    };
+    let key_set: HashSet<usize> = ids.iter().copied().collect();
+    let ptr = dom_key(dom);
+    STYLE_CACHE.with(|c| c.borrow_mut().retain(|k, _| k.0 != ptr || !key_set.contains(&k.1.as_usize())));
+    DECL_CACHE.with(|c| c.borrow_mut().retain(|k, _| k.0 != ptr || !key_set.contains(&k.1.as_usize())));
+    MATCH_CACHE.with(|c| c.borrow_mut().retain(|k, _| k.0 != ptr || !key_set.contains(&k.1.as_usize())));
+    LAYOUT_CTX.with(|c| {
+        let mut ctx = c.borrow_mut();
+        if ctx.active_dom != ptr {
+            ctx.active_dom = ptr;
+            ctx.heights.clear();
+        }
+        for id in ids {
+            ctx.dirty.insert(id);
+            if ctx.heights.len() > id { ctx.heights[id] = f32::NAN; }
+        }
+    });
+}
+
+/// Drop every persistent cache. Use when stylesheets or viewport identity change.
+pub fn invalidate_all() {
+    STYLE_CACHE.with(|c| c.borrow_mut().clear());
+    DECL_CACHE.with(|c| c.borrow_mut().clear());
+    MATCH_CACHE.with(|c| c.borrow_mut().clear());
+    CSS_VAR_CACHE.with(|c| c.borrow_mut().clear());
+    SHAPE_CACHE.with(|c| c.borrow_mut().clear());
+    WIDTH_CACHE.with(|c| c.borrow_mut().clear());
+    LAYOUT_CTX.with(|c| {
+        let mut ctx = c.borrow_mut();
+        ctx.heights.clear();
+        ctx.dirty.clear();
+    });
 }
 
 /// Width of a text run in pixels. Uses the same font metrics as the rasteriser.
@@ -407,6 +669,80 @@ pub fn measure_styled(text: &str, font_size: f32, bold: bool) -> f32 {
     width
 }
 
+/// A visually ordered fragment produced by the bidirectional text pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShapedRun {
+    pub text: String,
+    pub rtl: bool,
+    pub level: u8,
+}
+
+thread_local! {
+    static SHAPE_CACHE: RefCell<HashMap<ShapeKey, Vec<ShapedRun>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[inline]
+fn char_direction(c: char) -> i8 {
+    let u = c as u32;
+    // Hebrew, Arabic, Syriac, Thaana and the matching presentation blocks.
+    if (0x0590..=0x08FF).contains(&u) || (0xFB1D..=0xFEFC).contains(&u) { 1 }
+    else if c.is_alphanumeric() { 0 }
+    else { -1 }
+}
+
+/// Resolve Unicode bidi levels and return runs in visual order. Results are
+/// cached by (text, direction, unicode-bidi); the shaping step is pure, so no
+/// DOM identity is needed and the cache survives relayouts.
+pub fn shape_text(text: &str, direction: &str, unicode_bidi: &str) -> Vec<ShapedRun> {
+    let base = if direction.eq_ignore_ascii_case("rtl") { 1u8 } else { 0u8 };
+    let override_level = if unicode_bidi.eq_ignore_ascii_case("bidi-override")
+        || unicode_bidi.eq_ignore_ascii_case("isolate-override") { Some(base) } else { None };
+    let dir_code = base | if unicode_bidi.to_ascii_lowercase().contains("override") { 2 } else { 0 };
+    let key: ShapeKey = (0, ferrum_html::NodeId::from(0usize), layout_text_hash(text), 0, dir_code);
+    if let Some(hit) = SHAPE_CACHE.with(|c| c.borrow().get(&key).cloned()) { return hit; }
+
+    let mut levels: Vec<u8> = Vec::with_capacity(text.chars().count());
+    let mut last_strong = base;
+    for c in text.chars() {
+        let level = match override_level {
+            Some(l) => l,
+            None => match char_direction(c) {
+                1 => 1,
+                0 => 0,
+                _ => last_strong,
+            },
+        };
+        if char_direction(c) >= 0 { last_strong = level; }
+        levels.push(level);
+    }
+    let mut out: Vec<ShapedRun> = Vec::new();
+    let mut start = 0usize;
+    let mut byte_start = 0usize;
+    for i in 1..=levels.len() {
+        if i == levels.len() || levels[i] != levels[start] {
+            let slice = &text[byte_start..];
+            let end_chars: usize = slice.char_indices()
+                .nth(i - start)
+                .map(|(b, _)| b)
+                .unwrap_or(slice.len());
+            let mut fragment = text[byte_start..byte_start + end_chars].to_string();
+            let rtl = levels[start] == 1;
+            if rtl {
+                fragment = fragment.chars().rev().collect();
+            }
+            out.push(ShapedRun { text: fragment, rtl, level: levels[start] });
+            byte_start += end_chars;
+            start = i;
+        }
+    }
+    if base == 1 {
+        out.reverse();
+    }
+    SHAPE_CACHE.with(|c| { c.borrow_mut().insert(key, out.clone()); });
+    out
+}
+
 /// `ferrum-css` clones the parent style wholesale. Real CSS only inherits
 /// typographic properties: geometry that merely came from the parent is
 /// dropped, while geometry declared on this element is preserved.
@@ -422,6 +758,17 @@ fn reset_edge(value: &mut Edge, parent: &Edge) {
 }
 
 fn css_variables(sheets: &[Stylesheet]) -> HashMap<String, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    sheets.len().hash(&mut hasher);
+    for sheet in sheets {
+        sheet.rules.len().hash(&mut hasher);
+        sheet.properties.len().hash(&mut hasher);
+        if let Some(rule) = sheet.rules.first() { rule.selector.hash(&mut hasher); }
+        if let Some(rule) = sheet.rules.last() { rule.selector.hash(&mut hasher); }
+    }
+    let key = (sheets.as_ptr() as usize, sheets.len(), hasher.finish());
+    if let Some(hit) = CSS_VAR_CACHE.with(|c| c.borrow().get(&key).cloned()) { return hit; }
     let mut vars = HashMap::new();
     for sheet in sheets {
         for rule in &sheet.rules {
@@ -439,6 +786,7 @@ fn css_variables(sheets: &[Stylesheet]) -> HashMap<String, String> {
             }
         }
     }
+    CSS_VAR_CACHE.with(|c| { c.borrow_mut().insert(key, vars.clone()); });
     vars
 }
 
@@ -575,7 +923,7 @@ fn simple_selector_matches(dom: &Dom, id: NodeId, token: &str) -> bool {
     for pseudo in pseudo_source[base_end..].split(':').filter(|p| !p.is_empty()) {
         if let Some(expr) = pseudo.strip_prefix("nth-child(").and_then(|s| s.strip_suffix(')')) {
             let index = dom.nodes[id].parent
-                .map(|p| dom.nodes[p].children.iter()
+                .map(|p| dom.children(p).iter()
                     .filter(|&&c| dom.is_element(c))
                     .position(|&c| c == id).unwrap_or(usize::MAX) + 1)
                 .unwrap_or(usize::MAX);
@@ -583,7 +931,7 @@ fn simple_selector_matches(dom: &Dom, id: NodeId, token: &str) -> bool {
         } else if pseudo.starts_with("first-of-type") || pseudo.starts_with("last-of-type") {
             let tag = dom.tag(id);
             let siblings: Vec<NodeId> = dom.nodes[id].parent
-                .map(|p| dom.nodes[p].children.iter().copied()
+                .map(|p| dom.children(p).iter().copied()
                     .filter(|&c| dom.is_element(c) && dom.tag(c) == tag).collect())
                 .unwrap_or_default();
             let matches = if pseudo.starts_with("first") {
@@ -592,12 +940,12 @@ fn simple_selector_matches(dom: &Dom, id: NodeId, token: &str) -> bool {
             if !matches { return false; }
         } else if pseudo.starts_with("only-child") {
             let count = dom.nodes[id].parent
-                .map(|p| dom.nodes[p].children.iter().filter(|&&c| dom.is_element(c)).count())
+                .map(|p| dom.children(p).iter().filter(|&&c| dom.is_element(c)).count())
                 .unwrap_or(0);
             if count != 1 { return false; }
         } else if pseudo.starts_with("empty") {
-            let has_content = dom.nodes[id].children.iter().any(|&c| {
-                dom.is_element(c) || matches!(&dom.nodes[c].kind, ferrum_html::NodeKind::Text(t) if !t.trim().is_empty())
+            let has_content = dom.children(id).iter().any(|&c| {
+                dom.is_element(c) || matches!(&dom.nodes[c].kind, ferrum_html::NodeKind::Text(t) if !t.as_str().trim().is_empty())
             });
             if has_content { return false; }
         } else if pseudo.starts_with("hover") || pseudo.starts_with("focus") || pseudo.starts_with("active") {
@@ -720,18 +1068,34 @@ fn style_fingerprint(style: &ComputedStyle) -> u64 {
     hasher.finish()
 }
 
+type StyleKey = (usize, NodeId, u64, u32);
+type DeclKey = (usize, NodeId, u32);
+type ShapeKey = (usize, NodeId, u64, u16, u8);
+
 thread_local! {
-    static STYLE_CACHE: RefCell<HashMap<(NodeId, u64), ComputedStyle>> =
+    static STYLE_CACHE: RefCell<HashMap<StyleKey, ComputedStyle>> =
+        RefCell::new(HashMap::new());
+    static MATCH_CACHE: RefCell<HashMap<DeclKey, Vec<Stylesheet>>> =
+        RefCell::new(HashMap::new());
+    static CSS_VAR_CACHE: RefCell<HashMap<(usize, usize, u64), HashMap<String, String>>> =
         RefCell::new(HashMap::new());
 }
 
 fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &ComputedStyle) -> ComputedStyle {
-    let cache_key = (node, style_fingerprint(parent));
+    let cache_key: StyleKey = (
+        dom_key(dom), node, style_fingerprint(parent),
+        ACTIVE_CONTAINER_WIDTH.get().to_bits(),
+    );
     if let Some(cached) = STYLE_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
         return cached;
     }
+    let match_key: DeclKey = (dom_key(dom), node, ACTIVE_CONTAINER_WIDTH.get().to_bits());
     let tag_selector = dom.tag(node).unwrap_or("*").to_string();
-    let matching: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
+    let cached_matches = MATCH_CACHE.with(|c| c.borrow().get(&match_key).cloned());
+    let matching: Vec<Stylesheet> = if let Some(hit) = cached_matches {
+        hit
+    } else {
+        let matched: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
         rules: sheet.rules.iter()
             .filter(|r| r.container.as_deref().map_or(true, |c|
                 container_matches(c, ACTIVE_CONTAINER_WIDTH.get())))
@@ -753,6 +1117,9 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
         layer_order: sheet.layer_order.clone(),
         properties: sheet.properties.clone(),
     }).collect();
+        MATCH_CACHE.with(|c| { c.borrow_mut().insert(match_key, matched.clone()); });
+        matched
+    };
     let mut style = compute(dom, node, &matching, Some(parent));
     reset_if_inherited(&mut style.width, &parent.width, None);
     reset_if_inherited(&mut style.height, &parent.height, None);
@@ -788,8 +1155,8 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
 }
 
 thread_local! {
-    static DECL_CACHE: std::cell::RefCell<std::collections::HashMap<(NodeId, u32), Vec<(String, String)>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static DECL_CACHE: RefCell<HashMap<DeclKey, Vec<(String, String)>>> =
+        RefCell::new(HashMap::new());
 }
 
 fn layout_value(v: &str) -> String {
@@ -802,7 +1169,7 @@ fn layout_value(v: &str) -> String {
 }
 
 fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, String)> {
-    let cache_key = (node, ACTIVE_CONTAINER_WIDTH.get().to_bits());
+    let cache_key: DeclKey = (dom_key(dom), node, ACTIVE_CONTAINER_WIDTH.get().to_bits());
     if let Some(cached) = DECL_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) { return cached; }
     let mut out = Vec::new();
     for sheet in sheets {
@@ -827,13 +1194,28 @@ fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, 
 /// Lengths declared in CSS, resolved with this element's font size. `ferrum-css`
 /// resolves `em` against a fixed 800px for width-like properties, so re-read
 /// the declaration for layout geometry.
+/// Single-declaration lookup that borrows the declaration cache instead of
+/// cloning the whole declaration vector on every geometry query.
+fn decl_get(dom: &Dom, sheets: &[Stylesheet], node: NodeId, key: &str) -> Option<String> {
+    let cache_key: DeclKey = (dom_key(dom), node, ACTIVE_CONTAINER_WIDTH.get().to_bits());
+    if let Some(value) = DECL_CACHE.with(|c| {
+        c.borrow().get(&cache_key)
+            .and_then(|d| d.iter().rev().find(|(k, _)| k == key))
+            .map(|(_, v)| v.clone())
+    }) {
+        return Some(value);
+    }
+    declarations(dom, sheets, node).into_iter().rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
+
 fn declared_len_pct(
     dom: &Dom, sheets: &[Stylesheet], node: NodeId, key: &str,
     font_size: f32, percent_base: f32,
 ) -> Option<f32> {
-    declarations(dom, sheets, node).into_iter().rev()
-        .find(|(k, _)| k == key)
-        .and_then(|(_, v)| ferrum_css::eval_length(v.trim(), font_size, percent_base))
+    decl_get(dom, sheets, node, key)
+        .and_then(|v| ferrum_css::eval_length(v.trim(), font_size, percent_base))
 }
 
 fn declared_len(dom: &Dom, sheets: &[Stylesheet], node: NodeId, key: &str, font_size: f32) -> Option<f32> {
@@ -874,29 +1256,40 @@ fn text_items(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedSt
         collapse_ws(raw)
     };
     let text = style_text(dom, sheets, node, style, text);
+    let bidi = declared_string(dom, sheets, node, "unicode-bidi").unwrap_or_default();
+    let dir_rtl = dom.attr(node, "dir").is_some_and(|d| d.eq_ignore_ascii_case("rtl"));
+    let direction = if dir_rtl { "rtl" } else { style.direction.as_str() };
+    let rtl = direction.eq_ignore_ascii_case("rtl")
+        || bidi.eq_ignore_ascii_case("rtl")
+        || bidi.to_ascii_lowercase().contains("override");
+    let make_items = |part: &str| -> Vec<InlineItem> {
+        if part.is_empty() { return Vec::new(); }
+        if rtl {
+            shape_text(part, direction, &bidi).into_iter()
+                .filter(|r| !r.text.is_empty())
+                .map(|r| InlineItem::Text { node, text: r.text, style: style.clone() })
+                .collect()
+        } else {
+            vec![InlineItem::Text { node, text: part.to_string(), style: style.clone() }]
+        }
+    };
     if pre_line {
         let mut out = Vec::new();
         for (i, part) in text.split('\n').enumerate() {
             if i > 0 { out.push(InlineItem::Break); }
             let part = collapse_ws(part);
-            if !part.is_empty() {
-                out.push(InlineItem::Text { node, text: part, style: style.clone() });
-            }
+            out.extend(make_items(&part));
         }
         out
     } else if preserved {
         let mut out = Vec::new();
         for (i, part) in text.split('\n').enumerate() {
             if i > 0 { out.push(InlineItem::Break); }
-            if !part.is_empty() {
-                out.push(InlineItem::Text { node, text: part.to_string(), style: style.clone() });
-            }
+            out.extend(make_items(part));
         }
         out
-    } else if text.is_empty() {
-        Vec::new()
     } else {
-        vec![InlineItem::Text { node, text, style: style.clone() }]
+        make_items(&text)
     }
 }
 
@@ -944,10 +1337,16 @@ fn fit_text(text: &str, size: f32, bold: bool, max_width: f32, ellipsis: bool) -
 }
 
 fn collect_descendants(l: &Layout, idx: usize, out: &mut Vec<usize>) {
-    for &child in &l.boxes[idx].children {
-        if out.contains(&child) { continue; }
-        out.push(child);
-        collect_descendants(l, child, out);
+    let mut stack = vec![idx];
+    let mut seen: HashSet<usize> = out.iter().copied().collect();
+    seen.insert(idx);
+    while let Some(i) = stack.pop() {
+        for &child in &l.boxes[i].children {
+            if seen.insert(child) {
+                out.push(child);
+                stack.push(child);
+            }
+        }
     }
 }
 
@@ -1042,7 +1441,7 @@ fn apply_anchors(l: &mut Layout, dom: &Dom, sheets: &[Stylesheet]) {
         for i in &subtree { run_indices.extend(l.boxes[*i].runs.iter().copied()); }
         run_indices.sort_unstable();
         run_indices.dedup();
-        let node = l.boxes[idx].node.unwrap_or(0);
+        let Some(node) = l.boxes[idx].node else { continue };
         l.anchors.push(AnchorRequest {
             node, name: declared_string(dom, sheets, node, "position-anchor")
                 .unwrap_or_default(),
@@ -1368,19 +1767,13 @@ fn parse_gradient(value: &str) -> Option<(bool, Vec<(f32, u32)>)> {
 }
 
 fn svg_attr<'a>(dom: &'a Dom, node: NodeId, name: &str) -> Option<&'a str> {
-    match &dom.nodes[node].kind {
-        ferrum_html::NodeKind::Element { attrs, .. } => attrs.iter()
-            .find(|a| a.0.eq_ignore_ascii_case(name))
-            .map(|a| a.1.as_str()),
-        _ => None,
-    }
+    if let Some(v) = dom.attr(node, name) { return Some(v); }
+    let lower = name.to_ascii_lowercase();
+    if lower == name { None } else { dom.attr(node, &lower) }
 }
 
 fn node_by_id(dom: &Dom, id: &str) -> Option<NodeId> {
-    dom.nodes.iter().enumerate().find(|(_, node)| match &node.kind {
-        ferrum_html::NodeKind::Element { attrs, .. } => attrs.iter().any(|a| a.0 == "id" && a.1 == id),
-        _ => false,
-    }).map(|(i, _)| i)
+    dom.by_id(id)
 }
 
 fn svg_num(dom: &Dom, node: NodeId, name: &str, default: f32) -> f32 {
@@ -1449,17 +1842,18 @@ fn collect_svg(
         scale_x: w / vw, scale_y: h / vh,
         mul: 1.0, off_x: 0.0, off_y: 0.0,
     };
-    collect_svg_nodes(l, dom, node, &ctx);
+    collect_svg_nodes(l, dom, node, &ctx, 0);
 }
 
-fn collect_svg_nodes(l: &mut Layout, dom: &Dom, node: NodeId, ctx: &SvgCtx) {
+fn collect_svg_nodes(l: &mut Layout, dom: &Dom, node: NodeId, ctx: &SvgCtx, depth: usize) {
+    if depth >= ctx_options().max_depth { return; }
     let map = |px: f32, py: f32| ctx.map(px, py);
     let scale_x = ctx.scale_x * ctx.mul;
     let scale_y = ctx.scale_y * ctx.mul;
-    for child in dom.nodes[node].children.clone() {
-        let ferrum_html::NodeKind::Element { tag, .. } = &dom.nodes[child].kind else { continue };
+    for child in dom.children(node) {
+        let Some(tag) = dom.tag(child) else { continue };
         if tag == "defs" || tag == "symbol" {
-            collect_svg_nodes(l, dom, child, ctx);
+            collect_svg_nodes(l, dom, child, ctx, depth + 1);
             continue;
         }
         if tag.eq_ignore_ascii_case("foreignObject") {
@@ -1488,19 +1882,19 @@ fn collect_svg_nodes(l: &mut Layout, dom: &Dom, node: NodeId, ctx: &SvgCtx) {
                 node: child, kind: tag.to_ascii_lowercase(),
                 id: svg_attr(dom, child, "id").unwrap_or("").to_string(),
             });
-            collect_svg_nodes(l, dom, child, ctx);
+            collect_svg_nodes(l, dom, child, ctx, depth + 1);
             continue;
         }
         if tag.eq_ignore_ascii_case("linearGradient") || tag.eq_ignore_ascii_case("radialGradient") {
             let id = svg_attr(dom, child, "id").unwrap_or("").to_string();
             let mut stops = Vec::new();
-            for stop in &dom.nodes[child].children {
-                if dom.tag(*stop) != Some("stop") { continue; }
-                let offset = svg_attr(dom, *stop, "offset")
+            for stop in dom.children(child) {
+                if dom.tag(stop) != Some("stop") { continue; }
+                let offset = svg_attr(dom, stop, "offset")
                     .and_then(|v| v.trim_end_matches('%').parse::<f32>().ok())
                     .map(|n| n / 100.0)
                     .unwrap_or(0.0);
-                let color = svg_color(svg_attr(dom, *stop, "stop-color"), 0xff000000);
+                let color = svg_color(svg_attr(dom, stop, "stop-color"), 0xff000000);
                 stops.push((offset, color));
             }
             l.svg_gradients.push(SvgGradientRequest {
@@ -1557,13 +1951,13 @@ fn collect_svg_nodes(l: &mut Layout, dom: &Dom, node: NodeId, ctx: &SvgCtx) {
             child_ctx.mul *= m.a.abs().max(0.01);
             child_ctx.off_x += m.e * ctx.mul;
             child_ctx.off_y += m.f * ctx.mul;
-            collect_svg_nodes(l, dom, child, &child_ctx);
+            collect_svg_nodes(l, dom, child, &child_ctx, depth + 1);
             continue;
         }
         let fill = svg_color(svg_attr(dom, child, "fill"), 0xff000000);
         let stroke = svg_color(svg_attr(dom, child, "stroke"), 0);
         let sw = svg_num(dom, child, "stroke-width", 1.0) * scale_x.max(1.0);
-        let primitive = match tag.as_str() {
+        let primitive = match tag {
             "rect" => {
                 let rx = svg_num(dom, child, "x", 0.0);
                 let ry = svg_num(dom, child, "y", 0.0);
@@ -1746,10 +2140,13 @@ fn collect_counter_values(
     counters: &mut HashMap<String, i32>,
     out: &mut HashMap<NodeId, HashMap<String, i32>>,
 ) {
-    apply_counter_decls(&declarations(dom, sheets, node), counters);
-    out.insert(node, counters.clone());
-    for child in dom.nodes[node].children.clone() {
-        collect_counter_values(dom, sheets, child, counters, out);
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        apply_counter_decls(&declarations(dom, sheets, n), counters);
+        out.insert(n, counters.clone());
+        for child in dom.children(n).into_iter().rev() {
+            stack.push(child);
+        }
     }
 }
 
@@ -1840,14 +2237,12 @@ fn declared_percent(dom: &Dom, sheets: &[Stylesheet], node: NodeId, key: &str) -
 }
 
 fn declared_string(dom: &Dom, sheets: &[Stylesheet], node: NodeId, key: &str) -> Option<String> {
-    declarations(dom, sheets, node).into_iter().rev()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.trim().to_ascii_lowercase())
+    decl_get(dom, sheets, node, key).map(|v| v.trim().to_ascii_lowercase())
 }
 
 fn table_rows(dom: &Dom, node: NodeId) -> Vec<NodeId> {
     let mut rows = Vec::new();
-    for &child in &dom.nodes[node].children {
+    for child in dom.children(node) {
         match dom.tag(child) {
             Some("tr") => rows.push(child),
             Some("thead" | "tbody" | "tfoot") => rows.extend(table_rows(dom, child)),
@@ -1858,7 +2253,7 @@ fn table_rows(dom: &Dom, node: NodeId) -> Vec<NodeId> {
 }
 
 fn row_cells(dom: &Dom, row: NodeId) -> Vec<NodeId> {
-    dom.nodes[row].children.iter().copied()
+    dom.children(row).into_iter()
         .filter(|&c| matches!(dom.tag(c), Some("td" | "th")))
         .collect()
 }
@@ -1887,13 +2282,13 @@ fn layout_table(
 ) -> f32 {
     let caption_side = declared_string(dom, sheets, node, "caption-side").unwrap_or_default();
     let mut captions: Vec<(NodeId, String, ComputedStyle, f32)> = Vec::new();
-    for child in &dom.nodes[node].children {
-        if dom.tag(*child) != Some("caption") { continue; }
-        let text = collapse_ws(&dom.text_content(*child));
+    for child in dom.children(node) {
+        if dom.tag(child) != Some("caption") { continue; }
+        let text = collapse_ws(&dom.text_content(child));
         if text.is_empty() { continue; }
-        let cs = child_style(dom, sheets, *child, style);
+        let cs = child_style(dom, sheets, child, style);
         let w = measure_styled(&text, cs.font_size, cs.font_weight >= 600);
-        captions.push((*child, text, cs, w));
+        captions.push((child, text, cs, w));
     }
     let mut table_y = y;
     if caption_side != "bottom" {
@@ -2125,10 +2520,10 @@ fn is_control(tag: Option<&str>) -> bool {
 }
 
 fn collect_options(dom: &Dom, node: NodeId, out: &mut Vec<NodeId>) {
-    for child in &dom.nodes[node].children {
-        match dom.tag(*child) {
-            Some("option") => out.push(*child),
-            Some("optgroup") => collect_options(dom, *child, out),
+    for child in dom.children(node) {
+        match dom.tag(child) {
+            Some("option") => out.push(child),
+            Some("optgroup") => collect_options(dom, child, out),
             _ => {}
         }
     }
@@ -2381,10 +2776,41 @@ fn media_matches(condition: &str, width: f32) -> bool {
     true
 }
 
+fn needs_counters(sheets: &[Stylesheet]) -> bool {
+    sheets.iter().any(|sheet| sheet.rules.iter().any(|rule| {
+        rule.declarations.iter().any(|(k, v)| {
+            matches!(k.as_str(), "counter-reset" | "counter-increment")
+                || (k == "content" && v.contains("counter"))
+        })
+    }))
+}
+
+/// Full layout with the historical semantics: no culling, no depth ceiling.
 pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
     DECL_CACHE.with(|c| c.borrow_mut().clear());
     STYLE_CACHE.with(|c| c.borrow_mut().clear());
+    MATCH_CACHE.with(|c| c.borrow_mut().clear());
+    CSS_VAR_CACHE.with(|c| c.borrow_mut().clear());
     WIDTH_CACHE.with(|c| c.borrow_mut().clear());
+    let options = LayoutOptions {
+        viewport_width,
+        culling: false,
+        max_depth: usize::MAX,
+        ..LayoutOptions::default()
+    };
+    layout_with(dom, sheets, options)
+}
+
+/// Viewport-aware layout. Persistent style/declaration/shaping caches are
+/// reused; call [`invalidate`] after mutating a subtree so only dirty nodes
+/// are recomputed, and offscreen subtrees never produce boxes or runs.
+pub fn layout_viewport(dom: &Dom, sheets: &[Stylesheet], options: LayoutOptions) -> Layout {
+    layout_with(dom, sheets, options)
+}
+
+fn layout_with(dom: &Dom, sheets: &[Stylesheet], options: LayoutOptions) -> Layout {
+    let viewport_width = options.viewport_width;
+    set_ctx_options(options);
     ACTIVE_CONTAINER_WIDTH.set(viewport_width);
     let sheets: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
         rules: sheet.rules.iter()
@@ -2410,10 +2836,22 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         writing_modes: Vec::new(), svg_images: Vec::new(), svg_uses: Vec::new(),
         svg_gradients: Vec::new(), svg_fill_links: Vec::new(),
         counter_values: HashMap::new(),
+        fragments: Vec::new(), ruby: Vec::new(), math: Vec::new(),
     };
     let root = dom.document_element().unwrap_or(dom.root);
-    let mut counters = HashMap::new();
-    collect_counter_values(dom, &sheets, root, &mut counters, &mut l.counter_values);
+    if options.culling {
+        let primed = LAYOUT_CTX.with(|c| {
+            let ctx = c.borrow();
+            ctx.active_dom == dom_key(dom)
+                && root.as_usize() < ctx.heights.len()
+                && ctx.heights[root.as_usize()].is_finite()
+        });
+        if !primed { prime_height_hints(dom, root); }
+    }
+    if needs_counters(&sheets) {
+        let mut counters = HashMap::new();
+        collect_counter_values(dom, &sheets, root, &mut counters, &mut l.counter_values);
+    }
     let style = compute(dom, root, &sheets, None);
     let idx = l.push_box(Box { node: Some(root), x: 0.0, y: 0.0, width: viewport_width, height: 0.0, style, children: Vec::new(), runs: Vec::new(), z_index: 0 });
     let avail = viewport_width - l.boxes[idx].style.margin.horizontal() - l.boxes[idx].style.padding.horizontal();
@@ -2429,8 +2867,63 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
     apply_anchors(&mut l, dom, &sheets);
     apply_transforms(&mut l, dom, &sheets);
     apply_clipping(&mut l, dom, &sheets);
+    if let Some(page_h) = options.fragment_height.filter(|h| *h > 0.0) {
+        for (i, b) in l.boxes.iter().enumerate() {
+            let Some(node) = b.node else { continue };
+            let before = declared_string(dom, &sheets, node, "break-before")
+                .or_else(|| declared_string(dom, &sheets, node, "page-break-before"))
+                .unwrap_or_default();
+            let inside = declared_string(dom, &sheets, node, "break-inside")
+                .or_else(|| declared_string(dom, &sheets, node, "page-break-inside"))
+                .unwrap_or_default();
+            let crosses = b.y.div_euclid(page_h) != (b.y + b.height).div_euclid(page_h);
+            if crosses || before == "always" || before == "page"
+                || inside == "avoid" && crosses {
+                l.fragments.push(FragmentRequest {
+                    node, page: (b.y / page_h) as usize, y: b.y,
+                    kind: (if before == "always" || before == "page" { "before" }
+                           else if inside == "avoid" { "avoid" } else { "split" }).to_string(),
+                });
+            }
+            let _ = i;
+        }
+    }
     l.boxes.sort_by_key(|b| b.z_index);
     l
+}
+
+/// Incremental layout front-end. Persists height/shape/style caches between
+/// passes; `invalidate` scopes recomputation to a mutated subtree.
+pub struct LayoutEngine {
+    options: LayoutOptions,
+    relayouts: usize,
+}
+
+impl LayoutEngine {
+    pub fn new(viewport_width: f32, viewport_height: f32) -> Self {
+        let mut options = LayoutOptions::default();
+        options.viewport_width = viewport_width;
+        options.viewport_height = viewport_height;
+        Self { options, relayouts: 0 }
+    }
+
+    pub fn options(&self) -> &LayoutOptions { &self.options }
+    pub fn options_mut(&mut self) -> &mut LayoutOptions { &mut self.options }
+
+    pub fn invalidate(&mut self, dom: &Dom, node: NodeId) { invalidate(dom, node); }
+
+    pub fn scroll_to(&mut self, y: f32) { self.options.scroll_y = y.max(0.0); }
+
+    pub fn relayout(&mut self, dom: &Dom, sheets: &[Stylesheet]) -> Layout {
+        self.relayouts += 1;
+        layout_viewport(dom, sheets, self.options)
+    }
+
+    /// Number of relayouts and the count of cached subtree heights.
+    pub fn stats(&self) -> (usize, usize) {
+        let hints = LAYOUT_CTX.with(|c| c.borrow().heights.len());
+        (self.relayouts, hints)
+    }
 }
 
 impl Layout {
@@ -2490,7 +2983,7 @@ struct FlexItem {
 
 fn layout_flex_children(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], parent: NodeId,
-    start_x: f32, start_y: f32, available: f32, parent_idx: usize,
+    start_x: f32, start_y: f32, available: f32, parent_idx: usize, depth: usize,
 ) -> (f32, f32) {
     let pstyle = l.boxes[parent_idx].style.clone();
     let inner_y = start_y + pstyle.padding.top + pstyle.border_width.top;
@@ -2506,12 +2999,12 @@ fn layout_flex_children(
         .unwrap_or_else(|| "stretch".into());
 
     let mut items: Vec<FlexItem> = Vec::new();
-    for child in dom.nodes[parent].children.clone() {
+    for child in dom.children(parent) {
         let box_start = l.boxes.len();
         let run_start = l.runs.len();
         match &dom.nodes[child].kind {
             ferrum_html::NodeKind::Text(text) => {
-                let text = style_text(dom, sheets, parent, &pstyle, collapse_ws(text));
+                let text = style_text(dom, sheets, parent, &pstyle, collapse_ws(text.as_str()));
                 if text.is_empty() { continue; }
                 let w = measure_styled(&text, pstyle.font_size, pstyle.font_weight >= 600);
                 let lh = line_height(&pstyle);
@@ -2533,7 +3026,7 @@ fn layout_flex_children(
             ferrum_html::NodeKind::Element { tag, .. } => {
                 let style = child_style(dom, sheets, child, &pstyle);
                 if style.display == Display::None { continue; }
-                let tag = tag.clone();
+                let tag = tag.as_str();
                 let declared_w = declared_len(dom, sheets, child, "width", style.font_size).or(style.width);
                 let grow = declared_len(dom, sheets, child, "flex-grow", style.font_size).unwrap_or(0.0);
                 let (w, h, idx) = if is_control(Some(&tag)) {
@@ -2551,7 +3044,7 @@ fn layout_flex_children(
                         node: Some(child), x: 0.0, y: 0.0, width: w, height: 0.0,
                         style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
                     });
-                    let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None, 1);
+                    let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None, depth + 1);
                     let declared_h = declared_len(dom, sheets, child, "height", style.font_size).or(style.height);
                     let h = declared_h.unwrap_or(content_h + style.padding.vertical() + style.border_width.vertical())
                         .max(1.0);
@@ -2778,7 +3271,7 @@ fn parse_grid_areas(value: &str) -> HashMap<String, (usize, usize, usize, usize)
 fn layout_grid_children(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], parent: NodeId,
     start_x: f32, start_y: f32, available: f32, parent_idx: usize,
-    columns_override: Option<Vec<f32>>,
+    columns_override: Option<Vec<f32>>, depth: usize,
 ) -> (f32, f32) {
     let pstyle = l.boxes[parent_idx].style.clone();
     let inner_y = start_y + pstyle.padding.top + pstyle.border_width.top;
@@ -2814,9 +3307,8 @@ fn layout_grid_children(
     let auto_rows = declared_len(dom, sheets, parent, "grid-auto-rows", pstyle.font_size).unwrap_or(0.0);
     let n = cols.len().max(1);
     let mut items: Vec<FlexItem> = Vec::new();
-    for child in dom.nodes[parent].children.clone() {
-        let ferrum_html::NodeKind::Element { tag, .. } = &dom.nodes[child].kind else { continue };
-        let tag = tag.clone();
+    for child in dom.children(parent) {
+        let Some(tag) = dom.tag(child) else { continue };
         let style = child_style(dom, sheets, child, &pstyle);
         if style.display == Display::None { continue; }
         let box_start = l.boxes.len();
@@ -2846,7 +3338,7 @@ fn layout_grid_children(
             });
             let subgrid = declared_string(dom, sheets, child, "grid-template-columns").as_deref() == Some("subgrid");
             if subgrid { SUBGRID_COLS.with(|s| *s.borrow_mut() = cols.clone()); }
-            let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None, 1);
+            let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None, depth + 1);
             if subgrid { SUBGRID_COLS.with(|s| s.borrow_mut().clear()); }
             let h = declared_len(dom, sheets, child, "height", style.font_size).or(style.height)
                 .unwrap_or(content_h + style.padding.vertical() + style.border_width.vertical()).max(1.0);
@@ -3010,14 +3502,14 @@ fn layout_children(
             .unwrap_or(0.0).max(0.0);
         let col_w = ((content_width - gap * (count - 1) as f32) / count as f32).max(1.0);
         return layout_grid_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx,
-            Some(vec![col_w; count]));
+            Some(vec![col_w; count]), depth_counter);
     }
     if declared_string(dom, sheets, parent, "display").as_deref() == Some("grid")
         || declared_string(dom, sheets, parent, "grid-template-columns").as_deref() == Some("subgrid") {
-        return layout_grid_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx, None);
+        return layout_grid_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx, None, depth_counter);
     }
     if pstyle.display == Display::Flex {
-        return layout_flex_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx);
+        return layout_flex_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx, depth_counter);
     }
     let mut inline_buf: Vec<InlineItem> = Vec::new();
     let counter_snapshot = l.counter_values.get(&parent).cloned().unwrap_or_default();
@@ -3166,7 +3658,7 @@ fn layout_children(
                         for i in runs { l.runs[i].x += dx; l.runs[i].y += dy; }
                         for i in shapes { l.svg_shapes[i].x += dx; l.svg_shapes[i].y += dy; }
                         for i in texts { l.svg_texts[i].x += dx; l.svg_texts[i].y += dy; }
-                        for source in l.image_sources.iter_mut().filter(|s| s.node == l.boxes[box_idx].node.unwrap_or(usize::MAX)) {
+                        for source in l.image_sources.iter_mut().filter(|s| Some(s.node) == l.boxes[box_idx].node) {
                             source.x += dx; source.y += dy;
                         }
                     }
@@ -3179,23 +3671,54 @@ fn layout_children(
         buf.clear();
     };
 
-    let children: Vec<NodeId> = dom.nodes[parent].children.clone();
+    let options = ctx_options();
+    let culling = options.culling;
+    let view_top = options.scroll_y - options.viewport_height * 0.25;
+    let view_bottom = options.scroll_y + options.viewport_height * 1.25;
+    let depth_limit = options.max_depth;
+    let children: Vec<NodeId> = dom.children(parent);
     for child in children {
         match &dom.nodes[child].kind {
             ferrum_html::NodeKind::Text(text) => {
-                inline_buf.extend(text_items(dom, sheets, parent, &pstyle, text));
+                if culling && culled_at(y, line_height(&pstyle), view_top, view_bottom) { continue; }
+                inline_buf.extend(text_items(dom, sheets, parent, &pstyle, text.as_str()));
             }
             ferrum_html::NodeKind::Element { tag, .. } => {
+                let margin = if culling { inline_margin(dom, child) } else { 0.0 };
+                if culling {
+                    if let Some(est) = estimated_height(dom, child) {
+                        if culled_at(y, est + margin, view_top, view_bottom) {
+                            y += est + margin;
+                            continue;
+                        }
+                    }
+                    if dom.attr(child, "style").is_some_and(|s| {
+                        s.contains("content-visibility:hidden") || s.contains("content-visibility: hidden")
+                    }) {
+                        y += inline_px(dom, child, "contain-intrinsic-size")
+                            .or_else(|| inline_px(dom, child, "height")).unwrap_or(0.0) + margin;
+                        continue;
+                    }
+                }
                 let style = child_style(dom, sheets, child, &pstyle);
                 if style.display == Display::None { continue; }
+                if let Some(cv) = declared_string(dom, sheets, child, "content-visibility") {
+                    if cv == "hidden" || (cv == "auto" && culling
+                        && culled_at(y, estimated_height(dom, child).unwrap_or(0.0), view_top, view_bottom)) {
+                        y += inline_px(dom, child, "contain-intrinsic-size")
+                            .or_else(|| inline_px(dom, child, "height")).unwrap_or(0.0)
+                            + style.margin.vertical();
+                        continue;
+                    }
+                }
                 if matches!(style.display, Display::Inline | Display::InlineBlock) {
-                    collect_inline(l, dom, sheets, child, &pstyle, &mut inline_buf, content_width, child);
+                    collect_inline(l, dom, sheets, child, &pstyle, &mut inline_buf, content_width, child, depth_counter);
                     continue;
                 }
                 flush_inline(l, &mut inline_buf, &mut y, &floats);
 
                 let mut style = style;
-                let tag = tag.clone();
+                let tag = tag.as_str();
                 let is_list = tag == "ul" || tag == "ol";
                 if is_list { style.padding.left += 24.0; }
                 let mut prefix = if tag == "li" && matches!(dom.tag(parent), Some("ul" | "ol")) {
@@ -3448,8 +3971,16 @@ fn layout_children(
                 };
                 let inner_shift = float_l.min(box_width);
                 let inner_width = (box_width - float_l - float_r).max(1.0);
-                let (h, _) = layout_children(l, dom, sheets, child,
-                    box_x + inner_shift, box_y, inner_width, idx, prefix, depth_counter + 1);
+                let next_depth = depth_counter + 1;
+                let (h, _) = if next_depth >= depth_limit {
+                    (estimated_height(dom, child).unwrap_or_else(|| {
+                        dom.text_content(child).len() as f32 / box_width.max(1.0)
+                            * style.font_size * 0.55 + line_height(&style)
+                    }), x)
+                } else {
+                    layout_children(l, dom, sheets, child,
+                        box_x + inner_shift, box_y, inner_width, idx, prefix, next_depth)
+                };
                 let declared_height = declared_len(dom, sheets, child, "height", style.font_size);
                 let extra_h = if box_sizing == "content-box" {
                     style.padding.vertical() + style.border_width.vertical()
@@ -3461,6 +3992,29 @@ fn layout_children(
                     .unwrap_or(h + style.padding.vertical() + style.border_width.vertical())
                     .max(1.0);
                 l.boxes[idx].height = final_h;
+                remember_height(dom, child, final_h);
+                if tag == "ruby" {
+                    let mut base = String::new();
+                    let mut annotations = Vec::new();
+                    for g in dom.children(child) {
+                        match dom.tag(g) {
+                            Some("rt") => annotations.push(dom.text_content(g)),
+                            Some("rp") => {}
+                            _ => base.push_str(&dom.text_content(g)),
+                        }
+                    }
+                    for annotation in annotations {
+                        l.ruby.push(RubyRequest {
+                            node: child, x: box_x, y: box_y,
+                            base: base.clone(), annotation,
+                        });
+                    }
+                }
+                if tag == "math" {
+                    l.math.push(MathRequest {
+                        node: child, x: box_x, y: box_y, width: box_width, height: final_h,
+                    });
+                }
                 let border_style = declared_string(dom, sheets, child, "border-style").unwrap_or_default();
                 let dashed = matches!(border_style.as_str(), "dashed" | "dotted");
                 if dashed { l.boxes[idx].style.border_width = Edge::default(); }
@@ -3805,7 +4359,7 @@ fn layout_children(
 fn list_marker(dom: &Dom, parent: NodeId, child: NodeId, ordered: bool, kind: &str) -> String {
     let mut n = dom.attr(parent, "start")
         .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
-    for &sibling in &dom.nodes[parent].children {
+    for sibling in dom.children(parent) {
         if sibling == child { break; }
         if dom.tag(sibling) == Some("li") { n += 1; }
     }
@@ -3888,17 +4442,37 @@ fn choose_source(candidates: &[(String, Option<f32>)], viewport: f32) -> String 
 fn collect_inline(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], node: NodeId,
     inherited: &ComputedStyle, items: &mut Vec<InlineItem>, available: f32,
-    decl_source: NodeId,
+    decl_source: NodeId, depth: usize,
 ) {
     let counter_snapshot = l.counter_values.get(&decl_source).cloned().unwrap_or_default();
     match &dom.nodes[node].kind {
         ferrum_html::NodeKind::Text(text) => {
-            items.extend(text_items(dom, sheets, decl_source, inherited, text));
+            items.extend(text_items(dom, sheets, decl_source, inherited, text.as_str()));
         }
         ferrum_html::NodeKind::Element { tag, .. } => {
-            if tag == "br" { items.push(InlineItem::Break); return; }
+            if tag.as_str() == "br" { items.push(InlineItem::Break); return; }
             let style = child_style(dom, sheets, node, inherited);
             if style.display == Display::None { return; }
+            if dom.tag(node) == Some("ruby") {
+                let mut base = String::new();
+                let mut annotations = Vec::new();
+                for c in dom.children(node) {
+                    match dom.tag(c) {
+                        Some("rt") => annotations.push(dom.text_content(c)),
+                        Some("rp") => {}
+                        _ => base.push_str(&dom.text_content(c)),
+                    }
+                }
+                for annotation in annotations {
+                    l.ruby.push(RubyRequest {
+                        node, x: 0.0, y: 0.0, base: base.clone(), annotation,
+                    });
+                }
+            }
+            if dom.tag(node) == Some("math") {
+                let (w, h) = atomic_size(dom, sheets, node, &style, available);
+                l.math.push(MathRequest { node, x: 0.0, y: 0.0, width: w, height: h });
+            }
             if dom.tag(node) == Some("svg") {
                 let w = style.width.or(declared_len(dom, sheets, node, "width", style.font_size))
                     .unwrap_or_else(|| svg_num(dom, node, "width", 300.0)).max(1.0);
@@ -3974,8 +4548,17 @@ fn collect_inline(
                         });
                     }
                 }
-                let children = dom.nodes[node].children.clone();
-                for child in children { collect_inline(l, dom, sheets, child, &style, items, available, node); }
+                let children = dom.children(node);
+                if depth >= ctx_options().max_depth {
+                    let flat = collapse_ws(&dom.text_content(node));
+                    if !flat.is_empty() {
+                        items.push(InlineItem::Text { node, text: flat, style: style.clone() });
+                    }
+                } else {
+                    for child in children {
+                        collect_inline(l, dom, sheets, child, &style, items, available, node, depth + 1);
+                    }
+                }
                 if let Some(decls) = pseudo_rule(dom, sheets, node, "after") {
                     if let Some(text) = pseudo_content(dom, node, &decls, &counter_snapshot) {
                         items.push(InlineItem::Text {
@@ -4028,7 +4611,7 @@ fn collect_inline(
             let run_start = l.runs.len();
             let box_start = l.boxes.len();
             if dom.tag(node) != Some("img") {
-                let (child_h, _) = layout_children(l, dom, sheets, node, 0.0, 0.0, w, idx, None, 0);
+                let (child_h, _) = layout_children(l, dom, sheets, node, 0.0, 0.0, w, idx, None, depth);
                 let inner = child_h + style.padding.vertical() + style.border_width.vertical();
                 l.boxes[idx].height = h.max(inner);
             }
@@ -4300,7 +4883,7 @@ mod tests {
         let items = vec![(0usize, "Оченьдлинноенеразрывноеслово".into(),
             ferrum_css::ComputedStyle { font_size: 16.0, ..Default::default() })];
         let text_items: Vec<InlineItem> = items.into_iter()
-            .map(|(node, text, style)| InlineItem::Text { node, text, style })
+            .map(|(node, text, style)| InlineItem::Text { node: ferrum_html::NodeId::from(node), text, style })
             .collect();
         let lines = wrap_inline(&text_items, 40.0, false, false, false);
         assert!(lines.len() > 1);
@@ -4317,7 +4900,7 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("Слева")));
         assert!(texts.iter().any(|t| t.contains("справа")));
         assert!(texts.iter().any(|t| t.contains("ещё")) && texts.iter().any(|t| t.contains("текст")));
-        let img = l.boxes.iter().find(|b| dom.tag(b.node.unwrap_or(usize::MAX)) == Some("img"))
+        let img = l.boxes.iter().find(|b| b.node.and_then(|n| dom.tag(n)) == Some("img"))
             .expect("image box");
         assert_eq!((img.width, img.height), (40.0, 30.0));
         let left = l.runs.iter().find(|r| r.text.contains("Слева")).unwrap();
@@ -4447,8 +5030,8 @@ mod tests {
         let sheets = vec![ferrum_css::parse("body{font:16px/1.6 sans-serif}")];
         let dom = ferrum_html::parse("<html><body><p>строчка</p></body></html>");
         let body = dom.nodes.iter().enumerate()
-            .find(|(_, n)| matches!(&n.kind, ferrum_html::NodeKind::Element { tag, .. } if tag == "body"))
-            .map(|(i, _)| i).unwrap();
+            .find(|(_, n)| matches!(&n.kind, ferrum_html::NodeKind::Element { tag, .. } if tag.as_str() == "body"))
+            .map(|(i, _)| ferrum_html::NodeId::from(i)).unwrap();
         let computed = ferrum_css::compute(&dom, body, &sheets, None);
         assert_eq!(computed.font_size, 16.0);
         assert!((computed.line_height - 25.6).abs() < 0.5, "leading: {}", computed.line_height);
@@ -5337,7 +5920,7 @@ mod tests {
     #[test]
     fn animation_values_interpolate_endpoints() {
         let state = AnimationState {
-            node: 0, name: "fade".into(), duration: 2.0, elapsed: 0.0, easing: "linear".into(),
+            node: ferrum_html::NodeId::from(0usize), name: "fade".into(), duration: 2.0, elapsed: 0.0, easing: "linear".into(),
             start: vec![
                 ("opacity".into(), "0".into()),
                 ("transform".into(), "translate(0px,0px)".into()),
@@ -5361,7 +5944,7 @@ mod tests {
     #[test]
     fn easing_modes_change_progress() {
         let mut state = AnimationState {
-            node: 0, name: "x".into(), duration: 1.0, elapsed: 0.0, easing: "ease-in".into(),
+            node: ferrum_html::NodeId::from(0usize), name: "x".into(), duration: 1.0, elapsed: 0.0, easing: "ease-in".into(),
             start: vec![("opacity".into(), "0".into())],
             end: vec![("opacity".into(), "1".into())],
         };

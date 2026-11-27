@@ -38,10 +38,6 @@ fn poly1305(msg: &[u8], key: &[u8; 32]) -> [u8; 16] {
     let r3 = ((load32(&key[9..13]) >> 6) & 0x3f0_3fff) as u64;
     let r4 = ((load32(&key[12..16]) >> 8) & 0x00f_ffff) as u64;
     let r1_5 = r1 * 5; let r2_5 = r2 * 5; let r3_5 = r3 * 5; let r4_5 = r4 * 5;
-    let s1 = load32(&key[16..20]) as u64;
-    let s2 = load32(&key[20..24]) as u64;
-    let s3 = load32(&key[24..28]) as u64;
-    let s4 = load32(&key[28..32]) as u64;
     let (mut h0, mut h1, mut h2, mut h3, mut h4) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut pos = 0;
     while pos < msg.len() {

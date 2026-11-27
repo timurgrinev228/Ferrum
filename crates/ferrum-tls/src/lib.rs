@@ -374,11 +374,27 @@ impl TlsStream {
                 21 => return Err(alert_error(&body)),
                 23 => {
             let aad = record_header(23, body.len());
-                    let plain = self.read_keys.open(&aad, &body)
+                    let mut plain = self.read_keys.open(&aad, &body)
                         .ok_or_else(|| TlsError::Crypto("record decryption failed".into()))?;
-                    if !plain.is_empty() {
-                        self.plaintext = plain;
-                        return Ok(());
+                    // TLS 1.3 inner plaintext ends with the real content type,
+                    // preceded by optional zero padding.
+                    while plain.last() == Some(&0) { plain.pop(); }
+                    let Some(inner_type) = plain.pop() else { continue };
+                    match inner_type {
+                        23 => { self.plaintext = plain; return Ok(()); }
+                        22 => continue, // NewSessionTicket / post-handshake handshake
+                        21 => return Err(alert_error(&plain)),
+                        24 => {
+                            if plain.first() == Some(&1) {
+                                let response_aad = record_header(23, 17);
+                                let ct = self.write_keys.seal(&response_aad, &[24u8, 0u8]);
+                                write_record(&mut self.tcp, 23, &ct)?;
+                            }
+                            let new_secret = kdf::hkdf_expand_label(&self.read_keys.secret, "traffic upd", b"", 32);
+                            self.read_keys = Keys::new(self.suite, &new_secret)?;
+                            continue;
+                        }
+                        _ => continue,
                     }
                 }
                 24 => {

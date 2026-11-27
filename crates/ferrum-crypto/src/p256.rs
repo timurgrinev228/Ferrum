@@ -18,6 +18,7 @@ fn gy() -> Big { hex("4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837
 pub struct Point { pub x: Big, pub y: Big }
 impl Point {
     pub fn generator() -> Self { Self { x: gx(), y: gy() } }
+    #[cfg(test)]
     fn identity() -> Self { Self { x: Big::zero(), y: Big::zero() } }
     fn is_identity(&self) -> bool { self.x.is_zero() && self.y.is_zero() }
 }

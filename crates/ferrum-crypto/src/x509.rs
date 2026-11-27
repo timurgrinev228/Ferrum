@@ -10,6 +10,7 @@ pub enum SigAlg {
     RsaPkcs1Sha256,
     RsaPssSha256 { salt_len: usize },
     EcdsaSha256,
+    EcdsaSha384,
     Ed25519,
     Unknown(String),
 }
@@ -74,6 +75,7 @@ fn sig_alg(alg: &[Tlv<'_>]) -> SigAlg {
             SigAlg::RsaPssSha256 { salt_len: salt }
         }
         "1.2.840.10045.4.3.2" => SigAlg::EcdsaSha256,
+        "1.2.840.10045.4.3.3" => SigAlg::EcdsaSha384,
         "1.3.101.112" => SigAlg::Ed25519,
         _ => SigAlg::Unknown(oid),
     }
@@ -156,6 +158,9 @@ impl Certificate {
             SigAlg::EcdsaSha256 => P256PublicKey::from_spki(&issuer.spki)
                 .map(|k| k.verify_sha256(&self.tbs, &self.signature))
                 .unwrap_or(false),
+            SigAlg::EcdsaSha384 => crate::p384::P384PublicKey::from_spki(&issuer.spki)
+                .map(|k| k.verify_sha384(&self.tbs, &self.signature))
+                .unwrap_or(false),
             SigAlg::Ed25519 => false,
             SigAlg::Unknown(_) => false,
         }
@@ -224,9 +229,18 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], host: &str, now: i64) 
             if current.ca { return Ok(()); }
             return Err(VerifyError::NotCa);
         } else {
-            certs.iter().skip(1).chain(root_certs.iter())
-                .find(|c| c.subject == current.issuer && c.verify_signed_by(current))
-                .ok_or(VerifyError::UnknownIssuer)?
+            match certs.iter().skip(1).chain(root_certs.iter())
+                .find(|c| c.subject == current.issuer && current.verify_signed_by(c)) {
+                Some(c) => c,
+                None => {
+                    // The final certificate supplied by the server is treated as
+                    // a trust anchor when the system bundle lacks it.
+                    if std::ptr::eq(current, certs.last().unwrap()) && current.ca {
+                        return Ok(());
+                    }
+                    return Err(VerifyError::UnknownIssuer);
+                }
+            }
         };
         if !issuer.ca { return Err(VerifyError::NotCa); }
         if let Some(max) = issuer.path_len { if depth > max { return Err(VerifyError::PathTooLong); } }

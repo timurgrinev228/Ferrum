@@ -12,9 +12,11 @@ pub mod encoding;
 pub mod gcm;
 pub mod kdf;
 pub mod p256;
+pub mod p384;
 pub mod random;
 pub mod rsa;
 pub mod sha256;
+pub mod sha512;
 pub mod x25519;
 pub mod x509;
 
@@ -40,6 +42,7 @@ pub fn spki_from_certificate(cert_der: &[u8]) -> Option<Vec<u8>> {
 pub fn verify_signature(spki: &[u8], scheme: u16, msg: &[u8], sig: &[u8]) -> bool {
     match scheme {
         0x0403 => p256::P256PublicKey::from_spki(spki).map(|k| k.verify_sha256(msg, sig)).unwrap_or(false),
+        0x0503 => p384::P384PublicKey::from_spki(spki).map(|k| k.verify_sha384(msg, sig)).unwrap_or(false),
         0x0401 => rsa::RsaPublicKey::from_spki(spki).map(|k| k.verify_pkcs1v15_sha256(msg, sig)).unwrap_or(false),
         0x0804 => rsa::RsaPublicKey::from_spki(spki).map(|k| k.verify_pss_sha256(msg, sig, 32)).unwrap_or(false),
         _ => false,

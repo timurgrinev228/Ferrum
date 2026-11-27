@@ -110,6 +110,16 @@ pub struct TransformRequest {
 }
 
 #[derive(Clone, Debug)]
+pub struct AnimationRequest {
+    pub node: NodeId,
+    pub name: String,
+    pub duration: f32,
+    pub start: Vec<(String, String)>,
+    pub end: Vec<(String, String)>,
+    pub is_transition: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct ClipRequest {
     pub node: NodeId,
     pub x: f32, pub y: f32, pub width: f32, pub height: f32,
@@ -148,6 +158,7 @@ pub struct Layout {
     pub sticky: Vec<(NodeId, f32, f32)>,
     pub clips: Vec<ClipRequest>,
     pub masks: Vec<MaskRequest>,
+    pub animations: Vec<AnimationRequest>,
 }
 
 /// Width of a text run in pixels. Uses the same font metrics as the rasteriser.
@@ -233,8 +244,80 @@ fn apply_vars(style: &mut ComputedStyle, declarations: &[(String, String)], vars
     }
 }
 
+fn nth_child(index: usize, expr: &str) -> bool {
+    let expr = expr.trim().to_ascii_lowercase();
+    if expr == "odd" { return index % 2 == 1; }
+    if expr == "even" { return index % 2 == 0; }
+    if let Ok(n) = expr.parse::<usize>() { return index == n; }
+    if let Some((a, b)) = expr.split_once('n') {
+        let a = match a.trim() {
+            "" | "+" => 1,
+            "-" => -1,
+            v => v.parse::<i64>().unwrap_or(0),
+        };
+        let b = b.trim().trim_start_matches('+').parse::<i64>().unwrap_or(0);
+        let delta = index as i64 - b;
+        return a != 0 && delta % a == 0 && delta / a >= 0;
+    }
+    false
+}
+
+fn simple_selector_matches(dom: &Dom, id: NodeId, token: &str) -> bool {
+    if let Some(inner) = token.strip_prefix(":not(").and_then(|s| s.strip_suffix(')')) {
+        return !selector_matches(dom, id, inner);
+    }
+    let base_end = token.find(':').unwrap_or(token.len());
+    let base = &token[..base_end];
+    if !base.is_empty() && !dom.matches(id, base) { return false; }
+    for pseudo in token[base_end..].split(':').filter(|p| !p.is_empty()) {
+        if let Some(expr) = pseudo.strip_prefix("nth-child(").and_then(|s| s.strip_suffix(')')) {
+            let index = dom.nodes[id].parent
+                .map(|p| dom.nodes[p].children.iter()
+                    .filter(|&&c| dom.is_element(c))
+                    .position(|&c| c == id).unwrap_or(usize::MAX) + 1)
+                .unwrap_or(usize::MAX);
+            if !nth_child(index, expr) { return false; }
+        } else if pseudo.starts_with("empty") {
+            let has_content = dom.nodes[id].children.iter().any(|&c| {
+                dom.is_element(c) || matches!(&dom.nodes[c].kind, ferrum_html::NodeKind::Text(t) if !t.trim().is_empty())
+            });
+            if has_content { return false; }
+        } else if pseudo.starts_with("hover") || pseudo.starts_with("focus") || pseudo.starts_with("active") {
+            return false;
+        }
+    }
+    true
+}
+
+fn selector_matches(dom: &Dom, id: NodeId, selector: &str) -> bool {
+    selector.split(',').any(|group| {
+        let parts: Vec<&str> = group.split_whitespace().collect();
+        if parts.is_empty() || !simple_selector_matches(dom, id, parts.last().unwrap()) {
+            return false;
+        }
+        let mut ancestor = dom.nodes[id].parent;
+        for part in parts[..parts.len() - 1].iter().rev() {
+            let mut found = false;
+            while let Some(p) = ancestor {
+                if dom.is_element(p) && simple_selector_matches(dom, p, part) {
+                    found = true;
+                    ancestor = dom.nodes[p].parent;
+                    break;
+                }
+                ancestor = dom.nodes[p].parent;
+            }
+            if !found { return false; }
+        }
+        true
+    })
+}
+
 fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &ComputedStyle) -> ComputedStyle {
-    let mut style = compute(dom, node, sheets, Some(parent));
+    let matching: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
+        rules: sheet.rules.iter().filter(|r| selector_matches(dom, node, &r.selector)).cloned().collect(),
+        keyframes: sheet.keyframes.clone(),
+    }).collect();
+    let mut style = compute(dom, node, &matching, Some(parent));
     reset_if_inherited(&mut style.width, &parent.width, None);
     reset_if_inherited(&mut style.height, &parent.height, None);
     reset_if_inherited(&mut style.max_width, &parent.max_width, None);
@@ -272,7 +355,7 @@ fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, 
     let mut out = Vec::new();
     for sheet in sheets {
         for rule in &sheet.rules {
-            if dom.matches(node, &rule.selector) { out.extend(rule.declarations.iter().cloned()); }
+            if selector_matches(dom, node, &rule.selector) { out.extend(rule.declarations.iter().cloned()); }
         }
     }
     if let Some(inline) = dom.attr(node, "style") {
@@ -1079,6 +1162,22 @@ fn layout_table(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], node: NodeId,
     style: &ComputedStyle, x: f32, y: f32, width: f32, parent_idx: usize,
 ) -> f32 {
+    let mut table_y = y;
+    for child in &dom.nodes[node].children {
+        if dom.tag(*child) != Some("caption") { continue; }
+        let text = collapse_ws(&dom.text_content(*child));
+        if text.is_empty() { continue; }
+        let cs = child_style(dom, sheets, *child, style);
+        let w = measure_styled(&text, cs.font_size, cs.font_weight >= 600);
+        let lh = line_height(&cs);
+        l.runs.push(Run {
+            text, x: x + (width - w).max(0.0) * 0.5,
+            y: table_y + (lh - cs.font_size) * 0.75,
+            width: w, height: lh, style: cs, node: *child,
+        });
+        table_y += lh;
+    }
+
     let rows = table_rows(dom, node);
     let mut occupied: HashMap<(usize, usize), usize> = HashMap::new();
     let mut placements: Vec<CellPlacement> = Vec::new();
@@ -1152,7 +1251,7 @@ fn layout_table(
         }
     }
     let mut row_y = Vec::with_capacity(row_heights.len() + 1);
-    let mut cursor_y = y;
+    let mut cursor_y = table_y;
     for h in &row_heights {
         row_y.push(cursor_y);
         cursor_y += *h + spacing;
@@ -1201,13 +1300,13 @@ fn layout_table(
         for ci in 1..col_count {
             let vx = x + desired.iter().take(ci).fold(0.0, |a, v| a + v) + spacing * ci as f32;
             l.push_box(Box {
-                node: None, x: vx, y, width: 1.0, height: cursor_y - y,
+                node: None, x: vx, y: table_y, width: 1.0, height: cursor_y - table_y,
                 style: line.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
             });
         }
     }
     let _ = placed;
-    cursor_y - y - spacing
+    cursor_y - table_y - spacing
 }
 
 fn is_control(tag: Option<&str>) -> bool {
@@ -1371,6 +1470,7 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
                 .map_or(true, |condition| media_matches(condition, viewport_width)))
             .cloned()
             .collect(),
+        keyframes: sheet.keyframes.clone(),
     }).collect();
     let mut l = Layout {
         boxes: Vec::new(), runs: Vec::new(), width: viewport_width,
@@ -1378,7 +1478,7 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         gradients: Vec::new(), svg_shapes: Vec::new(), svg_texts: Vec::new(),
         transforms: Vec::new(),
         filters: Vec::new(), sticky: Vec::new(),
-        clips: Vec::new(), masks: Vec::new(),
+        clips: Vec::new(), masks: Vec::new(), animations: Vec::new(),
     };
     let root = dom.document_element().unwrap_or(dom.root);
     let style = compute(dom, root, &sheets, None);
@@ -1708,6 +1808,13 @@ fn layout_grid_children(
             let (_, h) = control_size(dom, sheets, child, &style, w);
             let (idx, _) = make_control_box(l, dom, sheets, child, &style, 0.0, 0.0, w, h);
             (h, idx)
+        } else if dom.tag(child) == Some("img") {
+            let (_, h) = atomic_size(dom, sheets, child, &style, w);
+            let idx = l.push_box(Box {
+                node: Some(child), x: 0.0, y: 0.0, width: w, height: h,
+                style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
+            });
+            (h, idx)
         } else {
             let idx = l.push_box(Box {
                 node: Some(child), x: 0.0, y: 0.0, width: w, height: 0.0,
@@ -1959,6 +2066,10 @@ fn layout_children(
                     origin_x + left
                 } else if let Some(right) = offset_right {
                     origin_x + (origin_w - box_width - right).max(0.0)
+                } else if offset_top.is_some() && offset_bottom.is_none() {
+                    // Static x: an element with only `top` keeps the position
+                    // it would have had in normal flow.
+                    x
                 } else { origin_x };
                 let abs_y = if let Some(top) = offset_top {
                     origin_y + top
@@ -2204,6 +2315,32 @@ fn layout_children(
                         });
                     }
                 }
+                if let Some(raw) = declared_string(dom, sheets, child, "animation") {
+                    let mut tokens = raw.split_whitespace();
+                    let name = tokens.next().unwrap_or("").to_string();
+                    let duration = tokens.find_map(|t| t.strip_suffix('s').and_then(|v| v.parse::<f32>().ok()))
+                        .unwrap_or(0.0);
+                    let frames = sheets.iter().rev()
+                        .flat_map(|sheet| sheet.keyframes.iter())
+                        .find(|k| k.name == name);
+                    let start = frames.and_then(|k| k.steps.first())
+                        .map(|(_, decls)| decls.clone()).unwrap_or_default();
+                    let end = frames.and_then(|k| k.steps.last())
+                        .map(|(_, decls)| decls.clone()).unwrap_or_default();
+                    l.animations.push(AnimationRequest {
+                        node: child, name, duration, start, end, is_transition: false,
+                    });
+                }
+                if let Some(raw) = declared_string(dom, sheets, child, "transition") {
+                    let property = raw.split_whitespace().next().unwrap_or("all").to_string();
+                    let duration = raw.split_whitespace()
+                        .find_map(|t| t.strip_suffix('s').and_then(|v| v.parse::<f32>().ok()))
+                        .unwrap_or(0.0);
+                    l.animations.push(AnimationRequest {
+                        node: child, name: property, duration,
+                        start: Vec::new(), end: Vec::new(), is_transition: true,
+                    });
+                }
                 if let Some(raw) = declared_string(dom, sheets, child, "filter") {
                     let amount = raw.split(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
                         .filter(|v| !v.is_empty())
@@ -2358,6 +2495,8 @@ fn list_marker(dom: &Dom, parent: NodeId, child: NodeId, ordered: bool, kind: &s
         match kind {
             "lower-alpha" | "lower-latin" => format!("{}. ", alpha_marker(n, false)),
             "upper-alpha" | "upper-latin" => format!("{}. ", alpha_marker(n, true)),
+            "lower-roman" => format!("{}. ", roman_marker(n, false)),
+            "upper-roman" => format!("{}. ", roman_marker(n, true)),
             "none" => "  ".into(),
             _ => format!("{n}. "),
         }
@@ -2369,6 +2508,22 @@ fn list_marker(dom: &Dom, parent: NodeId, child: NodeId, ordered: bool, kind: &s
             _ => "• ".into(),
         }
     }
+}
+
+fn roman_marker(n: usize, upper: bool) -> String {
+    const TABLE: [(u32, &str); 13] = [
+        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"),
+        (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+    ];
+    let mut value = n.min(3999) as u32;
+    let mut out = String::new();
+    for &(amount, glyph) in &TABLE {
+        while value >= amount {
+            out.push_str(glyph);
+            value -= amount;
+        }
+    }
+    if upper { out.to_uppercase() } else { out }
 }
 
 fn alpha_marker(n: usize, upper: bool) -> String {
@@ -3088,6 +3243,101 @@ mod tests {
     }
 
     #[test]
+    fn table_caption_is_centered_above_rows() {
+        let dom = ferrum_html::parse(
+            "<html><body><table style='width:300px'><caption>Таблица</caption><tr><td>ячейка</td></tr></table></body></html>",
+        );
+        let l = layout(&dom, &[], 400.0);
+        let caption = l.runs.iter().find(|r| r.text.trim() == "Таблица").unwrap();
+        let cell = l.runs.iter().find(|r| r.text.contains("ячейка")).unwrap();
+        assert!(caption.y < cell.y, "caption must be above the table body");
+        assert!(caption.x > 100.0, "caption should be centred: {}", caption.x);
+    }
+
+    #[test]
+    fn roman_list_markers() {
+        let sheets = vec![ferrum_css::parse("ol{list-style-type:lower-roman}")];
+        let dom = ferrum_html::parse(
+            "<html><body><ol><li>первый</li><li>второй</li><li>третий</li></ol></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let texts = run_texts(&l);
+        assert!(texts.iter().any(|t| t.trim_start().starts_with("i.")));
+        assert!(texts.iter().any(|t| t.trim_start().starts_with("ii.")));
+        assert!(texts.iter().any(|t| t.trim_start().starts_with("iii.")));
+    }
+
+    #[test]
+    fn columns_layout_images_in_cells() {
+        let sheets = vec![ferrum_css::parse(".cols{column-count:2;column-gap:10px}")];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='cols'><img width='40' height='30' src='a'><img width='40' height='30' src='b'><img width='40' height='30' src='c'></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let imgs: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("img"))).collect();
+        assert_eq!(imgs.len(), 3);
+        assert!(imgs[0].x < imgs[1].x && imgs[2].y > imgs[0].y,
+            "images should fill column cells left-to-right then wrap");
+    }
+
+    #[test]
+    fn keyframes_become_animation_records() {
+        let sheets = vec![ferrum_css::parse(
+            "@keyframes fade{from{opacity:0}to{opacity:1}}div{animation:fade 2s}",
+        )];
+        let dom = ferrum_html::parse("<html><body><div>анимация</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        assert_eq!(l.animations.len(), 1);
+        let a = &l.animations[0];
+        assert_eq!(a.name, "fade");
+        assert_eq!(a.duration, 2.0);
+        assert!(a.start.iter().any(|(k, v)| k == "opacity" && v == "0"));
+        assert!(a.end.iter().any(|(k, v)| k == "opacity" && v == "1"));
+        assert!(!a.is_transition);
+    }
+
+    #[test]
+    fn transition_becomes_record() {
+        let sheets = vec![ferrum_css::parse("div{transition:opacity 0.5s}")];
+        let dom = ferrum_html::parse("<html><body><div>x</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        assert_eq!(l.animations.len(), 1);
+        assert!(l.animations[0].is_transition);
+        assert!((l.animations[0].duration - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn nth_child_not_and_empty_selectors() {
+        let sheets = vec![ferrum_css::parse(
+            ".list li:nth-child(2){color:#ff0000}\
+             .list li:not(.x){font-weight:700}\
+             li:empty{background:#00ff00}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><ul class='list'><li>один</li><li>два</li><li class='x'>три</li><li></li></ul></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let color_of = |text: &str| -> u32 {
+            l.runs.iter().find(|r| r.text.trim() == text).unwrap().style.color
+        };
+        assert_eq!(color_of("один"), 0xff00_0000 | 0);
+        assert_eq!(color_of("два"), 0xffff_0000);
+        assert!(l.runs.iter().find(|r| r.text.trim() == "три").unwrap().style.font_weight < 700);
+        assert!(l.boxes.iter().any(|b| b.node.is_some_and(|n| dom.tag(n) == Some("li")
+            && b.style.background == 0xff00_ff00)));
+    }
+
+    #[test]
+    fn hover_state_is_not_applied_statically() {
+        let sheets = vec![ferrum_css::parse("a:hover{color:#ff0000}")];
+        let dom = ferrum_html::parse("<html><body><a href='#'>ссылка</a></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        let run = l.runs.iter().find(|r| r.text.contains("ссылка")).unwrap();
+        assert_ne!(run.style.color, 0xffff_0000);
+    }
+
+    #[test]
     fn flex_wrap_creates_multiple_rows() {
         let sheets = vec![ferrum_css::parse(
             ".row{display:flex;flex-wrap:wrap;gap:8px;width:120px;height:100px;align-content:center}\
@@ -3655,3 +3905,15 @@ mod tests {
 
 
 
+
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+    #[test]
+    fn debug_columns_img() {
+        let dom = ferrum_html::parse("<html><body><div style='column-count:2;column-gap:10px;width:240px;background:white'><img width='40' height='30' src='a'><img width='40' height='30' src='b'><img width='40' height='30' src='c'></div></body></html>");
+        let l = layout(&dom, &[], 300.0);
+        eprintln!("IMGS {:?}", l.boxes.iter().filter(|b| b.node.is_some_and(|n| dom.tag(n)==Some("img"))).map(|b| (b.x,b.y,b.width,b.height)).collect::<Vec<_>>());
+    }
+}

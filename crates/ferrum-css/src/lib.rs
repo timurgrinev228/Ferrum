@@ -3,7 +3,16 @@
 use ferrum_html::{Dom, NodeId};
 
 #[derive(Clone, Debug, Default)]
-pub struct Stylesheet { pub rules: Vec<Rule> }
+pub struct Stylesheet {
+    pub rules: Vec<Rule>,
+    pub keyframes: Vec<Keyframes>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Keyframes {
+    pub name: String,
+    pub steps: Vec<(String, Vec<(String, String)>)>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Rule {
@@ -17,12 +26,43 @@ pub struct Rule {
 
 pub fn parse(css: &str) -> Stylesheet {
     let clean = strip_comments(css);
-    let mut rules = Vec::new();
-    parse_scope(&clean, None, &mut rules);
-    Stylesheet { rules }
+    let mut sheet = Stylesheet::default();
+    parse_scope(&clean, None, &mut sheet);
+    sheet
 }
 
-fn parse_scope(css: &str, media: Option<String>, rules: &mut Vec<Rule>) {
+fn parse_keyframes(name: &str, body: &str, sheet: &mut Stylesheet) {
+    let mut steps = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'{' { i += 1; continue; }
+        let head = body[..i].trim().trim_start_matches("from").to_string();
+        let mut depth = 1usize;
+        let mut end = i + 1;
+        while end < bytes.len() && depth > 0 {
+            match bytes[end] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        if depth > 0 { break; }
+        let selector = body[..i].trim();
+        let decls = parse_declarations(&body[i + 1..end - 1]);
+        if !decls.is_empty() {
+            steps.push((selector.to_string(), decls));
+        }
+        let _ = head;
+        i = end;
+    }
+    if !steps.is_empty() {
+        sheet.keyframes.push(Keyframes { name: name.to_string(), steps });
+    }
+}
+
+fn parse_scope(css: &str, media: Option<String>, sheet: &mut Stylesheet) {
     let bytes = css.as_bytes();
     let mut i = 0;
     let mut start = 0;
@@ -42,15 +82,19 @@ fn parse_scope(css: &str, media: Option<String>, rules: &mut Vec<Rule>) {
         if depth > 0 { break; }
         let body = &css[i + 1..end - 1];
         if let Some(condition) = head.strip_prefix("@media") {
-            parse_scope(body, Some(condition.trim().to_string()), rules);
+            parse_scope(body, Some(condition.trim().to_string()), sheet);
+        } else if let Some(name) = head.strip_prefix("@keyframes") {
+            parse_keyframes(name.trim(), body, sheet);
+        } else if let Some(name) = head.strip_prefix("@-webkit-keyframes") {
+            parse_keyframes(name.trim(), body, sheet);
         } else if !head.starts_with('@') {
             let decls = parse_declarations(body);
             for selector in head.split(',') {
                 let selector = selector.trim();
                 if !selector.is_empty() && !decls.is_empty() {
-                    rules.push(Rule {
+                    sheet.rules.push(Rule {
                         selector: selector.to_string(), declarations: decls.clone(),
-                        origin: 0, order: rules.len(), media: media.clone(),
+                        origin: 0, order: sheet.rules.len(), media: media.clone(),
                     });
                 }
             }

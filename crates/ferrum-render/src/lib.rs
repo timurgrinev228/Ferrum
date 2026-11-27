@@ -32,7 +32,8 @@ struct Glyph {
 struct FontSet {
     regular: Option<Font>,
     bold: Option<Font>,
-    fallbacks: Vec<Font>,
+    fallback_paths: Vec<Vec<PathBuf>>,
+    fallback_loaded: Vec<Option<Font>>,
     cjk_paths: Vec<PathBuf>,
     cjk_loaded: bool,
 }
@@ -49,32 +50,34 @@ impl FontSet {
         ]));
         // Outline-only faces that cover symbols and emoji-like pictographs
         // (Noto Color Emoji is a bitmap CBDT face and cannot be rasterised here).
-        let mut fallbacks = Vec::new();
-        for name in [
+        // Symbol faces are large; load them only when a glyph actually needs them.
+        let fallback_names = [
             "NotoSansSymbols2-Regular.ttf", "NotoSansSymbols-Regular.ttf",
             "DejaVuSans.ttf", "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf",
             "MesloLGSNF-Regular.ttf", "MesloLGSNerdFont-Regular.ttf",
             "FantasqueSansMNerdFont-Regular.ttf", "NotoSansMath-Regular.ttf",
             "DejaVuSansMono.ttf", "Symbola.ttf",
-        ] {
-            if let Some(font) = load_font(&font_names(&[name])) { fallbacks.push(font); }
-        }
+        ];
+        let fallback_paths: Vec<Vec<PathBuf>> = fallback_names.iter().map(|n| font_names(&[n])).collect();
+        let fallback_loaded = vec![None; fallback_paths.len()];
         // CJK faces are 19MB collections: remember where they are, but only
         // parse one when a character actually needs it.
         let cjk_paths = font_names(&["NotoSansCJK-Regular.ttc", "NotoSerifCJK-Regular.ttc"]);
-        Self { regular, bold, fallbacks, cjk_paths, cjk_loaded: false }
+        Self { regular, bold, fallback_paths, fallback_loaded, cjk_paths, cjk_loaded: false }
     }
 
     fn ensure_cjk(&mut self) {
         if self.cjk_loaded { return; }
         self.cjk_loaded = true;
-        for index in 0..8 {
+        // A 19MB CJK collection costs hundreds of MB of RSS. Keep it opt-in;
+        // ordinary pages use the compact bitmap fallback for rare CJK glyphs.
+        if std::env::var_os("FERRUM_CJK").is_none() { return; }
+        for index in 0..1 {
             let settings = FontSettings { collection_index: index, ..FontSettings::default() };
             if let Some(font) = load_font_with(&self.cjk_paths, settings) {
-                if covers(&font, '语') || covers(&font, '中') {
-                    self.fallbacks.push(font);
-                    return;
-                }
+                self.fallback_paths.push(Vec::new());
+                self.fallback_loaded.push(Some(font));
+                return;
             }
         }
     }
@@ -85,7 +88,7 @@ impl FontSet {
         match slot {
             0 => self.regular.as_ref(),
             1 => self.bold.as_ref(),
-            n => self.fallbacks.get(n as usize - 2),
+            n => self.fallback_loaded.get(n as usize - 2).and_then(|f| f.as_ref()),
         }
     }
 }
@@ -184,9 +187,16 @@ fn resolve(set: &mut FontSet, ch: char, px: f32, bold: bool) -> Resolved {
         return Resolved { slot: primary, advance };
     }
     if is_cjk(ch) { set.ensure_cjk(); }
-    for (i, font) in set.fallbacks.iter().enumerate() {
-        if covers(font, ch) {
-            return Resolved { slot: (i + 2) as u8, advance: font.metrics(ch, px).advance_width };
+    let names = set.fallback_paths.clone();
+    for (i, paths) in names.iter().enumerate().take(3) {
+        if set.fallback_loaded.get(i).and_then(|f| f.as_ref()).is_none() {
+            let font = load_font(paths);
+            if i < set.fallback_loaded.len() { set.fallback_loaded[i] = font; }
+        }
+        if let Some(font) = set.fallback_loaded.get(i).and_then(|f| f.as_ref()) {
+            if covers(font, ch) {
+                return Resolved { slot: (i + 2) as u8, advance: font.metrics(ch, px).advance_width };
+            }
         }
     }
     if let Some(scale) = bitmap_scale(ch, px) {

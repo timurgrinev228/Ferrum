@@ -60,6 +60,7 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image, ImageError> {
     decoder.read_info().map_err(|e| ImageError::Parse(format!("JPEG header: {e}")))?;
     let info = decoder.info().ok_or_else(|| ImageError::Parse("JPEG info missing".into()))?;
     let raw = decoder.decode().map_err(|e| ImageError::Parse(format!("JPEG decode: {e}")))?;
+    if info.width as usize * info.height as usize > 4_000_000 { return Err(ImageError::Parse("JPEG too large".into())); }
     let mut img = Image::new(info.width as usize, info.height as usize);
     match info.pixel_format {
         jpeg_decoder::PixelFormat::RGB24 => {
@@ -98,6 +99,7 @@ pub fn decode_gif(data: &[u8]) -> Result<Image, ImageError> {
     let mut opts = gif::DecodeOptions::new();
     opts.set_color_output(gif::ColorOutput::RGBA);
     let mut decoder = opts.read_info(Cursor::new(data)).map_err(|e| ImageError::Parse(format!("GIF info: {e}")))?;
+    if decoder.width() as usize * decoder.height() as usize > 4_000_000 { return Err(ImageError::Parse("GIF too large".into())); }
     let mut img = Image::new(decoder.width() as usize, decoder.height() as usize);
     while let Some(frame) = decoder.read_next_frame().map_err(|e| ImageError::Parse(format!("GIF frame: {e}")))? {
         for y in 0..frame.height as usize {
@@ -118,6 +120,7 @@ pub fn decode_webp(data: &[u8]) -> Result<Image, ImageError> {
     let decoded = decoder.decode().ok_or_else(|| ImageError::Parse("WebP decode failed".into()))?;
     let has_alpha = webp::BitstreamFeatures::new(data).map(|f| f.has_alpha()).unwrap_or(false);
     let bytes: &[u8] = &decoded;
+    if decoded.width() as usize * decoded.height() as usize > 4_000_000 { return Err(ImageError::Parse("WebP too large".into())); }
     let mut img = Image::new(decoded.width() as usize, decoded.height() as usize);
     if has_alpha {
         img.data.copy_from_slice(bytes);

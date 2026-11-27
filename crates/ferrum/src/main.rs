@@ -194,6 +194,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
             let tx = tx.clone();
             std::thread::spawn(move || {
                 if let Ok(Ok(r)) = handle.join() {
+                    if r.headers.get("content-length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) > 2_000_000 { return; }
                     if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
                         let _ = tx.send((id, img));
                     }
@@ -212,6 +213,13 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width, nav_tx); }
 
     let layout = layout(&interp.dom, &interp.sheets, width);
+    for (node, img) in images.iter_mut() {
+        if let Some(b) = layout.boxes.iter().find(|b| b.node == Some(*node)) {
+            if b.width > 0.0 && b.height > 0.0 && (img.width > b.width as usize * 2 || img.height > b.height as usize * 2) {
+                *img = img.resize_nearest(b.width.max(1.0) as usize, b.height.max(1.0) as usize);
+            }
+        }
+    }
     let mut bg_images = HashMap::new();
     let mut bg_handles = Vec::new();
     for (idx, bg) in layout.background_images.iter().enumerate().take(16) {
@@ -223,6 +231,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     }
     for (idx, handle) in bg_handles {
         if let Ok(Ok(r)) = handle.join() {
+            if r.headers.get("content-length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) > 2_000_000 { continue; }
             if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
                 bg_images.insert(idx, img);
             }
@@ -251,6 +260,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     }
     for (node, handle) in svg_handles {
         if let Ok(Ok(r)) = handle.join() {
+            if r.headers.get("content-length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) > 2_000_000 { continue; }
             if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
                 svg_images.insert(node, img);
             }

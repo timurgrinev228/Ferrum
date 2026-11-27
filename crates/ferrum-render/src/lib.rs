@@ -4,6 +4,11 @@
 //! discovered at runtime (DejaVu Sans first, then Noto/Liberation/Adwaita);
 //! a small symbol fallback font covers characters absent from the main face.
 //! The original 5x7 bitmap font remains as a last-resort fallback.
+//!
+//! Drawing also supports a retained `CommandBuffer` of GPU-ready commands, a
+//! `Canvas2D` recorder, and a CSS-like filter stack (blur, drop shadow,
+//! backdrop filter, mix-blend modes). Opaque surface fills use runtime-checked
+//! SSE2/AVX2 paths with a scalar fallback.
 
 use ferrum_image::{Image, encode_png};
 use fontdue::{Font, FontSettings};
@@ -11,6 +16,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64 as arch;
+#[cfg(target_arch = "x86")]
+use std::arch::x86 as arch;
 
 const GLYPH_CACHE_CAP: usize = 4096;
 const AUX_CACHE_CAP: usize = 8192;
@@ -20,6 +30,60 @@ const AUX_CACHE_CAP: usize = 8192;
 const SUBPIXEL_MAX_PX: f32 = 32.0;
 
 pub fn rgba(c: u32) -> [u8; 4] { [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8] }
+
+/// Fill a byte slice with a repeated RGBA quad. SIMD paths are entered only
+/// after a runtime feature check: SSE2 is baseline on x86_64 but not on i686,
+/// and AVX2 is always optional. Non-x86 targets use the scalar loop.
+fn fill_rgba(dst: &mut [u8], c: [u8; 4]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static HAS_SSE2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if dst.len() >= 32 && *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
+            unsafe { fill_rgba_avx2(dst.as_mut_ptr(), dst.len(), c) };
+            return;
+        }
+        if dst.len() >= 16 && *HAS_SSE2.get_or_init(|| std::arch::is_x86_feature_detected!("sse2")) {
+            unsafe { fill_rgba_sse2(dst.as_mut_ptr(), dst.len(), c) };
+            return;
+        }
+    }
+    for px in dst.chunks_exact_mut(4) { px.copy_from_slice(&c); }
+    let tail = dst.len() / 4 * 4;
+    for (i, &b) in dst[tail..].iter_mut().zip(c.iter().cycle()) { *i = b; }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_rgba_avx2(ptr: *mut u8, len: usize, c: [u8; 4]) {
+    let v = arch::_mm256_set1_epi32(i32::from_ne_bytes(c));
+    let mut i = 0;
+    while i + 32 <= len {
+        unsafe { arch::_mm256_storeu_si256(ptr.add(i).cast::<arch::__m256i>(), v) };
+        i += 32;
+    }
+    while i + 4 <= len {
+        unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), ptr.add(i), 4) };
+        i += 4;
+    }
+    for j in 0..len - i { unsafe { *ptr.add(i + j) = c[j] }; }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn fill_rgba_sse2(ptr: *mut u8, len: usize, c: [u8; 4]) {
+    let v = arch::_mm_set1_epi32(i32::from_ne_bytes(c));
+    let mut i = 0;
+    while i + 16 <= len {
+        unsafe { arch::_mm_storeu_si128(ptr.add(i).cast::<arch::__m128i>(), v) };
+        i += 16;
+    }
+    while i + 4 <= len {
+        unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), ptr.add(i), 4) };
+        i += 4;
+    }
+    for j in 0..len - i { unsafe { *ptr.add(i + j) = c[j] }; }
+}
 
 /// Glyph slots: 0 = regular face, 1 = bold face, 2.. = fallback faces, 255 = bitmap.
 const SLOT_BITMAP: u8 = 255;
@@ -534,6 +598,7 @@ fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
+
 pub fn measure_text(text: &str, size: f32, bold: bool) -> f32 {
     let hash = text_hash(text);
     let key_size = (size * 4.0).round() as u16;
@@ -810,21 +875,49 @@ pub struct Raster { pub width: usize, pub height: usize, pub pixels: Vec<u8> }
 impl Raster {
     pub fn new(width: usize, height: usize, background: u32) -> Self {
         let mut pixels = vec![0u8; width * height * 4];
-        let c = rgba(background);
-        for px in pixels.chunks_exact_mut(4) { px.copy_from_slice(&c); }
+        fill_rgba(&mut pixels, rgba(background));
         Self { width, height, pixels }
     }
     pub fn set(&mut self, x: i32, y: i32, color: u32) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 { return; }
         let i = ((y as usize) * self.width + x as usize) * 4;
         let src = rgba(color);
-        let dst = &mut self.pixels[i..i + 4];
-        let a = src[3] as u16;
-        for j in 0..3 { dst[j] = ((src[j] as u16 * a + dst[j] as u16 * (255 - a)) / 255) as u8; }
-        dst[3] = ((a * 255 + dst[3] as u16 * (255 - a)) / 255) as u8;
+        self.blend_pixel(i, src, src[3] as u32);
     }
+
+    /// Source-over composite of one pixel. Kept separate from `set` so cached
+    /// glyph blits and image spans can avoid per-pixel bounds checks.
+    #[inline]
+    fn blend_pixel(&mut self, i: usize, src: [u8; 4], alpha: u32) {
+        let dst = &mut self.pixels[i..i + 4];
+        if alpha == 255 {
+            dst[..3].copy_from_slice(&src[..3]);
+            dst[3] = 255;
+            return;
+        }
+        let inv = 255 - alpha;
+        for ch in 0..3 {
+            dst[ch] = ((src[ch] as u32 * alpha + dst[ch] as u32 * inv) / 255) as u8;
+        }
+        dst[3] = ((255 * alpha + dst[3] as u32 * inv) / 255) as u8;
+    }
+
     pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-        for yy in y..y + h { for xx in x..x + w { self.set(xx, yy, color); } }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x.saturating_add(w)).min(self.width as i32);
+        let y1 = (y.saturating_add(h)).min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 { return; }
+        let src = rgba(color);
+        for yy in y0..y1 {
+            let begin = (yy as usize * self.width + x0 as usize) * 4;
+            let end = (yy as usize * self.width + x1 as usize) * 4;
+            if src[3] == 255 {
+                fill_rgba(&mut self.pixels[begin..end], src);
+            } else {
+                for i in (begin..end).step_by(4) { self.blend_pixel(i, src, src[3] as u32); }
+            }
+        }
     }
     pub fn border(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32, thickness: i32) {
         self.rect(x, y, w, thickness, color);
@@ -1032,11 +1125,17 @@ impl Raster {
     }
     pub fn image(&mut self, x: i32, y: i32, img: &Image) {
         for row in 0..img.height {
+            let py = y + row as i32;
+            if py < 0 || py >= self.height as i32 { continue; }
+            let src_row = row * img.width * 4;
             for col in 0..img.width {
-                let p = img.get(col, row);
+                let px = x + col as i32;
+                if px < 0 || px >= self.width as i32 { continue; }
+                let s = src_row + col * 4;
+                let p = [img.data[s], img.data[s + 1], img.data[s + 2], img.data[s + 3]];
                 if p[3] == 0 { continue; }
-                let c = (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
-                self.set(x + col as i32, y + row as i32, c);
+                let i = (py as usize * self.width + px as usize) * 4;
+                self.blend_pixel(i, p, p[3] as u32);
             }
         }
     }
@@ -1050,8 +1149,11 @@ impl Raster {
                 let sx = (col * img.width / w).min(img.width - 1);
                 let p = img.get(sx, sy);
                 if p[3] == 0 { continue; }
-                let c = (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
-                self.set(x + col as i32, y + row as i32, c);
+                let py = y + row as i32;
+                let px = x + col as i32;
+                if py < 0 || py >= self.height as i32 || px < 0 || px >= self.width as i32 { continue; }
+                let i = (py as usize * self.width + px as usize) * 4;
+                self.blend_pixel(i, p, p[3] as u32);
             }
         }
     }
@@ -1082,9 +1184,11 @@ impl Raster {
                     out[ch] = (top * (1.0 - ty) + bottom * ty).round() as u8;
                 }
                 if out[3] == 0 { continue; }
-                let packed = (out[3] as u32) << 24 | (out[0] as u32) << 16
-                    | (out[1] as u32) << 8 | out[2] as u32;
-                self.set(x + col as i32, y + row as i32, packed);
+                let py = y + row as i32;
+                let px = x + col as i32;
+                if py < 0 || py >= self.height as i32 || px < 0 || px >= self.width as i32 { continue; }
+                let i = (py as usize * self.width + px as usize) * 4;
+                self.blend_pixel(i, out, out[3] as u32);
             }
         }
     }
@@ -1543,14 +1647,19 @@ impl Raster {
     fn blit(&mut self, x: i32, y: i32, glyph: &Glyph, color: u32, gain: u32) {
         let src = rgba(color);
         let base_alpha = if src[3] == 0 { 255 } else { src[3] } as u32;
-        let out_color = color & 0x00ff_ffff;
         for row in 0..glyph.height {
+            let py = y + row as i32;
+            if py < 0 || py >= self.height as i32 { continue; }
+            let row_base = row * glyph.width;
             for col in 0..glyph.width {
-                let coverage = glyph.bitmap[row * glyph.width + col] as u32;
+                let coverage = glyph.bitmap[row_base + col] as u32;
                 if coverage == 0 { continue; }
-                let alpha = (coverage * base_alpha / 255 * gain / 255).clamp(0, 255);
+                let alpha = (coverage * base_alpha / 255 * gain / 255).clamp(0, 255) as u32;
                 if alpha == 0 { continue; }
-                self.set(x + col as i32, y + row as i32, out_color | (alpha << 24));
+                let px = x + col as i32;
+                if px < 0 || px >= self.width as i32 { continue; }
+                let i = (py as usize * self.width + px as usize) * 4;
+                self.blend_pixel(i, src, alpha);
             }
         }
     }
@@ -1614,6 +1723,685 @@ impl Raster {
         img
     }
     pub fn save_png(&self, path: &str) -> std::io::Result<()> { std::fs::write(path, encode_png(&self.to_image())) }
+}
+
+// ---------------------------------------------------------------------------
+// Filter stack, GPU-ready display list and recorded canvas 2D
+// ---------------------------------------------------------------------------
+
+/// CSS `mix-blend-mode` values. Parsing is tolerant of hyphens, underscores
+/// and case so a computed CSS string can be passed straight through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    pub fn parse(value: &str) -> Self {
+        let key: String = value.chars()
+            .filter(|c| !matches!(c, '-' | '_' | ' '))
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        match key.as_str() {
+            "multiply" => Self::Multiply,
+            "screen" => Self::Screen,
+            "overlay" => Self::Overlay,
+            "darken" => Self::Darken,
+            "lighten" => Self::Lighten,
+            "colordodge" | "dodge" => Self::ColorDodge,
+            "colorburn" | "burn" => Self::ColorBurn,
+            "hardlight" => Self::HardLight,
+            "softlight" => Self::SoftLight,
+            "difference" => Self::Difference,
+            "exclusion" => Self::Exclusion,
+            "hue" => Self::Hue,
+            "saturation" => Self::Saturation,
+            "color" => Self::Color,
+            "luminosity" => Self::Luminosity,
+            _ => Self::Normal,
+        }
+    }
+}
+
+fn blend_separable(mode: BlendMode, dst: f32, src: f32) -> f32 {
+    match mode {
+        BlendMode::Multiply => dst * src,
+        BlendMode::Screen => dst + src - dst * src,
+        BlendMode::Overlay | BlendMode::HardLight => {
+            if src < 0.5 { 2.0 * dst * src } else { 1.0 - 2.0 * (1.0 - dst) * (1.0 - src) }
+        }
+        BlendMode::Darken => dst.min(src),
+        BlendMode::Lighten => dst.max(src),
+        BlendMode::ColorDodge => {
+            if src >= 1.0 { 1.0 } else { (dst / (1.0 - src)).min(1.0) }
+        }
+        BlendMode::ColorBurn => {
+            if src <= 0.0 { 0.0 } else { (1.0 - (1.0 - dst) / src).max(0.0) }
+        }
+        BlendMode::SoftLight => {
+            let d = if dst <= 0.25 { ((16.0 * dst - 12.0) * dst + 4.0) * dst } else { dst.sqrt() };
+            if src <= 0.5 {
+                dst - (1.0 - 2.0 * src) * dst * (1.0 - dst)
+            } else {
+                dst + (2.0 * src - 1.0) * (d - dst)
+            }
+        }
+        BlendMode::Difference => (dst - src).abs(),
+        BlendMode::Exclusion => dst + src - 2.0 * dst * src,
+        BlendMode::Normal | BlendMode::Hue | BlendMode::Saturation
+        | BlendMode::Color | BlendMode::Luminosity => src,
+    }
+}
+
+fn rgb_to_hsl(rgb: [f32; 3]) -> (f32, f32, f32) {
+    let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    if (max - min).abs() < 1e-6 { return (0.0, 0.0, l); }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h / 6.0, s, l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+    if s <= 0.0 { return [l, l, l]; }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let hue = |mut t: f32| -> f32 {
+        t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 { p + (q - p) * 6.0 * t }
+        else if t < 0.5 { q }
+        else if t < 2.0 / 3.0 { p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+        else { p }
+    };
+    [hue(h + 1.0 / 3.0), hue(h), hue(h - 1.0 / 3.0)]
+}
+
+/// Blend two premultiplied-independent RGBA pixels using CSS compositing.
+fn blend_pixels(mode: BlendMode, dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+    let d = [dst[0] as f32 / 255.0, dst[1] as f32 / 255.0, dst[2] as f32 / 255.0];
+    let s = [src[0] as f32 / 255.0, src[1] as f32 / 255.0, src[2] as f32 / 255.0];
+    let mixed = match mode {
+        BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => {
+            let (dh, ds, dl) = rgb_to_hsl(d);
+            let (sh, ss, sl) = rgb_to_hsl(s);
+            let (h, sat, l) = match mode {
+                BlendMode::Hue => (sh, ds, dl),
+                BlendMode::Saturation => (dh, ss, dl),
+                BlendMode::Color => (sh, ss, dl),
+                _ => (dh, ds, sl),
+            };
+            hsl_to_rgb(h, sat, l)
+        }
+        _ => [
+            blend_separable(mode, d[0], s[0]),
+            blend_separable(mode, d[1], s[1]),
+            blend_separable(mode, d[2], s[2]),
+        ],
+    };
+    let sa = src[3] as f32 / 255.0;
+    let da = dst[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0 { return [0; 4]; }
+    let out = |i: usize| -> u8 {
+        ((mixed[i] * sa + d[i] * da * (1.0 - sa)) / out_a * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    [out(0), out(1), out(2), (out_a * 255.0).round() as u8]
+}
+
+/// A CSS-style filter applied to a rectangular region or to a composited layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Filter {
+    Blur { radius: f32 },
+    DropShadow { dx: f32, dy: f32, blur: f32, color: u32 },
+    /// Backdrop blur plus a translucent tint, as used by glass panels.
+    BackdropFilter { blur: f32, tint: u32 },
+    Blend { mode: BlendMode, color: u32 },
+}
+
+/// Antialiasing mode recorded for a text command. `Auto` follows the runtime
+/// subpixel switch; the other two are explicit for GPU backends and tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAA { Auto, Grayscale, Lcd }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageMode { Nearest, Smooth }
+
+impl Raster {
+    /// Copy a rectangle into an independent raster, preserving alpha.
+    pub fn crop(&self, x: i32, y: i32, w: i32, h: i32) -> Raster {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x.saturating_add(w)).min(self.width as i32);
+        let y1 = (y.saturating_add(h)).min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 { return Raster::new(1, 1, 0); }
+        let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let mut out = Raster::new(bw, bh, 0);
+        for row in 0..bh {
+            let src = ((y0 as usize + row) * self.width + x0 as usize) * 4;
+            let dst = row * bw * 4;
+            out.pixels[dst..dst + bw * 4].copy_from_slice(&self.pixels[src..src + bw * 4]);
+        }
+        out
+    }
+
+    /// Separable box blur, three passes approximate a Gaussian. Radius is
+    /// capped so a hostile CSS value cannot turn one filter into a full-surface
+    /// convolution.
+    pub fn blur_region_fast(&mut self, x: i32, y: i32, w: i32, h: i32, radius: f32) {
+        let r = radius.round().clamp(1.0, 16.0) as usize;
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x.saturating_add(w)).min(self.width as i32);
+        let y1 = (y.saturating_add(h)).min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 { return; }
+        let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let area = bw * bh;
+        let mut src = vec![0u8; area * 4];
+        let mut tmp = vec![0u8; area * 4];
+        let window = (2 * r + 1) as u32;
+        for _ in 0..3 {
+            for row in 0..bh {
+                let s = ((y0 as usize + row) * self.width + x0 as usize) * 4;
+                let d = row * bw * 4;
+                src[d..d + bw * 4].copy_from_slice(&self.pixels[s..s + bw * 4]);
+            }
+            for row in 0..bh {
+                let base = row * bw * 4;
+                for col in 0..bw {
+                    let mut sum = [0u32; 4];
+                    for k in -(r as i32)..=r as i32 {
+                        let sx = (col as i32 + k).clamp(0, bw as i32 - 1) as usize;
+                        let si = base + sx * 4;
+                        for ch in 0..4 { sum[ch] += src[si + ch] as u32; }
+                    }
+                    let di = base + col * 4;
+                    for ch in 0..4 { tmp[di + ch] = (sum[ch] / window) as u8; }
+                }
+            }
+            for col in 0..bw {
+                for row in 0..bh {
+                    let mut sum = [0u32; 4];
+                    for k in -(r as i32)..=r as i32 {
+                        let sy = (row as i32 + k).clamp(0, bh as i32 - 1) as usize;
+                        let si = sy * bw * 4 + col * 4;
+                        for ch in 0..4 { sum[ch] += tmp[si + ch] as u32; }
+                    }
+                    let di = ((y0 as usize + row) * self.width + x0 as usize + col) * 4;
+                    for ch in 0..4 { self.pixels[di + ch] = (sum[ch] / window) as u8; }
+                }
+            }
+        }
+    }
+
+    /// Blend mode variant of `blend_region`. Keeps the older string API for
+    /// callers that already pass computed CSS values.
+    pub fn blend_region_mode(&mut self, x: i32, y: i32, w: i32, h: i32, mode: BlendMode, color: u32) {
+        let src = rgba(color);
+        for yy in y.max(0)..(y.saturating_add(h)).min(self.height as i32) {
+            for xx in x.max(0)..(x.saturating_add(w)).min(self.width as i32) {
+                let i = (yy as usize * self.width + xx as usize) * 4;
+                let dst = [self.pixels[i], self.pixels[i + 1], self.pixels[i + 2], self.pixels[i + 3]];
+                let out = blend_pixels(mode, dst, src);
+                self.pixels[i..i + 4].copy_from_slice(&out);
+            }
+        }
+    }
+
+    /// Composite a previously copied layer using a CSS blend mode.
+    pub fn composite_layer(&mut self, x: i32, y: i32, layer: &Raster, mode: BlendMode) {
+        for row in 0..layer.height {
+            let py = y + row as i32;
+            if py < 0 || py >= self.height as i32 { continue; }
+            for col in 0..layer.width {
+                let px = x + col as i32;
+                if px < 0 || px >= self.width as i32 { continue; }
+                let si = (row * layer.width + col) * 4;
+                let src = [layer.pixels[si], layer.pixels[si + 1], layer.pixels[si + 2], layer.pixels[si + 3]];
+                if src[3] == 0 { continue; }
+                let di = (py as usize * self.width + px as usize) * 4;
+                let dst = [self.pixels[di], self.pixels[di + 1], self.pixels[di + 2], self.pixels[di + 3]];
+                self.pixels[di..di + 4].copy_from_slice(&blend_pixels(mode, dst, src));
+            }
+        }
+    }
+
+    /// Apply one filter to a region. Drop shadows use the region's alpha as
+    /// the mask, so they work on transparent layers as well as opaque frames.
+    pub fn apply_filter(&mut self, x: i32, y: i32, w: i32, h: i32, filter: &Filter) {
+        match *filter {
+            Filter::Blur { radius } => self.blur_region_fast(x, y, w, h, radius),
+            Filter::BackdropFilter { blur, tint } => {
+                self.blur_region_fast(x, y, w, h, blur);
+                if tint != 0 { self.blend_region_mode(x, y, w, h, BlendMode::Normal, tint); }
+            }
+            Filter::Blend { mode, color } => self.blend_region_mode(x, y, w, h, mode, color),
+            Filter::DropShadow { dx, dy, blur, color } => {
+                let layer = self.crop(x, y, w, h);
+                if layer.width <= 1 || layer.height <= 1 { return; }
+                let (mw, mh) = (layer.width, layer.height);
+                let mut mask = vec![0u8; mw * mh];
+                for i in 0..mw * mh { mask[i] = layer.pixels[i * 4 + 3]; }
+                blur_alpha_mask(&mut mask, mw, mh, blur);
+                let c = rgba(color);
+                let ox = dx.round() as i32;
+                let oy = dy.round() as i32;
+                for row in 0..mh {
+                    let py = y + row as i32 + oy;
+                    if py < 0 || py >= self.height as i32 { continue; }
+                    for col in 0..mw {
+                        let cov = mask[row * mw + col] as u32;
+                        if cov == 0 { continue; }
+                        let px = x + col as i32 + ox;
+                        if px < 0 || px >= self.width as i32 { continue; }
+                        let alpha = (cov * c[3] as u32 / 255).min(255);
+                        if alpha == 0 { continue; }
+                        let i = (py as usize * self.width + px as usize) * 4;
+                        self.blend_pixel(i, c, alpha);
+                    }
+                }
+                self.composite_layer(x, y, &layer, BlendMode::Normal);
+            }
+        }
+    }
+
+    pub fn apply_filters(&mut self, x: i32, y: i32, w: i32, h: i32, filters: &[Filter]) {
+        for filter in filters { self.apply_filter(x, y, w, h, filter); }
+    }
+}
+
+/// Blur a single-channel alpha coverage buffer.
+fn blur_alpha_mask(mask: &mut [u8], w: usize, h: usize, radius: f32) {
+    let r = radius.round().clamp(1.0, 16.0) as usize;
+    let window = (2 * r + 1) as u32;
+    let mut tmp = vec![0u8; mask.len()];
+    let src = mask.to_vec();
+    for row in 0..h {
+        for col in 0..w {
+            let mut sum = 0u32;
+            for k in -(r as i32)..=r as i32 {
+                let sx = (col as i32 + k).clamp(0, w as i32 - 1) as usize;
+                sum += src[row * w + sx] as u32;
+            }
+            tmp[row * w + col] = (sum / window) as u8;
+        }
+    }
+    for col in 0..w {
+        for row in 0..h {
+            let mut sum = 0u32;
+            for k in -(r as i32)..=r as i32 {
+                let sy = (row as i32 + k).clamp(0, h as i32 - 1) as usize;
+                sum += tmp[sy * w + col] as u32;
+            }
+            mask[row * w + col] = (sum / window) as u8;
+        }
+    }
+}
+
+/// Opaque handle for an image referenced by a display-list command. Keeping
+/// handles instead of pointers makes the list serialisable to a GPU backend.
+pub type ResourceId = u32;
+
+#[derive(Clone, Debug)]
+pub struct ResourceTable {
+    next: ResourceId,
+    images: HashMap<ResourceId, Arc<Image>>,
+}
+
+impl Default for ResourceTable {
+    fn default() -> Self { Self::new() }
+}
+
+impl ResourceTable {
+    pub fn new() -> Self { Self { next: 1, images: HashMap::new() } }
+    pub fn bind_image(&mut self, image: Image) -> ResourceId {
+        self.bind_image_arc(Arc::new(image))
+    }
+    pub fn bind_image_arc(&mut self, image: Arc<Image>) -> ResourceId {
+        let id = self.next;
+        self.next = self.next.wrapping_add(1).max(1);
+        self.images.insert(id, image);
+        id
+    }
+    pub fn image(&self, id: ResourceId) -> Option<&Image> {
+        self.images.get(&id).map(|img| img.as_ref())
+    }
+    pub fn len(&self) -> usize { self.images.len() }
+    pub fn is_empty(&self) -> bool { self.images.is_empty() }
+}
+
+/// One retained drawing operation. Commands own their data and carry only
+/// resource handles, so the same list can be replayed by the software
+/// rasteriser or translated into GPU draws.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DrawCommand {
+    Rect { x: i32, y: i32, w: i32, h: i32, radius: f32, color: u32 },
+    StrokeRect { x: i32, y: i32, w: i32, h: i32, radius: f32, thickness: f32, color: u32 },
+    Circle { cx: i32, cy: i32, r: f32, color: u32 },
+    Polygon { points: Vec<(f32, f32)>, closed: bool, fill: bool, width: f32, color: u32 },
+    Path { d: String, color: u32 },
+    Text { x: i32, y: i32, text: String, size: f32, bold: bool, color: u32, aa: TextAA },
+    Image { x: i32, y: i32, w: usize, h: usize, resource: ResourceId, mode: ImageMode },
+    Filter { x: i32, y: i32, w: i32, h: i32, filters: Vec<Filter> },
+    /// GPU state markers; the software rasteriser has no clip state.
+    Save,
+    Restore,
+}
+
+impl DrawCommand {
+    pub fn replay(&self, raster: &mut Raster, resources: &ResourceTable) {
+        match self {
+            Self::Rect { x, y, w, h, radius, color } => {
+                if *radius > 0.0 {
+                    raster.fill_rounded_rect(*x, *y, *w, *h, *radius, *color);
+                } else {
+                    raster.rect(*x, *y, *w, *h, *color);
+                }
+            }
+            Self::StrokeRect { x, y, w, h, radius, thickness, color } => {
+                if *radius > 0.0 {
+                    raster.stroke_rounded_rect(*x, *y, *w, *h, *radius, *thickness, *color);
+                } else if *thickness > 0.0 {
+                    let t = thickness.ceil() as i32;
+                    raster.border(*x, *y, *w, *h, *color, t);
+                }
+            }
+            Self::Circle { cx, cy, r, color } => raster.fill_circle_aa(*cx, *cy, *r, *color),
+            Self::Polygon { points, closed, fill, width, color } => {
+                if *fill {
+                    if *closed { raster.draw_polygon(points, *color); }
+                } else if points.len() >= 2 {
+                    let t = width.max(1.0).ceil() as i32;
+                    for pair in points.windows(2) {
+                        raster.draw_line(pair[0].0 as i32, pair[0].1 as i32,
+                            pair[1].0 as i32, pair[1].1 as i32, *color, t);
+                    }
+                    if *closed {
+                        let last = points[points.len() - 1];
+                        raster.draw_line(last.0 as i32, last.1 as i32,
+                            points[0].0 as i32, points[0].1 as i32, *color, t);
+                    }
+                }
+            }
+            Self::Path { d, color } => raster.draw_path(d, *color),
+            Self::Text { x, y, text, size, bold, color, aa } => {
+                let subpixel = match aa {
+                    TextAA::Auto => has_subpixel_antialiasing(*size),
+                    TextAA::Grayscale => false,
+                    TextAA::Lcd => true,
+                };
+                raster.text_with_aa(*x, *y, text, *color, *size, *bold, subpixel);
+            }
+            Self::Image { x, y, w, h, resource, mode } => {
+                if let Some(img) = resources.image(*resource) {
+                    if *mode == ImageMode::Nearest {
+                        raster.image_pixelated(*x, *y, img, *w, *h);
+                    } else {
+                        raster.image_smooth(*x, *y, img, *w, *h);
+                    }
+                }
+            }
+            Self::Filter { x, y, w, h, filters } => raster.apply_filters(*x, *y, *w, *h, filters),
+            Self::Save | Self::Restore => {}
+        }
+    }
+}
+
+/// Retained display list with bound resources.
+#[derive(Clone, Debug)]
+pub struct CommandBuffer {
+    commands: Vec<DrawCommand>,
+    resources: ResourceTable,
+}
+
+impl Default for CommandBuffer {
+    fn default() -> Self { Self::new() }
+}
+
+impl CommandBuffer {
+    pub fn new() -> Self { Self { commands: Vec::new(), resources: ResourceTable::new() } }
+    pub fn push(&mut self, command: DrawCommand) { self.commands.push(command); }
+    pub fn extend(&mut self, commands: impl IntoIterator<Item = DrawCommand>) {
+        self.commands.extend(commands);
+    }
+    pub fn len(&self) -> usize { self.commands.len() }
+    pub fn is_empty(&self) -> bool { self.commands.is_empty() }
+    pub fn clear(&mut self) { self.commands.clear(); }
+    pub fn commands(&self) -> &[DrawCommand] { &self.commands }
+    pub fn resources(&self) -> &ResourceTable { &self.resources }
+    pub fn resources_mut(&mut self) -> &mut ResourceTable { &mut self.resources }
+
+    pub fn text(&mut self, x: i32, y: i32, text: impl Into<String>, color: u32,
+                size: f32, bold: bool, aa: TextAA) {
+        self.push(DrawCommand::Text {
+            x, y, text: text.into(), size, bold, color, aa,
+        });
+    }
+
+    /// Replay into a software surface. A GPU backend consumes `commands()`
+    /// instead and uploads `resources()` once per frame.
+    pub fn replay(&self, raster: &mut Raster) {
+        for command in &self.commands { command.replay(raster, &self.resources); }
+    }
+
+    /// Rough upload budget in bytes, useful for frame accounting.
+    pub fn estimated_gpu_bytes(&self) -> usize {
+        self.commands.iter().map(|c| match c {
+            DrawCommand::Text { text, .. } => 64 + text.len(),
+            DrawCommand::Path { d, .. } => 32 + d.len(),
+            DrawCommand::Polygon { points, .. } => 32 + points.len() * 8,
+            DrawCommand::Image { .. } => 32,
+            DrawCommand::Filter { filters, .. } => 32 + filters.len() * 24,
+            _ => 32,
+        }).sum()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CanvasState {
+    fill: u32,
+    stroke: u32,
+    line_width: f32,
+    font_size: f32,
+    bold: bool,
+    aa: TextAA,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self { fill: 0xff00_0000, stroke: 0xff00_0000, line_width: 1.0,
+               font_size: 16.0, bold: false, aa: TextAA::Auto }
+    }
+}
+
+/// Canvas 2D recorder. Path commands are flattened while recording, so the
+/// resulting `CommandBuffer` is a plain retained display list with no borrows
+/// into caller memory.
+#[derive(Clone, Debug, Default)]
+pub struct Canvas2D {
+    width: usize,
+    height: usize,
+    background: u32,
+    commands: Vec<DrawCommand>,
+    resources: ResourceTable,
+    state: CanvasState,
+    stack: Vec<CanvasState>,
+    subpaths: Vec<Vec<(f32, f32)>>,
+    current: Vec<(f32, f32)>,
+}
+
+impl Canvas2D {
+    pub fn new(width: usize, height: usize, background: u32) -> Self {
+        Self {
+            width, height, background,
+            commands: Vec::new(), resources: ResourceTable::new(),
+            state: CanvasState::default(), stack: Vec::new(),
+            subpaths: Vec::new(), current: Vec::new(),
+        }
+    }
+    pub fn set_fill_style(&mut self, color: u32) { self.state.fill = color; }
+    pub fn set_stroke_style(&mut self, color: u32) { self.state.stroke = color; }
+    pub fn set_line_width(&mut self, width: f32) { self.state.line_width = width.max(0.5); }
+    pub fn set_font(&mut self, size: f32, bold: bool) {
+        self.state.font_size = size.max(1.0);
+        self.state.bold = bold;
+    }
+    pub fn set_text_aa(&mut self, aa: TextAA) { self.state.aa = aa; }
+    pub fn save(&mut self) { self.stack.push(self.state.clone()); }
+    pub fn restore(&mut self) {
+        if let Some(state) = self.stack.pop() { self.state = state; }
+    }
+
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.commands.push(DrawCommand::Rect { x, y, w, h, radius: 0.0, color: self.state.fill });
+    }
+    pub fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.commands.push(DrawCommand::StrokeRect {
+            x, y, w, h, radius: 0.0, thickness: self.state.line_width, color: self.state.stroke,
+        });
+    }
+    pub fn clear_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.commands.push(DrawCommand::Rect { x, y, w, h, radius: 0.0, color: self.background });
+    }
+
+    pub fn begin_path(&mut self) {
+        self.subpaths.clear();
+        self.current.clear();
+    }
+    pub fn move_to(&mut self, x: f32, y: f32) {
+        self.finish_subpath(false);
+        self.current.push((x, y));
+    }
+    pub fn line_to(&mut self, x: f32, y: f32) {
+        if self.current.is_empty() { self.move_to(x, y); }
+        else { self.current.push((x, y)); }
+    }
+    pub fn quadratic_curve_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        let p0 = *self.current.last().unwrap_or(&(cx, cy));
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            let u = 1.0 - t;
+            self.current.push((u * u * p0.0 + 2.0 * u * t * cx + t * t * x,
+                               u * u * p0.1 + 2.0 * u * t * cy + t * t * y));
+        }
+    }
+    pub fn bezier_curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        let p0 = *self.current.last().unwrap_or(&(c1x, c1y));
+        for i in 1..=12 {
+            let t = i as f32 / 12.0;
+            let u = 1.0 - t;
+            self.current.push((u * u * u * p0.0 + 3.0 * u * u * t * c1x
+                                   + 3.0 * u * t * t * c2x + t * t * t * x,
+                               u * u * u * p0.1 + 3.0 * u * u * t * c1y
+                                   + 3.0 * u * t * t * c2y + t * t * t * y));
+        }
+    }
+    pub fn arc(&mut self, cx: f32, cy: f32, r: f32, start: f32, end: f32, ccw: bool) {
+        let delta = if ccw {
+            -((end - start).abs().min(std::f32::consts::TAU))
+        } else {
+            (end - start).abs().min(std::f32::consts::TAU)
+        };
+        let first = (cx + r * start.cos(), cy + r * start.sin());
+        if self.current.is_empty() { self.current.push(first); }
+        let steps = (delta.abs() / 0.2).ceil().max(2.0) as usize;
+        for i in 1..=steps {
+            let a = start + delta * i as f32 / steps as f32;
+            self.current.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    pub fn close_path(&mut self) { self.finish_subpath(true); }
+
+    fn finish_subpath(&mut self, close: bool) {
+        if self.current.is_empty() { return; }
+        if close && self.current.len() > 1 {
+            let first = self.current[0];
+            self.current.push(first);
+        }
+        self.subpaths.push(std::mem::take(&mut self.current));
+    }
+
+    pub fn fill(&mut self) {
+        self.finish_subpath(true);
+        let color = self.state.fill;
+        for points in self.subpaths.drain(..) {
+            if points.len() >= 3 {
+                self.commands.push(DrawCommand::Polygon {
+                    points, closed: true, fill: true, width: 0.0, color,
+                });
+            }
+        }
+    }
+    pub fn stroke(&mut self) {
+        self.finish_subpath(false);
+        let color = self.state.stroke;
+        let width = self.state.line_width;
+        for points in self.subpaths.drain(..) {
+            if points.len() >= 2 {
+                self.commands.push(DrawCommand::Polygon {
+                    points, closed: false, fill: false, width, color,
+                });
+            }
+        }
+    }
+
+    pub fn fill_text(&mut self, x: i32, y: i32, text: impl Into<String>) {
+        self.commands.push(DrawCommand::Text {
+            x, y, text: text.into(), size: self.state.font_size,
+            bold: self.state.bold, color: self.state.fill, aa: self.state.aa,
+        });
+    }
+
+    pub fn draw_image(&mut self, x: i32, y: i32, image: Image) {
+        let (w, h) = (image.width, image.height);
+        let id = self.resources.bind_image(image);
+        self.commands.push(DrawCommand::Image {
+            x, y, w, h, resource: id, mode: ImageMode::Nearest,
+        });
+    }
+    pub fn draw_image_scaled(&mut self, x: i32, y: i32, image: Image, w: usize, h: usize, mode: ImageMode) {
+        let id = self.resources.bind_image(image);
+        self.commands.push(DrawCommand::Image { x, y, w, h, resource: id, mode });
+    }
+    pub fn apply_filter(&mut self, x: i32, y: i32, w: i32, h: i32, filters: impl Into<Vec<Filter>>) {
+        self.commands.push(DrawCommand::Filter { x, y, w, h, filters: filters.into() });
+    }
+
+    pub fn command_buffer(&self) -> CommandBuffer {
+        CommandBuffer { commands: self.commands.clone(), resources: self.resources.clone() }
+    }
+    pub fn into_command_buffer(self) -> CommandBuffer {
+        CommandBuffer { commands: self.commands, resources: self.resources }
+    }
+    pub fn command_count(&self) -> usize { self.commands.len() }
+    pub fn rasterize(&self) -> Raster {
+        let mut raster = Raster::new(self.width, self.height, self.background);
+        self.command_buffer().replay(&mut raster);
+        raster
+    }
 }
 
 // 5x7 bitmap font. Each byte is one scanline, bit 4 is the leftmost pixel.
@@ -1680,6 +2468,17 @@ mod tests {
 
     fn ink(ch: char, size: f32, bold: bool) -> usize {
         coverage(ch, size, bold).iter().filter(|&&v| v > 0).count()
+    }
+
+    #[test]
+    fn rgba_fill_matches_scalar_for_all_lengths() {
+        let c = [0x12, 0x34, 0x56, 0x78];
+        for len in 0..96 {
+            let mut fast = vec![0xffu8; len];
+            fill_rgba(&mut fast, c);
+            let scalar: Vec<u8> = (0..len).map(|i| c[i % 4]).collect();
+            assert_eq!(fast, scalar, "SIMD/scalar mismatch at {len} bytes");
+        }
     }
 
     #[test]

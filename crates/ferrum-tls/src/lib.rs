@@ -259,7 +259,8 @@ impl TlsStream {
             &kdf::hkdf_expand_label(&early, "derived", &sha256(b""), 32), &shared);
         let c_hs = kdf::derive_secret(&handshake_secret, "c hs traffic", &th);
         let s_hs = kdf::derive_secret(&handshake_secret, "s hs traffic", &th);
-        let master = kdf::hkdf_extract(&kdf::hkdf_expand_label(&early, "derived", &sha256(b""), 32), &[0u8; 32]);
+        // The second "derived" is taken from the handshake secret, not the early secret.
+        let master = kdf::hkdf_extract(&kdf::hkdf_expand_label(&handshake_secret, "derived", &sha256(b""), 32), &[0u8; 32]);
         let mut client_hs = Keys::new(suite, &c_hs)?;
         let mut server_hs = Keys::new(suite, &s_hs)?;
 

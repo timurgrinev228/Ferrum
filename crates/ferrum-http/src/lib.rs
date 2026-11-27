@@ -129,7 +129,7 @@ impl Client {
         let url = req.url.clone();
         match self.request_once_inner(req) {
             Ok(r) => Ok(r),
-            Err(e) if url.is_secure() => self.curl_fallback(&url).ok_or(e),
+            Err(e) if url.is_secure() && std::env::var_os("FERRUM_NO_CURL").is_none() => self.curl_fallback(&url).ok_or(e),
             Err(e) => Err(e),
         }
     }
@@ -208,8 +208,7 @@ impl Client {
         stream.write_all(head.as_bytes())?;
         stream.write_all(&req.body)?;
 
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw)?;
+        let mut raw = read_response(&mut stream)?;
         let response = parse_response(raw, url.clone())?;
         self.store_cookies(&response);
         Ok(response)
@@ -224,6 +223,31 @@ impl Client {
             }
         }
     }
+}
+
+/// Read an HTTP response until Content-Length / chunked terminator (or EOF).
+fn read_response(stream: &mut Stream) -> Result<Vec<u8>, HttpError> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 { break; }
+        buf.extend_from_slice(&tmp[..n]);
+        let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+        let head = String::from_utf8_lossy(&buf[..pos]);
+        let content_len = head.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.eq_ignore_ascii_case("content-length") { v.trim().parse::<usize>().ok() } else { None }
+        });
+        if let Some(len) = content_len {
+            if buf.len() >= pos + 4 + len { break; }
+        } else if head.lines().any(|line| {
+            line.split_once(':').map(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")).unwrap_or(false)
+        }) {
+            if buf[pos + 4..].windows(5).any(|w| w == b"0\r\n\r\n") { break; }
+        }
+    }
+    Ok(buf)
 }
 
 pub fn parse_response(raw: Vec<u8>, url: Url) -> Result<Response, HttpError> {

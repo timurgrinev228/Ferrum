@@ -32,90 +32,62 @@ fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
 fn load32(b: &[u8]) -> u32 { u32::from_le_bytes(b[..4].try_into().unwrap()) }
 
 fn poly1305(msg: &[u8], key: &[u8; 32]) -> [u8; 16] {
-    let r0 = load32(&key[0..4]) & 0x3ff_ffff;
-    let r1 = (load32(&key[3..7]) >> 2) & 0x3ff_f803;
-    let r2 = (load32(&key[6..10]) >> 4) & 0x3fc_0fff;
-    let r3 = (load32(&key[9..13]) >> 6) & 0x3f0_3fff;
-    let r4 = (load32(&key[12..16]) >> 8) & 0x00f_ffff;
-    let s0 = load32(&key[16..20]);
-    let s1 = load32(&key[20..24]);
-    let s2 = load32(&key[24..28]);
-    let s3 = load32(&key[28..32]);
-    let (mut h0, mut h1, mut h2, mut h3, mut h4) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let r0 = (load32(&key[0..4]) & 0x3ff_ffff) as u64;
+    let r1 = ((load32(&key[3..7]) >> 2) & 0x3ff_ff03) as u64;
+    let r2 = ((load32(&key[6..10]) >> 4) & 0x3ff_c0ff) as u64;
+    let r3 = ((load32(&key[9..13]) >> 6) & 0x3f0_3fff) as u64;
+    let r4 = ((load32(&key[12..16]) >> 8) & 0x00f_ffff) as u64;
+    let r1_5 = r1 * 5; let r2_5 = r2 * 5; let r3_5 = r3 * 5; let r4_5 = r4 * 5;
+    let s1 = load32(&key[16..20]) as u64;
+    let s2 = load32(&key[20..24]) as u64;
+    let s3 = load32(&key[24..28]) as u64;
+    let s4 = load32(&key[28..32]) as u64;
+    let (mut h0, mut h1, mut h2, mut h3, mut h4) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut pos = 0;
     while pos < msg.len() {
         let n = (msg.len() - pos).min(16);
         let full = n == 16;
         let mut b = [0u8; 17];
-        b[..n].copy_from_slice(&msg[pos..pos+n]);
+        b[..n].copy_from_slice(&msg[pos..pos + n]);
         b[n] = 1;
-        h0 += load32(&b[0..4]) & 0x3ff_ffff;
-        h1 += (load32(&b[3..7]) >> 2) & 0x3ff_ffff;
-        h2 += (load32(&b[6..10]) >> 4) & 0x3ff_ffff;
-        h3 += (load32(&b[9..13]) >> 6) & 0x3ff_ffff;
-        h4 += (load32(&b[13..17]) >> 8) | if full { 1 << 24 } else { 0 };
-        // h *= r mod 2^130-5; five radix-2^26 limbs, two partial products per limb.
-        let (d0, d1, d2, d3, d4, d5, d6, d7, d8) = (
-            (h0 as u64 * r0 as u64) + (h1 as u64 * (r4 << 2) as u64) + (h2 as u64 * (r3 << 2) as u64) + (h3 as u64 * (r2 << 2) as u64) + (h4 as u64 * (r1 << 2) as u64),
-            (h0 as u64 * r1 as u64) + (h1 as u64 * r0 as u64) + (h2 as u64 * (r4 << 2) as u64) + (h3 as u64 * (r3 << 2) as u64) + (h4 as u64 * (r2 << 2) as u64),
-            (h0 as u64 * r2 as u64) + (h1 as u64 * r1 as u64) + (h2 as u64 * r0 as u64) + (h3 as u64 * (r4 << 2) as u64) + (h4 as u64 * (r3 << 2) as u64),
-            (h0 as u64 * r3 as u64) + (h1 as u64 * r2 as u64) + (h2 as u64 * r1 as u64) + (h3 as u64 * r0 as u64) + (h4 as u64 * (r4 << 2) as u64),
-            (h0 as u64 * r4 as u64) + (h1 as u64 * r3 as u64) + (h2 as u64 * r2 as u64) + (h3 as u64 * r1 as u64) + (h4 as u64 * r0 as u64),
-            h1 as u64 * r4 as u64 + h2 as u64 * r3 as u64 + h3 as u64 * r2 as u64 + h4 as u64 * r1 as u64,
-            h2 as u64 * r4 as u64 + h3 as u64 * r3 as u64 + h4 as u64 * r2 as u64,
-            h3 as u64 * r4 as u64 + h4 as u64 * r3 as u64,
-            h4 as u64 * r4 as u64,
-        );
-        let mut c = d0 >> 26;
-        h0 = (d0 & 0x3ff_ffff) as u32;
-        let d1 = d1 + c; c = d1 >> 26; h1 = (d1 & 0x3ff_ffff) as u32;
-        let d2 = d2 + c; c = d2 >> 26; h2 = (d2 & 0x3ff_ffff) as u32;
-        let d3 = d3 + c; c = d3 >> 26; h3 = (d3 & 0x3ff_ffff) as u32;
-        let d4 = d4 + c; c = d4 >> 26; h4 = (d4 & 0x3ff_ffff) as u32;
-        let d5 = d5 + c; c = d5 >> 26;
-        let d6 = d6 + c; c = d6 >> 26;
-        let d7 = d7 + c; c = d7 >> 26;
-        h0 = (h0 as u64 + c * 5) as u32;
-        let g = h0 >> 26; h0 &= 0x3ff_ffff;
-        h1 += g as u32; let g = h1 >> 26; h1 &= 0x3ff_ffff;
-        h2 += g as u32; let g = h2 >> 26; h2 &= 0x3ff_ffff;
-        h3 += g as u32; let g = h3 >> 26; h3 &= 0x3ff_ffff;
-        h4 += g as u32; let g = h4 >> 26; h4 &= 0x3ff_ffff;
-        h0 += g * 5;
+        h0 += (load32(&b[0..4]) & 0x3ff_ffff) as u64;
+        h1 += ((load32(&b[3..7]) >> 2) & 0x3ff_ffff) as u64;
+        h2 += ((load32(&b[6..10]) >> 4) & 0x3ff_ffff) as u64;
+        h3 += ((load32(&b[9..13]) >> 6) & 0x3ff_ffff) as u64;
+        h4 += (load32(&b[12..16]) >> 8) as u64 | if full { 1 << 24 } else { 0 };
+        let d0 = h0*r0  + h1*r4_5 + h2*r3_5 + h3*r2_5 + h4*r1_5;
+        let d1 = h0*r1  + h1*r0   + h2*r4_5 + h3*r3_5 + h4*r2_5;
+        let d2 = h0*r2  + h1*r1   + h2*r0   + h3*r4_5 + h4*r3_5;
+        let d3 = h0*r3  + h1*r2   + h2*r1   + h3*r0   + h4*r4_5;
+        let d4 = h0*r4  + h1*r3   + h2*r2   + h3*r1   + h4*r0;
+        let mut c = d0 >> 26; h0 = d0 & 0x3ff_ffff;
+        let d1 = d1 + c; c = d1 >> 26; h1 = d1 & 0x3ff_ffff;
+        let d2 = d2 + c; c = d2 >> 26; h2 = d2 & 0x3ff_ffff;
+        let d3 = d3 + c; c = d3 >> 26; h3 = d3 & 0x3ff_ffff;
+        let d4 = d4 + c; c = d4 >> 26; h4 = d4 & 0x3ff_ffff;
+        h0 += c * 5;
+        c = h0 >> 26; h0 &= 0x3ff_ffff; h1 += c;
+        c = h1 >> 26; h1 &= 0x3ff_ffff; h2 += c;
+        c = h2 >> 26; h2 &= 0x3ff_ffff; h3 += c;
+        c = h3 >> 26; h3 &= 0x3ff_ffff; h4 += c;
+        c = h4 >> 26; h4 &= 0x3ff_ffff; h0 += c * 5;
+        c = h0 >> 26; h0 &= 0x3ff_ffff; h1 += c;
         pos += n;
     }
-    let mut g = h0 >> 26; h0 &= 0x3ff_ffff;
-    h1 += g; g = h1 >> 26; h1 &= 0x3ff_ffff;
-    h2 += g; g = h2 >> 26; h2 &= 0x3ff_ffff;
-    h3 += g; g = h3 >> 26; h3 &= 0x3ff_ffff;
-    h4 += g; g = h4 >> 26; h4 &= 0x3ff_ffff;
-    h0 += g * 5;
-    g = h0 >> 26; h0 &= 0x3ff_ffff;
-    h1 += g; g = h1 >> 26; h1 &= 0x3ff_ffff;
-    h2 += g;
-    let f = (1u64 << 26) - 5;
-    let mut a0 = h0 as u64 + 5; if a0 >= f { a0 -= f; }
-    let mut a1 = h1 as u64 + s0 as u64; if a1 >= f { a1 -= f; }
-    let mut a2 = h2 as u64 + s1 as u64; if a2 >= f { a2 -= f; }
-    let mut a3 = h3 as u64 + s2 as u64; if a3 >= f { a3 -= f; }
-    let mut a4 = h4 as u64 + s3 as u64; if a4 >= f { a4 -= f; }
-    let mut c = a0 >> 26; a0 &= 0x3ff_ffff;
-    a1 += c; c = a1 >> 26; a1 &= 0x3ff_ffff;
-    a2 += c; c = a2 >> 26; a2 &= 0x3ff_ffff;
-    a3 += c; c = a3 >> 26; a3 &= 0x3ff_ffff;
-    a4 += c; c = a4 >> 26; a4 &= 0x3ff_ffff;
-    a0 += c * 5; c = a0 >> 26; a0 &= 0x3ff_ffff;
-    a1 += c;
-    let mut out = [0u8; 16];
-    let t = ((a0) | (a1 << 26)) as u32;
-    out[0..4].copy_from_slice(&t.to_le_bytes());
-    let t = ((a1 >> 6) | (a2 << 20)) as u32;
-    out[4..8].copy_from_slice(&t.to_le_bytes());
-    let t = ((a2 >> 12) | (a3 << 14)) as u32;
-    out[8..12].copy_from_slice(&t.to_le_bytes());
-    let t = ((a3 >> 18) | (a4 << 8)) as u32;
-    out[12..16].copy_from_slice(&t.to_le_bytes());
-    out
+    let mut c = h1 >> 26; h1 &= 0x3ff_ffff; h2 += c;
+    c = h2 >> 26; h2 &= 0x3ff_ffff; h3 += c;
+    c = h3 >> 26; h3 &= 0x3ff_ffff; h4 += c;
+    c = h4 >> 26; h4 &= 0x3ff_ffff; h0 += c * 5;
+    c = h0 >> 26; h0 &= 0x3ff_ffff; h1 += c;
+    // Tag = (acc + s) mod 2^128 (not mod p).
+    let mut value = h0 as u128
+        | ((h1 as u128) << 26)
+        | ((h2 as u128) << 52)
+        | ((h3 as u128) << 78)
+        | ((h4 as u128) << 104);
+    let sn = u128::from_le_bytes(key[16..32].try_into().unwrap());
+    value = value.wrapping_add(sn);
+    value.to_le_bytes()
 }
 
 #[derive(Clone)]
@@ -172,6 +144,27 @@ mod tests {
         let mut n = [0u8; 12]; n.copy_from_slice(&nonce);
         assert_eq!(hex(&block(&k, 1, &n)),
             "224f51f3401bd9e12fde276fb8631ded8c131f823d2c06e27e4fcaec9ef3cf788a3b0aa372600a92b57974cded2b9334794cba40c63e34cdea212c4cf07d41b7");
+    }
+    #[test]
+    fn rfc8439_poly1305() {
+        let key = hex_decode("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b").unwrap();
+        let mut k = [0u8; 32]; k.copy_from_slice(&key);
+        let tag = poly1305(b"Cryptographic Forum Research Group", &k);
+        assert_eq!(hex(&tag), "a8061dc1305136c6c22b8baf0c0127a9");
+    }
+    #[test]
+    fn rfc8439_aead() {
+        let key = hex_decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f").unwrap();
+        let nonce = hex_decode("070000004041424344454647").unwrap();
+        let aad = hex_decode("50515253c0c1c2c3c4c5c6c7").unwrap();
+        let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let mut k = [0u8; 32]; k.copy_from_slice(&key);
+        let mut n = [0u8; 12]; n.copy_from_slice(&nonce);
+        let cipher = ChaCha20Poly1305::new(&k);
+        let mut tag = [0u8; 16];
+        let ct = cipher.encrypt(&n, &aad, pt, &mut tag);
+        assert_eq!([ct.clone(), tag.to_vec()].concat(), hex_decode("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691").unwrap());
+        assert_eq!(cipher.decrypt(&n, &aad, &ct, &tag).unwrap(), pt);
     }
     #[test]
     fn aead_roundtrip() {

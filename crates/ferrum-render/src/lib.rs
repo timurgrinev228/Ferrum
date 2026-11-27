@@ -613,6 +613,49 @@ impl Raster {
         }
     }
 
+    pub fn grayscale_region(&mut self, x: i32, y: i32, w: i32, h: i32, amount: f32) {
+        let k = amount.clamp(0.0, 1.0);
+        for yy in y.max(0)..(y + h).min(self.height as i32) {
+            for xx in x.max(0)..(x + w).min(self.width as i32) {
+                let i = (yy as usize * self.width + xx as usize) * 4;
+                let lum = (self.pixels[i] as f32 * 0.299
+                    + self.pixels[i + 1] as f32 * 0.587
+                    + self.pixels[i + 2] as f32 * 0.114).round() as u8;
+                for ch in 0..3 {
+                    self.pixels[i + ch] = (self.pixels[i + ch] as f32 * (1.0 - k) + lum as f32 * k).round() as u8;
+                }
+            }
+        }
+    }
+
+    pub fn blur_region(&mut self, x: i32, y: i32, w: i32, h: i32, radius: f32) {
+        let passes = radius.round().clamp(1.0, 4.0) as usize;
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        for _ in 0..passes {
+            let snapshot = self.pixels.clone();
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let mut sum = [0u32; 4];
+                    let mut count = 0u32;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let sx = (xx + dx).clamp(0, self.width as i32 - 1);
+                            let sy = (yy + dy).clamp(0, self.height as i32 - 1);
+                            let i = (sy as usize * self.width + sx as usize) * 4;
+                            for ch in 0..4 { sum[ch] += snapshot[i + ch] as u32; }
+                            count += 1;
+                        }
+                    }
+                    let i = (yy as usize * self.width + xx as usize) * 4;
+                    for ch in 0..4 { self.pixels[i + ch] = (sum[ch] / count) as u8; }
+                }
+            }
+        }
+    }
+
     /// Draw a text run. `x, y` is the top-left of the line box; glyphs are
     /// placed relative to the font baseline derived from it.
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: u32, size: f32, bold: bool) {
@@ -715,6 +758,22 @@ mod tests {
 
     fn ink(ch: char, size: f32, bold: bool) -> usize {
         coverage(ch, size, bold).iter().filter(|&&v| v > 0).count()
+    }
+
+    #[test]
+    fn grayscale_and_blur_regions() {
+        let mut r = Raster::new(8, 8, 0xffffffff);
+        r.rect(2, 2, 4, 4, 0xffff0000);
+        r.grayscale_region(0, 0, 8, 8, 1.0);
+        let p = r.pixels[3 * 4 * 8 + 3 * 4..3 * 4 * 8 + 3 * 4 + 3].to_vec();
+        assert_eq!(p[0], p[1], "grayscale must neutralise colour: {:?}", p);
+        assert_eq!(p[1], p[2]);
+
+        let mut b = Raster::new(8, 8, 0xffffffff);
+        b.rect(3, 3, 2, 2, 0xff000000);
+        b.blur_region(0, 0, 8, 8, 2.0);
+        assert!(b.pixels[(3 * 8 + 2) * 4] > 0 && b.pixels[(3 * 8 + 2) * 4] < 255,
+            "blur should soften the edge: {}", b.pixels[(3 * 8 + 2) * 4]);
     }
 
     #[test]

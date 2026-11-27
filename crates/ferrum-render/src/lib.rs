@@ -33,6 +33,8 @@ struct FontSet {
     regular: Option<Font>,
     bold: Option<Font>,
     fallbacks: Vec<Font>,
+    cjk_paths: Vec<PathBuf>,
+    cjk_loaded: bool,
 }
 
 impl FontSet {
@@ -55,7 +57,24 @@ impl FontSet {
         ] {
             if let Some(font) = load_font(&font_names(&[name])) { fallbacks.push(font); }
         }
-        Self { regular, bold, fallbacks }
+        // CJK faces are 19MB collections: remember where they are, but only
+        // parse one when a character actually needs it.
+        let cjk_paths = font_names(&["NotoSansCJK-Regular.ttc", "NotoSerifCJK-Regular.ttc"]);
+        Self { regular, bold, fallbacks, cjk_paths, cjk_loaded: false }
+    }
+
+    fn ensure_cjk(&mut self) {
+        if self.cjk_loaded { return; }
+        self.cjk_loaded = true;
+        for index in 0..8 {
+            let settings = FontSettings { collection_index: index, ..FontSettings::default() };
+            if let Some(font) = load_font_with(&self.cjk_paths, settings) {
+                if covers(&font, '语') || covers(&font, '中') {
+                    self.fallbacks.push(font);
+                    return;
+                }
+            }
+        }
     }
 
     fn has_ttf(&self) -> bool { self.regular.is_some() }
@@ -121,10 +140,14 @@ fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
 }
 
 fn load_font(paths: &[PathBuf]) -> Option<Font> {
+    load_font_with(paths, FontSettings::default())
+}
+
+fn load_font_with(paths: &[PathBuf], settings: FontSettings) -> Option<Font> {
     for path in paths {
         if !path.is_file() { continue; }
         if let Ok(data) = std::fs::read(path) {
-            if let Ok(font) = Font::from_bytes(data, FontSettings::default()) { return Some(font); }
+            if let Ok(font) = Font::from_bytes(data, settings) { return Some(font); }
         }
     }
     None
@@ -140,7 +163,13 @@ fn covers(font: &Font, ch: char) -> bool { font.chars().contains_key(&ch) }
 
 struct Resolved { slot: u8, advance: f32 }
 
-fn resolve(set: &FontSet, ch: char, px: f32, bold: bool) -> Resolved {
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3400..=0x9fff | 0xf900..=0xfaff | 0x3040..=0x30ff | 0xac00..=0xd7af
+        | 0x20000..=0x2fa1f)
+}
+
+fn resolve(set: &mut FontSet, ch: char, px: f32, bold: bool) -> Resolved {
     let primary = if bold && set.bold.as_ref().is_some_and(|f| covers(f, ch)) {
         1
     } else if set.regular.as_ref().is_some_and(|f| covers(f, ch)) {
@@ -152,6 +181,7 @@ fn resolve(set: &FontSet, ch: char, px: f32, bold: bool) -> Resolved {
         let advance = set.font(primary).map(|f| f.metrics(ch, px).advance_width).unwrap_or(px * 0.5);
         return Resolved { slot: primary, advance };
     }
+    if is_cjk(ch) { set.ensure_cjk(); }
     for (i, font) in set.fallbacks.iter().enumerate() {
         if covers(font, ch) {
             return Resolved { slot: (i + 2) as u8, advance: font.metrics(ch, px).advance_width };
@@ -278,6 +308,19 @@ pub fn measure_text(text: &str, size: f32, bold: bool) -> f32 {
 /// Ascent of the currently selected font at `size` (pixels above baseline).
 pub fn font_ascent(size: f32) -> f32 { shape_text("", size, false, false).ascent }
 
+/// Natural line height of the current font at `size` (ascent + descent + gap).
+pub fn font_line_height(size: f32) -> f32 {
+    let px = quantize(size);
+    FONTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let set = slot.get_or_insert_with(FontSet::load);
+        set.font(0)
+            .and_then(|f| f.horizontal_line_metrics(px))
+            .map(|m| m.new_line_size)
+            .unwrap_or(px * 1.25)
+    })
+}
+
 /// True when a TTF face with outlines was loaded from the system.
 pub fn has_ttf_font() -> bool {
     FONTS.with(|cell| {
@@ -302,7 +345,7 @@ impl Raster {
         let dst = &mut self.pixels[i..i + 4];
         let a = src[3] as u16;
         for j in 0..3 { dst[j] = ((src[j] as u16 * a + dst[j] as u16 * (255 - a)) / 255) as u8; }
-        dst[3] = ((a + dst[3] as u16 * (255 - a)) / 255) as u8;
+        dst[3] = ((a * 255 + dst[3] as u16 * (255 - a)) / 255) as u8;
     }
     pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
         for yy in y..y + h { for xx in x..x + w { self.set(xx, yy, color); } }
@@ -446,6 +489,7 @@ mod tests {
         let mut r = Raster::new(40, 20, 0xffffffff);
         r.rect(2, 2, 10, 10, 0xff112233);
         assert_eq!(r.pixels[(2 * 40 + 2) * 4..(2 * 40 + 2) * 4 + 3], [0x11, 0x22, 0x33]);
+        assert_eq!(r.pixels[(2 * 40 + 2) * 4 + 3], 255, "opaque rect must stay opaque");
         r.text(1, 1, "Hi", 0xff000000, 8.0, false);
         r.save_png("/tmp/ferrum-render-test.png").unwrap();
     }
@@ -489,6 +533,8 @@ mod tests {
         assert!(bold_w > 0.0 && (bold_w - w).abs() < w * 0.5);
         assert!(ink('⚡', 16.0, false) > 0, "symbol fallback missing for ⚡");
         assert!(ink('👁', 16.0, false) > 0, "symbol fallback missing for 👁");
+        assert!(ink('语', 16.0, false) > 0, "CJK fallback missing for 语");
+        assert!(ink('中', 16.0, false) > 0, "CJK fallback missing for 中");
     }
 
     #[test]

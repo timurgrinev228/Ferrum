@@ -271,6 +271,13 @@ pub struct FilterRequest {
 }
 
 #[derive(Clone, Debug)]
+pub struct ViewTransitionRequest {
+    pub node: NodeId,
+    pub name: String,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+}
+
+#[derive(Clone, Debug)]
 pub struct ImageSourceRequest {
     pub node: NodeId,
     pub x: f32, pub y: f32, pub width: f32, pub height: f32,
@@ -319,6 +326,7 @@ pub struct Layout {
     pub scrolls: Vec<ScrollRequest>,
     pub svg_paints: Vec<SvgPaintRequest>,
     pub image_sources: Vec<ImageSourceRequest>,
+    pub view_transitions: Vec<ViewTransitionRequest>,
     pub animations: Vec<AnimationRequest>,
     pub animation_states: Vec<AnimationState>,
     pub scroll_snaps: Vec<ScrollSnapRequest>,
@@ -386,6 +394,13 @@ fn css_variables(sheets: &[Stylesheet]) -> HashMap<String, String> {
                 if let Some(name) = k.strip_prefix("--") {
                     vars.insert(name.to_string(), v.trim().to_string());
                 }
+            }
+        }
+    }
+    for sheet in sheets {
+        for property in &sheet.properties {
+            if !property.initial.is_empty() {
+                vars.entry(property.name.clone()).or_insert_with(|| property.initial.clone());
             }
         }
     }
@@ -645,6 +660,7 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
             .collect(),
         keyframes: sheet.keyframes.clone(),
         layer_order: sheet.layer_order.clone(),
+        properties: sheet.properties.clone(),
     }).collect();
     let mut style = compute(dom, node, &matching, Some(parent));
     reset_if_inherited(&mut style.width, &parent.width, None);
@@ -1070,6 +1086,32 @@ fn parse_css_color(value: &str) -> Option<u32> {
         if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
             let expanded: String = hex.chars().flat_map(|c| [c, c]).collect();
             return parse_color(&format!("#{expanded}"));
+        }
+    }
+    if let Some(inner) = value.strip_prefix("color-mix(").and_then(|v| v.strip_suffix(')')) {
+        let comma = inner.find(',')?;
+        let parts: Vec<&str> = inner[comma + 1..].split(',').collect();
+        let mut mixed: Vec<(u32, f32)> = Vec::new();
+        for part in &parts {
+            let tokens: Vec<&str> = part.split_whitespace().collect();
+            if tokens.is_empty() { continue; }
+            let color = parse_css_color(tokens[0])?;
+            let weight = tokens.get(1)
+                .and_then(|v| v.trim_end_matches('%').parse::<f32>().ok())
+                .unwrap_or(50.0);
+            mixed.push((color, weight));
+        }
+        if mixed.len() >= 2 {
+            let total: f32 = mixed.iter().map(|(_, w)| w).sum();
+            let channels: Vec<[u8; 4]> = mixed.iter().map(|(c, _)| ferrum_render::rgba(*c)).collect();
+            let mut out = [0u8; 4];
+            for ch in 0..4 {
+                let value: f32 = mixed.iter().enumerate()
+                    .map(|(i, (_, w))| channels[i][ch] as f32 * w / total).sum();
+                out[ch] = value.round().clamp(0.0, 255.0) as u8;
+            }
+            return Some((out[3] as u32) << 24 | (out[0] as u32) << 16
+                | (out[1] as u32) << 8 | out[2] as u32);
         }
     }
     if let Some(inner) = value.strip_prefix("hsl(").and_then(|v| v.strip_suffix(')')) {
@@ -1704,21 +1746,39 @@ fn layout_table(
         }
     }
 
+    let fixed_layout = declared_string(dom, sheets, node, "table-layout").as_deref() == Some("fixed");
+    let table_w = width.max(1.0);
     let mut desired = vec![0.0f32; col_count];
     for placement in &placements {
-        let per_col = placement.declared.max(placement.intrinsic) / placement.col_span as f32;
+        let per_col = if fixed_layout {
+            match declared_len(dom, sheets, placement.node, "width", placement.style.font_size)
+                .or(placement.style.width) {
+                Some(w) => w / placement.col_span as f32,
+                None => 0.0,
+            }
+        } else {
+            placement.declared.max(placement.intrinsic) / placement.col_span as f32
+        };
         for c in placement.col..placement.col + placement.col_span {
             if c < col_count { desired[c] = desired[c].max(per_col); }
         }
     }
-    let table_w = width.max(1.0);
-    let total: f32 = desired.iter().fold(0.0, |acc, v| acc + v);
-    if total > table_w && total > 0.0 {
-        let scale = table_w / total;
-        for col in &mut desired { *col *= scale; }
-    } else if total < table_w {
-        let extra = (table_w - total) / col_count as f32;
-        for col in &mut desired { *col += extra; }
+    if fixed_layout {
+        let assigned: f32 = desired.iter().fold(0.0, |acc, v| acc + v);
+        let zeros = desired.iter().filter(|v| **v <= 0.0).count();
+        if zeros > 0 {
+            let each = (table_w - assigned).max(0.0) / zeros as f32;
+            for col in &mut desired { if *col <= 0.0 { *col = each; } }
+        }
+    } else {
+        let total: f32 = desired.iter().fold(0.0, |acc, v| acc + v);
+        if total > table_w && total > 0.0 {
+            let scale = table_w / total;
+            for col in &mut desired { *col *= scale; }
+        } else if total < table_w {
+            let extra = (table_w - total) / col_count as f32;
+            for col in &mut desired { *col += extra; }
+        }
     }
 
     let collapsed = declared_string(dom, sheets, node, "border-collapse").as_deref() == Some("collapse");
@@ -1926,6 +1986,40 @@ fn control_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &Computed
 
 /// Push a control box plus its value/placeholder text. Returns the box index
 /// and the range of runs created, so inline placement can shift them together.
+fn iframe_size(dom: &Dom, node: NodeId) -> (f32, f32) {
+    let w: f32 = dom.attr(node, "width").and_then(|v| v.parse().ok()).unwrap_or(300.0);
+    let h: f32 = dom.attr(node, "height").and_then(|v| v.parse().ok()).unwrap_or(150.0);
+    (w.max(1.0), h.max(1.0))
+}
+
+fn make_iframe_box(
+    l: &mut Layout, dom: &Dom, node: NodeId, style: &ComputedStyle, x: f32, y: f32, w: f32, h: f32,
+) -> usize {
+    let mut cs = style.clone();
+    if (cs.background >> 24) == 0 { cs.background = 0xfff8_f8f8; }
+    if cs.border_width.top <= 0.0 {
+        cs.border_width = Edge { top: 2.0, right: 2.0, bottom: 2.0, left: 2.0 };
+    }
+    if cs.border_color == 0 { cs.border_color = 0xff99_99aa; }
+    let idx = l.push_box(Box {
+        node: Some(node), x, y, width: w, height: h,
+        style: cs, children: Vec::new(), runs: Vec::new(), z_index: 0,
+    });
+    let text = "iframe";
+    let fs = 14.0;
+    let tw = measure_styled(text, fs, false);
+    let ri = l.runs.len();
+    l.runs.push(Run {
+        text: text.into(), x: x + (w - tw).max(0.0) * 0.5, y: y + (h - fs).max(0.0) * 0.5,
+        width: tw, height: fs,
+        style: ComputedStyle { color: 0xff88_8899, font_size: fs, ..ComputedStyle::default() },
+        node,
+    });
+    l.boxes[idx].runs.push(ri);
+    let _ = dom;
+    idx
+}
+
 fn push_decor(l: &mut Layout, bx: f32, by: f32, bw: f32, bh: f32, color: u32) {
     let mut ds = ComputedStyle::default();
     ds.display = Display::None;
@@ -2059,6 +2153,7 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
             .collect(),
         keyframes: sheet.keyframes.clone(),
         layer_order: sheet.layer_order.clone(),
+        properties: sheet.properties.clone(),
     }).collect();
     let mut l = Layout {
         boxes: Vec::new(), runs: Vec::new(), width: viewport_width,
@@ -2068,7 +2163,7 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         filters: Vec::new(), sticky: Vec::new(),
         clips: Vec::new(), masks: Vec::new(), blends: Vec::new(),
         scrolls: Vec::new(), svg_paints: Vec::new(), image_sources: Vec::new(),
-        animations: Vec::new(),
+        view_transitions: Vec::new(), animations: Vec::new(),
         animation_states: Vec::new(), scroll_snaps: Vec::new(),
         writing_modes: Vec::new(), svg_images: Vec::new(), svg_uses: Vec::new(),
         svg_gradients: Vec::new(), svg_fill_links: Vec::new(),
@@ -2808,6 +2903,14 @@ fn layout_children(
                     continue;
                 }
 
+                if tag == "iframe" {
+                    let (w, h) = iframe_size(dom, child);
+                    let idx = make_iframe_box(l, dom, child, &style, box_x, box_y, w, h);
+                    l.boxes[parent_idx].children.push(idx);
+                    y += h + style.margin.vertical();
+                    continue;
+                }
+
                 if tag == "svg" {
                     let w = style.width.or(declared_len(dom, sheets, child, "width", style.font_size))
                         .unwrap_or_else(|| svg_num(dom, child, "width", 300.0)).max(1.0);
@@ -3041,6 +3144,14 @@ fn layout_children(
                         l.writing_modes.push(WritingModeRequest {
                             node: child, x: box_x, y: box_y,
                             width: box_width, height: final_h, mode,
+                        });
+                    }
+                }
+                if let Some(name) = declared_string(dom, sheets, child, "view-transition-name") {
+                    if name != "none" {
+                        l.view_transitions.push(ViewTransitionRequest {
+                            node: child, name, x: box_x, y: box_y,
+                            width: box_width, height: final_h,
                         });
                     }
                 }
@@ -3366,6 +3477,18 @@ fn collect_inline(
                     box_idx: idx, style: style.clone(), width: w, height: h,
                     x: 0.0, y: 0.0, off_y: 0.0, boxes: box_start..l.boxes.len(), runs: run_start..l.runs.len(),
                     shapes: shape_start..l.svg_shapes.len(), texts: text_start..l.svg_texts.len(),
+                });
+                return;
+            }
+            if dom.tag(node) == Some("iframe") {
+                let run_start = l.runs.len();
+                let (w, h) = iframe_size(dom, node);
+                let idx = make_iframe_box(l, dom, node, &style, 0.0, 0.0, w, h);
+                items.push(InlineItem::Block {
+                    box_idx: idx, style: style.clone(), width: w, height: h,
+                    x: 0.0, y: 0.0, off_y: 0.0,
+                    boxes: idx + 1..l.boxes.len(), runs: run_start..l.runs.len(),
+                    shapes: 0..0, texts: 0..0,
                 });
                 return;
             }
@@ -4402,6 +4525,66 @@ mod tests {
         assert!(a.start.iter().any(|(k, v)| k == "opacity" && v == "0"));
         assert!(a.end.iter().any(|(k, v)| k == "opacity" && v == "1"));
         assert!(!a.is_transition);
+    }
+
+    #[test]
+    fn registered_property_initial_value_resolves() {
+        let sheets = vec![ferrum_css::parse(
+            "@property --brand{syntax:'<color>';inherits:false;initial-value:#ff0000}\
+             div{color:var(--brand)}",
+        )];
+        let dom = ferrum_html::parse("<html><body><div>x</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        assert_eq!(l.runs[0].style.color, 0xffff_0000);
+    }
+
+    #[test]
+    fn color_mix_and_display_p3_do_not_break() {
+        let sheets = vec![ferrum_css::parse(
+            ".a{color:color-mix(in srgb,#ff0000 50%,#0000ff 50%)}\
+             .b{color:color(display-p3 1 0 0)}",
+        )];
+        let dom = ferrum_html::parse("<html><body><div class='a'>a</div><div class='b'>b</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        let color = l.runs.iter().find(|r| r.text == "a").unwrap().style.color;
+        let rgb = ferrum_render::rgba(color);
+        assert!(rgb[0] > 100 && rgb[2] > 100 && rgb[1] < 50, "colour mix: {:?}", rgb);
+        assert!(l.runs.iter().any(|r| r.text == "b"));
+    }
+
+    #[test]
+    fn view_transition_records() {
+        let sheets = vec![ferrum_css::parse(".hero{view-transition-name:hero}")];
+        let dom = ferrum_html::parse("<html><body><div class='hero'>x</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        assert_eq!(l.view_transitions.len(), 1);
+        assert_eq!(l.view_transitions[0].name, "hero");
+        assert!(l.view_transitions[0].width > 0.0);
+    }
+
+    #[test]
+    fn table_layout_fixed_uses_equal_columns() {
+        let sheets = vec![ferrum_css::parse("table{table-layout:fixed;width:300px}")];
+        let dom = ferrum_html::parse(
+            "<html><body><table><tr><td style='width:100px'>короткий</td><td>очень длинная ячейка с текстом</td></tr></table></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let cells: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("td"))).collect();
+        assert_eq!(cells.len(), 2);
+        assert!((cells[0].width - 100.0).abs() < 2.0);
+        assert!((cells[1].width - 200.0).abs() < 2.0, "fixed table should ignore intrinsic width: {:?}", cells.iter().map(|c| c.width).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn iframe_placeholder_is_rendered() {
+        let dom = ferrum_html::parse(
+            "<html><body><iframe width='200' height='100' src='page.html'></iframe></body></html>",
+        );
+        let l = layout(&dom, &[], 400.0);
+        let frame = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.tag(n) == Some("iframe"))).unwrap();
+        assert_eq!((frame.width, frame.height), (200.0, 100.0));
+        assert!(l.runs.iter().any(|r| r.text == "iframe"));
     }
 
     #[test]

@@ -54,14 +54,11 @@ struct Page {
     url: Url,
     title: String,
     dom: ferrum_html::Dom,
-    scripts: Vec<(String, String)>,
-    sheets: Vec<Stylesheet>,
     layout: Layout,
     images: HashMap<usize, Image>,
     bg_images: HashMap<usize, Image>,
     svg_images: HashMap<usize, Image>,
     logs: Vec<String>,
-    html: String,
 }
 
 const HOME_HTML: &str = "<html><head><title>Ferrum</title><style>
@@ -81,8 +78,8 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     let layout = layout(&dom, &[], width);
     Page {
         url: Url::parse(url).unwrap_or_else(|_| Url::parse("about:blank").unwrap()),
-        title, dom, scripts: Vec::new(), sheets: Vec::new(), layout,
-        images: HashMap::new(), bg_images: HashMap::new(), svg_images: HashMap::new(), logs: Vec::new(), html: html.to_string(),
+        title, dom, layout,
+        images: HashMap::new(), bg_images: HashMap::new(), svg_images: HashMap::new(), logs: Vec::new(),
     }
 }
 
@@ -226,8 +223,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     }
     let title = if interp.title.is_empty() { interp.dom.title() } else { interp.title.clone() };
     Ok(Page {
-        url: base, title, dom: interp.dom, scripts, sheets, layout, images, bg_images, svg_images,
-        logs: interp.logs, html,
+        url: base, title, dom: interp.dom, layout, images, bg_images, svg_images, logs: interp.logs,
     })
 }
 

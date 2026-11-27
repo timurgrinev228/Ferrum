@@ -7,6 +7,15 @@ pub struct Stylesheet {
     pub rules: Vec<Rule>,
     pub keyframes: Vec<Keyframes>,
     pub layer_order: Vec<String>,
+    pub properties: Vec<CustomProperty>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CustomProperty {
+    pub name: String,
+    pub syntax: String,
+    pub inherits: bool,
+    pub initial: String,
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +213,20 @@ fn parse_scope(
             parse_keyframes(name.trim(), body, sheet);
         } else if let Some(name) = head.strip_prefix("@-webkit-keyframes") {
             parse_keyframes(name.trim(), body, sheet);
+        } else if let Some(name) = head.strip_prefix("@property") {
+            let decls = parse_declarations(body);
+            let find = |key: &str| -> String {
+                decls.iter().rev().find(|(k, _)| k == key)
+                    .map(|(_, v)| v.trim().trim_matches('"').to_string()).unwrap_or_default()
+            };
+            let name = name.trim().trim_start_matches("--").to_string();
+            if !name.is_empty() {
+                sheet.properties.push(CustomProperty {
+                    name, syntax: find("syntax"),
+                    inherits: find("inherits") != "false",
+                    initial: find("initial-value"),
+                });
+            }
         } else if let Some(condition) = head.strip_prefix("@supports") {
             if supports_ok(condition.trim()) {
                 parse_scope(body, media.clone(), container.clone(), Some(condition.trim().to_string()), layer.clone(), sheet);
@@ -670,6 +693,16 @@ pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registered_property_is_collected() {
+        let sheet = parse("@property --brand{syntax:'<color>';inherits:false;initial-value:#ff0000}");
+        assert_eq!(sheet.properties.len(), 1);
+        assert_eq!(sheet.properties[0].name, "brand");
+        assert_eq!(sheet.properties[0].initial, "#ff0000");
+        assert!(!sheet.properties[0].inherits);
+        assert!(sheet.rules.is_empty());
+    }
+
     #[test]
     fn supports_and_layers_and_important() {
         let sheets = vec![parse(

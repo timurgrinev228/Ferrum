@@ -182,7 +182,7 @@ impl Client {
                     Err(e) => last_err = Some(e),
                 }
             }
-            let mut s = connected.ok_or_else(|| {
+            let s = connected.ok_or_else(|| {
                 last_err.map(HttpError::Io).unwrap_or_else(|| HttpError::Parse("no address".into()))
             })?;
             s.set_read_timeout(Some(Duration::from_secs(6)))?;
@@ -208,7 +208,7 @@ impl Client {
         stream.write_all(head.as_bytes())?;
         stream.write_all(&req.body)?;
 
-        let mut raw = read_response(&mut stream)?;
+        let raw = read_response(&mut stream)?;
         let response = parse_response(raw, url.clone())?;
         self.store_cookies(&response);
         Ok(response)

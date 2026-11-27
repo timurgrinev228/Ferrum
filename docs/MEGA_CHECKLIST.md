@@ -2,6 +2,15 @@
 
 Цель: самописный стек, 500 000 DOM-нод без обрезки, HTTP/1.1 + HTTP/2 + HTTP/3, полный CSS и JS, минимальные CPU/RAM.
 
+Главный KPI paneer: **открытие страницы < 1s** (Chrome ~2.5s). Каждый слой должен укладываться в бюджет:
+- DNS+TCP+TLS: < 80ms (TLS 1.3 resumption/0-RTT, PSK);
+- HTTP: < 120ms (h2/h3 multiplexing, keep-alive, compress);
+- HTML parse: < 80ms (streaming, arena);
+- CSS+layout: < 200ms (incremental, viewport culling, style cache);
+- JS: < 150ms (lazy compile, only visible scripts);
+- first paint: < 100ms (async images after first paint);
+- итого < 1s на example.com/Wikipedia portal.
+
 Принципы:
 - никаких `truncate(1200)` / `.take(4)` / HiddenDOM;
 -OM,

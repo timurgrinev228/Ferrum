@@ -43,7 +43,7 @@ impl Parser {
     fn statement(&mut self) -> PResult<Stmt> {
         if self.eat(";") { return Ok(Stmt::Empty); }
         if self.is("{") { return Ok(Stmt::Block(self.block()?)); }
-        if matches!(self.cur().kind, Kind::Str | Kind::Num | Kind::Template) {
+        if matches!(self.cur().kind, Kind::Str | Kind::Num | Kind::Template | Kind::Regex) {
             let e = self.expr(0)?; self.eat(";"); return Ok(Stmt::Expr(e));
         }
         match self.cur().text.as_str() {
@@ -364,6 +364,7 @@ impl Parser {
         match t.kind {
             Kind::Num => { self.pos += 1; Ok(Expr::Num(t.num)) }
             Kind::Str => { self.pos += 1; Ok(Expr::Str(t.text)) }
+            Kind::Regex => { self.pos += 1; Ok(Expr::RegexLit(t.text, t.flags.clone())) }
             Kind::Template => { self.pos += 1; parse_template(&t.text) }
             Kind::Ident => {
                 if t.text == "true" { self.pos += 1; return Ok(Expr::Bool(true)); }

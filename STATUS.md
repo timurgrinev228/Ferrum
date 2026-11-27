@@ -17,13 +17,15 @@ Timings are network-dependent; measured on this workstation.
 - HTTP/1.1 keep-alive pool, redirects, cookies, chunked, gzip/deflate.
 - Own TLS 1.3: X25519, AES-GCM / ChaCha20-Poly1305, RSA-PSS/PKCS#1, ECDSA P-256, X.509 with system roots.
 - HTML/DOM, CSS subset (selectors, cascade, flexbox, basic grid, variables, @media, animations, SVG subset), JS subset (classes/extends, closures, generators, destructuring, template literals, DOM events).
+- Own regex engine backing `RegExp` and string `match/search/replace/replaceAll/split` (flags `i g m s`, groups, backreferences, memoized backtracking).
+- Canvas 2D painting: paths, arcs, fills, styles and text render into the page at the element's position.
 - Own PNG/BMP/JPEG/GIF/WebP decoders and WAV PCM; MP3/OGG/video via ffmpeg. TTF via `fontdue`, Cyrillic included.
-- Headless screenshot, `--dump-dom`, `--dump-text`, GUI shell with tabs, address bar and history navigation.
+- Headless screenshot, `--dump-dom`, `--dump-text`, GUI shell with tabs, address bar, history, bookmarks and in-page find (Ctrl+F).
 
 ## Unsupported
 
-- HTTP/2, WebGL, canvas painting, full SVG, full CSS Grid and selector syntax.
-- JS modules; regex literals are lexed as opaque tokens, no regex engine.
+- HTTP/2, WebGL, canvas `drawImage`, full SVG, full CSS Grid and selector syntax.
+- JS modules; regex lookaround assertions.
 
 ## TLS fallback
 
@@ -35,4 +37,4 @@ CJK faces (~19 MB collections) are opt-in: `FERRUM_CJK=1`. Off by default; rare 
 
 ## Test state
 
-The working tree currently contains uncommitted edits from concurrent work and `cargo test --workspace` does not compile as-is. The release binary used for the numbers above was built before those edits.
+`cargo test --workspace` passes (520+ tests, warning-free build) and `bash scripts/smoke.sh` covers a local DOM/CSS/JS render plus an HTTPS leg.

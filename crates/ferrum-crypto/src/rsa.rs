@@ -11,6 +11,7 @@ use crate::sha256::{Sha256, sha256};
 use std::cmp::Ordering;
 
 const PUB_WINDOW: usize = 2;
+#[allow(dead_code)] // CRT windowed exponentiation (planned)
 const CRT_WINDOW: usize = 4;
 
 #[derive(Clone, Debug)]
@@ -62,6 +63,7 @@ impl RsaPrivateCrt {
     }
 
     /// Private exponentiation s^d mod n, used by the CRT consistency test.
+    #[allow(dead_code)] // CRT windowed exponentiation (planned)
     fn modpow_private(&self, s: &Big, n: &Big) -> Big {
         let mut mp = Montgomery::new(&self.p);
         let m1 = mp.pow(s, &self.dp, CRT_WINDOW);

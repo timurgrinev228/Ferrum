@@ -27,7 +27,7 @@ pub enum Value {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjKind {
     Plain, Array, Dom(NodeId), Style(NodeId), ClassList(NodeId),
-    Document, Window, Console, Math, Location, Event,
+    Document, Window, Console, Math, Location, Event, CanvasCtx(NodeId),
 }
 
 pub struct JsObject { pub kind: ObjKind, pub props: HashMap<String, Value> }
@@ -89,8 +89,18 @@ pub enum CanvasCommand {
     BeginPath,
     MoveTo(f64, f64),
     LineTo(f64, f64),
+    ClosePath,
+    Arc(f64, f64, f64, f64, f64, bool),
+    Fill,
     Stroke,
     FillText(String, f64, f64),
+    StrokeText(String, f64, f64),
+    SetFillStyle(u32),
+    SetStrokeStyle(u32),
+    SetLineWidth(f64),
+    SetFont(String),
+    Save,
+    Restore,
 }
 
 pub struct Interp {
@@ -101,7 +111,7 @@ pub struct Interp {
     pub capture_listeners: Vec<(NodeId, String, Value)>,
     pub frames: Vec<(u64, Value)>,
     pub next_frame_id: u64,
-    pub canvas_commands: Vec<CanvasCommand>,
+    pub canvas_commands: Vec<(NodeId, CanvasCommand)>,
     watchers: Vec<MutationWatcher>,
     mutation_records: Vec<MutationRecord>,
     next_watcher_id: u64,
@@ -183,6 +193,17 @@ impl Interp {
                 for (i, v) in a.iter().enumerate() { o.borrow_mut().props.insert(i.to_string(), v.clone()); }
                 o.borrow_mut().props.insert("length".into(), Value::Num(a.len() as f64));
                 Ok(Value::Object(o))
+            })));
+            g.define("RegExp", Value::Native(Rc::new(|_, a, _| {
+                let (src, mut fl) = match a.first() {
+                    Some(v) if regex_parts(v).is_some() => {
+                        let (s, f, _, _) = regex_parts(v).unwrap();
+                        (s, f)
+                    }
+                    _ => (a.first().map(to_string).unwrap_or_default(), String::new()),
+                };
+                if let Some(f) = a.get(1) { fl = to_string(f); }
+                Ok(regex_value(&src, &fl))
             })));
             g.define("setTimeout", Value::Native(Rc::new(|it, a, _| {
                 if let Some(Value::Func(f)) = a.first() {
@@ -944,7 +965,8 @@ impl Interp {
         for (_, f) in frames { let _ = self.call_value(&f, Value::Undefined, &[Value::Num(now)]); }
     }
 
-    pub fn take_canvas_commands(&mut self) -> Vec<CanvasCommand> {
+    /// Recorded drawing commands tagged with the canvas element they target.
+    pub fn take_canvas_commands(&mut self) -> Vec<(NodeId, CanvasCommand)> {
         std::mem::take(&mut self.canvas_commands)
     }
 
@@ -1346,6 +1368,7 @@ impl Interp {
         match expr {
             Expr::Num(v) => Ok(Value::Num(*v)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
+            Expr::RegexLit(p, f) => Ok(regex_value(p, f)),
             Expr::Bool(v) => Ok(Value::Bool(*v)),
             Expr::Null => Ok(Value::Null),
             Expr::This => Ok(this),
@@ -1718,7 +1741,7 @@ impl Interp {
                         if let Some(f) = math_prop(key) { return Some(Value::Native(f)); }
                     }
                     ObjKind::Location => return self.location_prop(key),
-                    ObjKind::Event => return b.props.get(key).cloned(),
+                    ObjKind::Event | ObjKind::CanvasCtx(_) => return b.props.get(key).cloned(),
                     ObjKind::Array => {
                         if key == "Symbol.iterator" {
                             let values: Vec<Value> = (0..to_num(b.props.get("length").unwrap_or(&Value::Num(0.0))) as usize)
@@ -1821,6 +1844,19 @@ impl Interp {
                         self.location = href.clone();
                         self.pending_navigation = Some(href);
                     }
+                }
+                ObjKind::CanvasCtx(id) => {
+                    if let Value::Object(o) = &v {
+                        o.borrow_mut().props.insert(key.into(), value.clone());
+                    }
+                    let cmd = match key {
+                        "fillStyle" => ferrum_css::parse_color(&to_string(&value)).map(CanvasCommand::SetFillStyle),
+                        "strokeStyle" => ferrum_css::parse_color(&to_string(&value)).map(CanvasCommand::SetStrokeStyle),
+                        "lineWidth" => Some(CanvasCommand::SetLineWidth(to_num(&value))),
+                        "font" => Some(CanvasCommand::SetFont(to_string(&value))),
+                        _ => None,
+                    };
+                    if let Some(cmd) = cmd { self.canvas_commands.push((id, cmd)); }
                 }
                 ObjKind::Plain => {
                     let proxy = {
@@ -2162,7 +2198,7 @@ impl Interp {
             "getContext" => Some(Value::Native(Rc::new(move |it, a, _| {
                 let context = a.first().map(to_string).unwrap_or_default();
                 if context != "2d" { return Ok(Value::Null); }
-                let c = JsObject::new(ObjKind::Plain);
+                let c = JsObject::new(ObjKind::CanvasCtx(id));
                 let push = |name: &str| {
                     let n = name.to_string();
                     Value::Native(Rc::new(move |it, a, _| {
@@ -2172,18 +2208,35 @@ impl Interp {
                             "clearRect" => CanvasCommand::ClearRect(num(0), num(1), num(2), num(3)),
                             "strokeRect" => CanvasCommand::StrokeRect(num(0), num(1), num(2), num(3)),
                             "beginPath" => CanvasCommand::BeginPath,
+                            "closePath" => CanvasCommand::ClosePath,
                             "moveTo" => CanvasCommand::MoveTo(num(0), num(1)),
                             "lineTo" => CanvasCommand::LineTo(num(0), num(1)),
+                            "arc" => CanvasCommand::Arc(num(0), num(1), num(2), num(3), num(4),
+                                a.get(5).map(|v| truthy(v)).unwrap_or(false)),
+                            "fill" => CanvasCommand::Fill,
                             "stroke" => CanvasCommand::Stroke,
                             "fillText" => CanvasCommand::FillText(a.first().map(to_string).unwrap_or_default(), num(1), num(2)),
+                            "strokeText" => CanvasCommand::StrokeText(a.first().map(to_string).unwrap_or_default(), num(1), num(2)),
+                            "save" => CanvasCommand::Save,
+                            "restore" => CanvasCommand::Restore,
                             _ => CanvasCommand::BeginPath,
                         };
-                        it.canvas_commands.push(cmd);
+                        it.canvas_commands.push((id, cmd));
                         Ok(Value::Undefined)
                     }))
                 };
-                for name in ["fillRect", "clearRect", "strokeRect", "beginPath", "moveTo", "lineTo", "stroke", "fillText"] {
+                for name in ["fillRect", "clearRect", "strokeRect", "beginPath", "closePath", "moveTo", "lineTo",
+                             "arc", "fill", "stroke", "fillText", "strokeText", "save", "restore"] {
                     c.borrow_mut().props.insert(name.into(), push(name));
+                }
+                // drawing state defaults
+                {
+                    let mut b = c.borrow_mut();
+                    b.props.insert("fillStyle".into(), Value::Str("#000000".into()));
+                    b.props.insert("strokeStyle".into(), Value::Str("#000000".into()));
+                    b.props.insert("lineWidth".into(), Value::Num(1.0));
+                    b.props.insert("globalAlpha".into(), Value::Num(1.0));
+                    b.props.insert("font".into(), Value::Str("10px sans-serif".into()));
                 }
                 c.borrow_mut().props.insert("canvas".into(), it.dom_value(id));
                 Ok(Value::Object(c))
@@ -2992,6 +3045,133 @@ fn array_of(vals: Vec<Value>) -> Rc<RefCell<JsObject>> {
     o.borrow_mut().props.insert("length".into(), Value::Num(vals.len() as f64));
     o
 }
+
+// ---------- RegExp ----------
+
+fn regex_value(pattern: &str, flags: &str) -> Value {
+    let o = JsObject::new(ObjKind::Plain);
+    {
+        let mut b = o.borrow_mut();
+        b.props.insert("source".into(), Value::Str(pattern.into()));
+        b.props.insert("flags".into(), Value::Str(flags.into()));
+        b.props.insert("global".into(), Value::Bool(flags.contains('g')));
+        b.props.insert("ignoreCase".into(), Value::Bool(flags.contains('i')));
+        b.props.insert("multiline".into(), Value::Bool(flags.contains('m')));
+        b.props.insert("lastIndex".into(), Value::Num(0.0));
+        b.props.insert("exec".into(), Value::Native(Rc::new(|_, a, this| regex_exec(a, &this))));
+        b.props.insert("test".into(), Value::Native(Rc::new(|_, a, this| {
+            Ok(Value::Bool(!matches!(regex_exec(a, &this)?, Value::Null)))
+        })));
+        b.props.insert("toString".into(), Value::Native(Rc::new(|_, _, this| {
+            let (src, fl, _, _) = regex_parts(&this).unwrap_or_default();
+            Ok(Value::Str(format!("/{src}/{fl}")))
+        })));
+    }
+    Value::Object(o)
+}
+
+// (source, flags, global, lastIndex) for a regex object value
+fn regex_parts(this: &Value) -> Option<(String, String, bool, f64)> {
+    if let Value::Object(o) = this {
+        let b = o.borrow();
+        if !b.props.contains_key("source") { return None; }
+        let src = to_string(b.props.get("source")?);
+        let fl = to_string(b.props.get("flags").unwrap_or(&Value::Str(String::new())));
+        let li = to_num(b.props.get("lastIndex").unwrap_or(&Value::Num(0.0)));
+        let g = fl.contains('g');
+        Some((src, fl, g, li))
+    } else { None }
+}
+
+fn compile_regex(src: &str, fl: &str) -> Option<crate::regex::Regex> {
+    crate::regex::Regex::new(src, fl).ok()
+}
+
+fn spans_to_chars(text: &str) -> Vec<char> { text.chars().collect() }
+
+// single match → JS array (full match, groups, index, input) or Null
+fn regex_exec(a: &[Value], this: &Value) -> Result<Value, Value> {
+    let (src, fl, global, li) = match regex_parts(this) { Some(x) => x, None => return Ok(Value::Null) };
+    let text = to_string(a.first().unwrap_or(&Value::Undefined));
+    let re = match compile_regex(&src, &fl) { Some(r) => r, None => return Ok(Value::Null) };
+    let chars = spans_to_chars(&text);
+    let start = if global { (li as usize).min(chars.len()) } else { 0 };
+    let out = match re.exec(&chars, start) {
+        Some(spans) => {
+            let vals: Vec<Value> = spans.iter()
+                .map(|s| s.map(|(a, b)| Value::Str(chars[a..b].iter().collect::<String>())).unwrap_or(Value::Undefined))
+                .collect();
+            let idx = spans[0].map(|(a, _)| a).unwrap_or(0);
+            let m = array_of(vals);
+            m.borrow_mut().props.insert("index".into(), Value::Num(idx as f64));
+            m.borrow_mut().props.insert("input".into(), Value::Str(text.clone()));
+            if global {
+                let end = spans[0].map(|(_, b)| b).unwrap_or(idx);
+                if let Value::Object(o) = this { o.borrow_mut().props.insert("lastIndex".into(), Value::Num(end as f64)); }
+            }
+            Value::Object(m)
+        }
+        None => {
+            if global {
+                if let Value::Object(o) = this { o.borrow_mut().props.insert("lastIndex".into(), Value::Num(0.0)); }
+            }
+            Value::Null
+        }
+    };
+    Ok(out)
+}
+
+// all matches: (start, end, group values) in char indices
+fn regex_all_matches(re: &crate::regex::Regex, chars: &[char]) -> Vec<(usize, usize, Vec<Option<String>>)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut guard = 0usize;
+    while pos <= chars.len() && guard < 100_000 {
+        guard += 1;
+        match re.exec(chars, pos) {
+            Some(spans) => {
+                let (s, e) = spans[0].unwrap_or((pos, pos));
+                let groups = spans[1..].iter()
+                    .map(|g| g.map(|(a, b)| chars[a..b].iter().collect::<String>()))
+                    .collect();
+                out.push((s, e, groups));
+                pos = if e > s { e } else { e + 1 };
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+// first arg as (source, flags) if it is a regex object
+fn regex_arg(a: &[Value]) -> Option<(String, String)> {
+    a.first().and_then(regex_parts).map(|(src, fl, _, _)| (src, fl))
+}
+
+// expand $& / $1-$9 / $$ in a replacement template
+fn expand_replacement(template: &str, full: &str, groups: &[Option<String>]) -> String {
+    let chars: Vec<char> = template.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                '$' => { out.push('$'); i += 2; continue; }
+                '&' => { out.push_str(full); i += 2; continue; }
+                c @ '1'..='9' => {
+                    let n = c as usize - '1' as usize;
+                    if let Some(Some(g)) = groups.get(n) { out.push_str(g); }
+                    i += 2; continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn json_parse(s: &str) -> Option<Value> {
     let mut p = JsonParser { s: s.as_bytes(), pos: 0 };
     let v = p.value()?;
@@ -3027,7 +3207,24 @@ fn string_prop(s: &str, key: &str) -> Option<Value> {
         "split" => Some(Value::Native(Rc::new(move |it, a, this| {
             let text = to_string(&this);
             let o = JsObject::new(ObjKind::Array);
-            let owned: Vec<String> = if let Some(Value::Func(_) | Value::Native(_)) = a.get(1) {
+            let owned: Vec<String> = if let Some((src, fl)) = regex_arg(a) {
+                let chars = spans_to_chars(&text);
+                match compile_regex(&src, &fl) {
+                    Some(re) => {
+                        let all = regex_all_matches(&re, &chars);
+                        let mut parts = Vec::new();
+                        let mut last = 0usize;
+                        for (ms, me, groups) in &all {
+                            parts.push(chars[last..*ms].iter().collect::<String>());
+                            for g in groups { parts.push(g.clone().unwrap_or_default()); }
+                            last = (*me).min(chars.len());
+                        }
+                        parts.push(chars[last..].iter().collect::<String>());
+                        parts
+                    }
+                    None => vec![text.clone()],
+                }
+            } else if let Some(Value::Func(_) | Value::Native(_)) = a.get(1) {
                 let sep = a.first().map(to_string).unwrap_or_default();
                 let callback = a.get(1).cloned().unwrap_or(Value::Undefined);
                 let segments: Vec<&str> = if sep.is_empty() { vec![&text] } else { text.split(&sep).collect() };
@@ -3078,6 +3275,9 @@ fn string_prop(s: &str, key: &str) -> Option<Value> {
         }))),
         "replace" => Some(Value::Native(Rc::new(move |it, a, this| {
             let text = to_string(&this);
+            if let Some((src, fl)) = regex_arg(a) {
+                return regex_replace(it, &text, &src, &fl, a.get(1));
+            }
             let from = a.first().map(to_string).unwrap_or_default();
             let to = if let Some(Value::Func(_) | Value::Native(_)) = a.get(1) {
                 let callback = a.get(1).cloned().unwrap_or(Value::Undefined);
@@ -3087,8 +3287,100 @@ fn string_prop(s: &str, key: &str) -> Option<Value> {
             } else { a.get(1).map(to_string).unwrap_or_default() };
             Ok(Value::Str(text.replacen(&from, &to, 1)))
         }))),
+        "replaceAll" => Some(Value::Native(Rc::new(move |it, a, this| {
+            let text = to_string(&this);
+            if let Some((src, mut fl)) = regex_arg(a) {
+                if !fl.contains('g') { fl.push('g'); }
+                return regex_replace(it, &text, &src, &fl, a.get(1));
+            }
+            let from = a.first().map(to_string).unwrap_or_default();
+            let offset = text.find(&from).unwrap_or(0);
+            let cb = a.get(1).unwrap().clone();
+            let to = match a.get(1) {
+                Some(Value::Func(_) | Value::Native(_)) => to_string(&it.call_value(&cb, Value::Undefined,
+                    &[Value::Str(from.clone()), Value::Num(offset as f64), Value::Str(text.clone())])?),
+                Some(t) => to_string(t),
+                None => String::new(),
+            };
+            Ok(Value::Str(text.replace(&from, &to)))
+        }))),
+        "match" => Some(Value::Native(Rc::new(move |_, a, this| {
+            let text = to_string(&this);
+            if let Some((src, fl)) = regex_arg(a) {
+                let re = match compile_regex(&src, &fl) { Some(r) => r, None => return Ok(Value::Null) };
+                let chars = spans_to_chars(&text);
+                if fl.contains('g') {
+                    let all = regex_all_matches(&re, &chars);
+                    if all.is_empty() { return Ok(Value::Null); }
+                    let vals = all.iter().map(|(s, e, _)| Value::Str(chars[*s..*e].iter().collect::<String>())).collect();
+                    Ok(Value::Object(array_of(vals)))
+                } else {
+                    match re.exec(&chars, 0) {
+                        Some(spans) => {
+                            let vals: Vec<Value> = spans.iter().map(|g| g.map(|(s, e)| Value::Str(chars[s..e].iter().collect::<String>())).unwrap_or(Value::Undefined)).collect();
+                            let idx = spans[0].map(|(s, _)| s).unwrap_or(0);
+                            let m = array_of(vals);
+                            m.borrow_mut().props.insert("index".into(), Value::Num(idx as f64));
+                            m.borrow_mut().props.insert("input".into(), Value::Str(text));
+                            Ok(Value::Object(m))
+                        }
+                        None => Ok(Value::Null),
+                    }
+                }
+            } else {
+                let needle = a.first().map(to_string).unwrap_or_default();
+                match text.find(&needle) {
+                    Some(i) => {
+                        let m = array_of(vec![Value::Str(needle)]);
+                        m.borrow_mut().props.insert("index".into(), Value::Num(i as f64));
+                        m.borrow_mut().props.insert("input".into(), Value::Str(text));
+                        Ok(Value::Object(m))
+                    }
+                    None => Ok(Value::Null),
+                }
+            }
+        }))),
+        "search" => Some(Value::Native(Rc::new(move |_, a, this| {
+            let text = to_string(&this);
+            if let Some((src, fl)) = regex_arg(a) {
+                let re = match compile_regex(&src, &fl) { Some(r) => r, None => return Ok(Value::Num(-1.0)) };
+                let chars = spans_to_chars(&text);
+                let at = re.exec(&chars, 0).and_then(|s| s[0].map(|(i, _)| i)).map(|i| i as f64).unwrap_or(-1.0);
+                Ok(Value::Num(at))
+            } else {
+                let needle = a.first().map(to_string).unwrap_or_default();
+                Ok(Value::Num(text.find(&needle).map(|i| i as f64).unwrap_or(-1.0)))
+            }
+        }))),
         _ => None,
     }
+}
+
+fn regex_replace(it: &mut Interp, text: &str, src: &str, flags: &str, replacement: Option<&Value>) -> Result<Value, Value> {
+    let re = match compile_regex(src, flags) { Some(r) => r, None => return Ok(Value::Str(text.to_string())) };
+    let chars = spans_to_chars(text);
+    let all = regex_all_matches(&re, &chars);
+    let mut out = String::new();
+    let mut last = 0usize;
+    for (s, e, groups) in all {
+        out.extend(chars[last..s.min(chars.len())].iter());
+        let full: String = chars[s..e.min(chars.len())].iter().collect();
+        let rep = match replacement {
+            Some(v @ (Value::Func(_) | Value::Native(_))) => {
+                let mut cargs = vec![Value::Str(full.clone())];
+                for g in &groups { cargs.push(g.clone().map(Value::Str).unwrap_or(Value::Undefined)); }
+                cargs.push(Value::Num(s as f64));
+                cargs.push(Value::Str(text.to_string()));
+                to_string(&it.call_value(v, Value::Undefined, &cargs)?)
+            }
+            Some(t) => expand_replacement(&to_string(t), &full, &groups),
+            None => String::new(),
+        };
+        out.push_str(&rep);
+        last = e;
+    }
+    out.extend(chars[last.min(chars.len())..].iter());
+    Ok(Value::Str(out))
 }
 
 fn math_prop(key: &str) -> Option<NativeFn> {

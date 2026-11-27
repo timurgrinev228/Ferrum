@@ -21,6 +21,7 @@ impl Point {
     fn is_identity(&self) -> bool { self.x.is_zero() && self.y.is_zero() }
 }
 
+#[allow(dead_code)] // P-384 arithmetic kept for upcoming curves
 fn addm(a: &Big, b: &Big, m: &Big) -> Big {
     let s = Big::add(a, b);
     if s.cmp(m) != Ordering::Less { s.sub(m) } else { s }
@@ -290,12 +291,14 @@ fn limbs(v: &Big) -> F {
 }
 
 // Big-affine helpers retained for key parsing and the curve tests.
+#[allow(dead_code)] // P-384 arithmetic kept for upcoming curves
 fn point_add(p: &Point, q: &Point, m: &Big) -> Point {
     let mont = Mont::new();
     let _ = m;
     mont.affine(&mont.add_mixed(&MJ { x: mont.to_mont(&p.x), y: mont.to_mont(&p.y), z: mont.one },
                                &mont.point(q)))
 }
+#[allow(dead_code)] // P-384 arithmetic kept for upcoming curves
 fn point_mul(k: &Big, pt: &Point, m: &Big) -> Point {
     let mont = Mont::new();
     let _ = m;

@@ -50,6 +50,7 @@ fn block_words(k: &[u32; 8], counter: u32, n: &[u32; 3]) -> [u8; 64] {
     out
 }
 
+#[allow(dead_code)] // reserved: parallel ChaCha blocks
 fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     block_words(&key_words(key), counter, &nonce_words(nonce))
 }

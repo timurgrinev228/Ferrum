@@ -46,8 +46,9 @@
 | `async`/`await` | ~ | парсится, выполняется синхронно как Promise (реальный event loop отсутствует) |
 | Встроенные | + | console, Math, JSON, Object, Array, String, Number, Boolean, Map/Set/WeakMap/WeakSet, Symbol, Intl.NumberFormat, Reflect, Proxy, Promise, setTimeout/setInterval, queueMicrotask, rAF/cancelAF, URL/URLSearchParams, TextEncoder/Decoder, Blob, Event/EventTarget, AbortController, fetch |
 | DOM bindings | + | window/document/location/navigator, localStorage/sessionStorage, querySelector(All), обход/мутация, style/classList/dataset, события, observers |
-| Canvas 2D | ~ | `getContext('2d')` и все команды (`fillRect`, `strokeRect`, `beginPath`, `moveTo`, `lineTo`, `stroke`, `fillText`) записываются в `canvas_commands`, но в растеризатор не попадают |
-| Нет | — | модули `import/export`, настоящий `RegExp` (литерал лексится как строка), `Date`, полная цепочка прототипов |
+| Canvas 2D | + | `getContext('2d')`: `fillRect`, `strokeRect`, `clearRect`, `beginPath/closePath/moveTo/lineTo`, `arc`, `fill`, `stroke`, `fillText`, `strokeText`, `save/restore`, свойства `fillStyle`/`strokeStyle`/`lineWidth`/`font`; команды рисуются в поверхность и компонуются на позиции элемента |
+| RegExp | + | собственный движок (`crates/ferrum-js/src/regex.rs`): литералы и `new RegExp`, флаги `i g m s`, группы, backreference'ы, классы, ленивые/жадные квантификаторы, защита от катастрофического бэктрекинга; `exec/test/lastIndex`, строковые `match/search/replace/replaceAll/split` |
+| Нет | — | модули `import/export`, `Date`, lookaround- assertions в regex, полная цепочка прототипов |
 
 ## Медиа и рендер
 
@@ -62,4 +63,5 @@
 | Видео | ~ | ffmpeg вытаскивает до 8 кадров, fallback на `poster`; таймлайн/звук отсутствуют |
 | SVG | ~ | rect/circle/ellipse/line/polyline/polygon/path/text/image/use, градиенты, transform/filter/mask/pattern |
 | Растеризатор/шрифты | + | свой RGBA: прямоугольники, границы, alpha, скругления, тени; TTF через `fontdue`, кириллица, кэш глифов, метрики |
+| Поиск по странице | + | Ctrl+F открывает панель: счётчик совпадений `n/m`, Enter/Shift+Enter — вперёд/назад, Esc — закрыть; активное совпадение подсвечивается, страница прокручивается к нему |
 | Ограничение | — | ошибки JS не останавливают загрузку: рендерится то, что разобралось; DOM на страницах >1200 узлов обрезается |

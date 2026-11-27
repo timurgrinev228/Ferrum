@@ -4,6 +4,7 @@
 pub enum Expr {
     Num(f64),
     Str(String),
+    RegexLit(String, String),
     Bool(bool),
     Null,
     Ident(String),

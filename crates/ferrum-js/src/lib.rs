@@ -7,6 +7,7 @@ pub mod ast;
 pub mod interp;
 pub mod lexer;
 pub mod parser;
+pub mod regex;
 
 pub use ast::{Expr, Stmt};
 pub use interp::{Interp, Value, to_num, to_string, truthy};
@@ -73,7 +74,18 @@ mod tests {
     #[test]
     fn regex_literal_and_division() {
         assert_eq!(run("let r=/ab+c/i; console.log(10/2, 8/4);"), "log: 5 2");
-        assert_eq!(run("let re=/[a-z]+/gi; console.log(typeof re, 9/3);"), "log: string 3");
+        assert_eq!(run("let re=/[a-z]+/gi; console.log(typeof re, 9/3);"), "log: object 3");
+    }
+    #[test]
+    fn regex_engine_js_surface() {
+        assert_eq!(run("let m='hello world'.match(/w(orl)d/); console.log(m[0], m[1], m.index);"), "log: world orl 6");
+        assert_eq!(run("console.log(/o+/g.exec('foo')[0], /x/.test('abc'));"), "log: oo false");
+        assert_eq!(run("console.log('a1b22c'.replace(/\\d+/g, '#'));"), "log: a#b#c");
+        assert_eq!(run("console.log('a,b;c'.split(/[,;]/).join('-'));"), "log: a-b-c");
+        assert_eq!(run("console.log('Hello'.search(/ell/), 'aaa'.replace(/a/g, '$&$&'));"), "log: 1 aaaaaa");
+        assert_eq!(run("let re=/a(b)/g; let s=''; s+=re.exec('ab xab')[0]+' '; s+=re.lastIndex; console.log(s.trim());"), "log: ab 2");
+        assert_eq!(run("console.log('2024-11-27'.match(/(\\d+)-(\\d+)-(\\d+)/).slice(1).join('/'));"), "log: 2024/11/27");
+        assert_eq!(run("let r=new RegExp('\\\\d+', 'g'); console.log(r.source, r.flags, r.test('abc123'));"), "log: \\d+ g true");
     }
     #[test]
     fn object_methods() {
@@ -235,11 +247,14 @@ mod tests {
     #[test]
     fn canvas_commands_are_recorded() {
         let mut it = Interp::new(ferrum_html::parse("<html><body><canvas id='c'></canvas></body></html>"), Vec::new(), "http://localhost/".into());
-        it.run_scripts(&[("let ctx=document.getElementById('c').getContext('2d'); ctx.fillRect(1,2,3,4); ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(5,6); ctx.stroke(); ctx.fillText('hi',7,8);".into(), String::new())]).unwrap();
+        it.run_scripts(&[("let ctx=document.getElementById('c').getContext('2d'); ctx.fillStyle='#ff0000'; ctx.fillRect(1,2,3,4); ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(5,6); ctx.stroke(); ctx.beginPath(); ctx.arc(10,10,5,0,Math.PI*2); ctx.fill(); ctx.fillText('hi',7,8);".into(), String::new())]).unwrap();
         let commands = it.take_canvas_commands();
-        assert_eq!(commands.len(), 6);
-        assert!(matches!(commands[0], super::interp::CanvasCommand::FillRect(1.0, 2.0, 3.0, 4.0)));
-        assert!(matches!(commands.last(), Some(super::interp::CanvasCommand::FillText(t, 7.0, 8.0)) if t == "hi"));
+        assert_eq!(commands.len(), 10);
+        assert!(matches!(commands[0].1, super::interp::CanvasCommand::SetFillStyle(_)));
+        assert!(matches!(commands[1].1, super::interp::CanvasCommand::FillRect(1.0, 2.0, 3.0, 4.0)));
+        assert!(matches!(commands[8].1, super::interp::CanvasCommand::Fill));
+        assert!(matches!(commands.last().map(|c| &c.1), Some(super::interp::CanvasCommand::FillText(t, 7.0, 8.0)) if t == "hi"));
+        assert!(commands.iter().all(|(node, _)| *node == it.dom.by_id("c").unwrap()));
     }
 
     #[test]

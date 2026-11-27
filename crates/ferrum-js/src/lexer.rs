@@ -1,13 +1,13 @@
 //! JavaScript lexer: identifiers, numbers, strings, templates and punctuators.
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Kind { Ident, Num, Str, Template, Punct, Eof }
+pub enum Kind { Ident, Num, Str, Template, Punct, Eof, Regex }
 
 #[derive(Clone, Debug)]
-pub struct Token { pub kind: Kind, pub text: String, pub num: f64 }
+pub struct Token { pub kind: Kind, pub text: String, pub num: f64, pub flags: String }
 
 impl Token {
-    fn new(kind: Kind, text: impl Into<String>) -> Self { Self { kind, text: text.into(), num: 0.0 } }
+    fn new(kind: Kind, text: impl Into<String>) -> Self { Self { kind, text: text.into(), num: 0.0, flags: String::new() } }
     pub fn is(&self, s: &str) -> bool { self.text == s }
 }
 
@@ -45,7 +45,7 @@ pub fn lex(src: &str) -> Vec<Token> {
                 while i < b.len() && b[i].is_ascii_hexdigit() { i += 1; }
                 let text = String::from_utf8_lossy(&b[start..i]).into_owned();
                 let num = u64::from_str_radix(&text[2..], 16).unwrap_or(0) as f64;
-                out.push(Token { kind: Kind::Num, text, num });
+                out.push(Token { kind: Kind::Num, text, num, flags: String::new() });
                 continue;
             }
             while i < b.len() && b[i].is_ascii_digit() { i += 1; }
@@ -57,7 +57,7 @@ pub fn lex(src: &str) -> Vec<Token> {
             }
             let text = String::from_utf8_lossy(&b[start..i]).into_owned();
             let num = text.parse().unwrap_or(0.0);
-            out.push(Token { kind: Kind::Num, text, num });
+            out.push(Token { kind: Kind::Num, text, num, flags: String::new() });
             continue;
         }
         if c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80 {
@@ -101,10 +101,10 @@ pub fn lex(src: &str) -> Vec<Token> {
             }
             if i < b.len() { i += 1; }
             let kind = if quote == b'`' { Kind::Template } else { Kind::Str };
-            out.push(Token { kind, text: s, num: 0.0 });
+            out.push(Token { kind, text: s, num: 0.0, flags: String::new() });
             continue;
         }
-        // Regex literal (JavaScript) — treated as an opaque string token.
+        // Regex literal (JavaScript) — pattern, flags and position preserved.
         if c == b'/' && regex_allowed(out.last()) {
             i += 1;
             let mut pattern = String::new();
@@ -125,8 +125,10 @@ pub fn lex(src: &str) -> Vec<Token> {
                 i += 1;
             }
             if closed {
+                let start = i;
                 while i < b.len() && b[i].is_ascii_alphabetic() { i += 1; }
-                out.push(Token { kind: Kind::Str, text: pattern, num: 0.0 });
+                let flags = String::from_utf8_lossy(&b[start..i]).into_owned();
+                out.push(Token { kind: Kind::Regex, text: pattern, num: 0.0, flags });
                 continue;
             }
         }

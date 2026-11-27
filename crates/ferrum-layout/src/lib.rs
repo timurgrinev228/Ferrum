@@ -3307,6 +3307,26 @@ fn layout_children(
                     continue;
                 }
 
+                if tag == "canvas" {
+                    // Atomic replaced element sized by width/height attributes
+                    // unless CSS overrides them.
+                    let attr = |name: &str, default: f32| -> f32 {
+                        dom.attr(child, name).and_then(|v| v.trim().parse::<f32>().ok())
+                            .unwrap_or(default).max(1.0)
+                    };
+                    let w = style.width.or(declared_len(dom, sheets, child, "width", style.font_size))
+                        .unwrap_or_else(|| attr("width", 300.0)).max(1.0);
+                    let h = style.height.or(declared_len(dom, sheets, child, "height", style.font_size))
+                        .unwrap_or_else(|| attr("height", 150.0)).max(1.0);
+                    let idx = l.push_box(Box {
+                        node: Some(child), x: box_x, y: box_y, width: w, height: h,
+                        style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
+                    });
+                    l.boxes[parent_idx].children.push(idx);
+                    y += h + style.margin.vertical();
+                    continue;
+                }
+
                 if tag == "svg" {
                     let w = style.width.or(declared_len(dom, sheets, child, "width", style.font_size))
                         .unwrap_or_else(|| svg_num(dom, child, "width", 300.0)).max(1.0);
@@ -3897,6 +3917,29 @@ fn collect_inline(
                     box_idx: idx, style: style.clone(), width: w, height: h,
                     x: 0.0, y: 0.0, off_y: 0.0, boxes: box_start..l.boxes.len(), runs: run_start..l.runs.len(),
                     shapes: shape_start..l.svg_shapes.len(), texts: text_start..l.svg_texts.len(),
+                });
+                return;
+            }
+            if dom.tag(node) == Some("canvas") {
+                // Atomic replaced element: width/height attributes with CSS override.
+                let attr = |name: &str, default: f32| -> f32 {
+                    dom.attr(node, name).and_then(|v| v.trim().parse::<f32>().ok())
+                        .unwrap_or(default).max(1.0)
+                };
+                let w = style.width.or(declared_len(dom, sheets, node, "width", style.font_size))
+                    .unwrap_or_else(|| attr("width", 300.0)).max(1.0);
+                let h = style.height.or(declared_len(dom, sheets, node, "height", style.font_size))
+                    .unwrap_or_else(|| attr("height", 150.0)).max(1.0);
+                let run_start = l.runs.len();
+                let idx = l.push_box(Box {
+                    node: Some(node), x: 0.0, y: 0.0, width: w, height: h,
+                    style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
+                });
+                let box_start = l.boxes.len();
+                items.push(InlineItem::Block {
+                    box_idx: idx, style: style.clone(), width: w, height: h,
+                    x: 0.0, y: 0.0, off_y: 0.0, boxes: box_start..l.boxes.len(), runs: run_start..l.runs.len(),
+                    shapes: 0..0, texts: 0..0,
                 });
                 return;
             }

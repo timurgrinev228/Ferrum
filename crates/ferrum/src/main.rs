@@ -73,6 +73,7 @@ struct Page {
     images: HashMap<usize, Image>,
     bg_images: HashMap<usize, Image>,
     svg_images: HashMap<usize, Image>,
+    canvas_surfaces: HashMap<usize, Image>,
     logs: Vec<String>,
 }
 
@@ -82,6 +83,24 @@ struct Tab {
     hist_idx: usize,
     scroll_y: f32,
     address: String,
+    find: Option<FindState>,
+}
+
+/// In-page find state (Ctrl+F): matched text-run indices and the active one.
+#[derive(Default)]
+struct FindState {
+    query: String,
+    matches: Vec<usize>,
+    current: usize,
+}
+
+/// Snapshot for chrome painting and content highlighting.
+struct FindView {
+    query: String,
+    current: usize,
+    total: usize,
+    /// Absolute-content-space rect of the active match run.
+    rect: Option<(f32, f32, f32, f32)>,
 }
 
 struct TabInfo {
@@ -103,6 +122,7 @@ struct ChromeView<'a> {
     home_search: Option<&'a str>,
     hover: (f32, f32),
     autoscroll: Option<(f32, f32, f32, f32)>,
+    find: Option<FindView>,
 }
 
 fn home_html(bookmarks: &[String]) -> String {
@@ -155,7 +175,8 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     Page {
         url: Url::parse(url).unwrap_or_else(|_| Url::parse("about:blank").unwrap()),
         title, dom, sheets, layout,
-        images: HashMap::new(), bg_images: HashMap::new(), svg_images: HashMap::new(), logs: Vec::new(),
+        images: HashMap::new(), bg_images: HashMap::new(), svg_images: HashMap::new(),
+        canvas_surfaces: HashMap::new(), logs: Vec::new(),
     }
 }
 
@@ -411,10 +432,144 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
             }
         }
     }
+    // Render every <canvas> that received drawing commands into a surface
+    // image; paint_into composites it at the element's layout position.
+    let mut canvas_surfaces = HashMap::new();
+    for (node, cmds) in group_canvas_commands(interp.take_canvas_commands()) {
+        let w = interp.dom.attr(node, "width").and_then(|v| v.parse::<usize>().ok()).unwrap_or(300).clamp(1, 4096);
+        let h = interp.dom.attr(node, "height").and_then(|v| v.parse::<usize>().ok()).unwrap_or(150).clamp(1, 4096);
+        canvas_surfaces.insert(node, paint_canvas(&cmds, w, h));
+    }
     let title = if interp.title.is_empty() { interp.dom.title() } else { interp.title.clone() };
     Ok(Page {
-        url: base, title, dom: interp.dom, sheets: interp.sheets, layout, images, bg_images, svg_images, logs: interp.logs,
+        url: base, title, dom: interp.dom, sheets: interp.sheets, layout, images, bg_images, svg_images,
+        canvas_surfaces, logs: interp.logs,
     })
+}
+
+#[cfg(test)]
+mod canvas_tests {
+    use ferrum_js::interp::CanvasCommand as CC;
+
+    #[test]
+    fn fill_rect_paints_pixels() {
+        let img = super::paint_canvas(&[CC::SetFillStyle(0xffff0000), CC::FillRect(0.0, 0.0, 4.0, 4.0)], 8, 8);
+        let get = |x: usize, y: usize| &img.data[(y * img.width + x) * 4..(y * img.width + x) * 4 + 4];
+        assert_eq!(get(1, 1), &[0xff, 0x00, 0x00, 0xff]); // RGBA bytes, red opaque
+        assert_eq!(get(6, 6), &[0, 0, 0, 0]); // untouched area stays transparent
+    }
+
+    #[test]
+    fn fill_polygon_and_clear() {
+        let img = super::paint_canvas(&[
+            CC::SetFillStyle(0xff00ff00),
+            CC::BeginPath, CC::MoveTo(2.0, 2.0), CC::LineTo(8.0, 2.0), CC::LineTo(5.0, 8.0), CC::Fill,
+            CC::ClearRect(0.0, 0.0, 10.0, 10.0),
+        ], 10, 10);
+        assert!(img.data.chunks_exact(4).all(|px| px == [0, 0, 0, 0]));
+    }
+}
+
+/// Group recorded canvas commands by target element.
+fn group_canvas_commands(cmds: Vec<(usize, ferrum_js::interp::CanvasCommand)>) -> HashMap<usize, Vec<ferrum_js::interp::CanvasCommand>> {
+    let mut out: HashMap<usize, Vec<ferrum_js::interp::CanvasCommand>> = HashMap::new();
+    for (node, cmd) in cmds { out.entry(node).or_default().push(cmd); }
+    out
+}
+
+/// Execute recorded 2D-context commands on a transparent surface.
+fn paint_canvas(cmds: &[ferrum_js::interp::CanvasCommand], w: usize, h: usize) -> Image {
+    use ferrum_js::interp::CanvasCommand as CC;
+    let mut r = Raster::new(w, h, 0);
+    let mut fill = 0xff000000u32;
+    let mut stroke = 0xff000000u32;
+    let mut line_width = 1.0f64;
+    let mut font_size = 10.0f32;
+    let mut state: Vec<(u32, u32, f64, f32)> = Vec::new();
+    let mut path: Vec<(f32, f32)> = Vec::new();
+    let mut stroke_path: Vec<Vec<(f32, f32)>> = Vec::new();
+    let arc_points = |cx: f64, cy: f64, rad: f64, start: f64, end: f64, ccw: bool| -> Vec<(f32, f32)> {
+        let rad = rad.max(0.0);
+        let mut sweep = end - start;
+        if ccw {
+            while sweep > 0.0 { sweep -= std::f64::consts::TAU; }
+            if end - start >= std::f64::consts::TAU { sweep = -std::f64::consts::TAU; }
+        } else {
+            while sweep < 0.0 { sweep += std::f64::consts::TAU; }
+            if sweep < std::f64::consts::TAU { } else { sweep = std::f64::consts::TAU; }
+        }
+        let steps = (((rad * sweep.abs()) as usize) / 2).clamp(8, 720);
+        let t0 = if ccw { start } else { start };
+        (0..=steps).map(|i| {
+            let t = t0 + sweep * (i as f64 / steps as f64);
+            ((cx + rad * t.cos()) as f32, (cy + rad * t.sin()) as f32)
+        }).collect()
+    };
+    for cmd in cmds {
+        match cmd {
+            CC::SetFillStyle(c) => fill = *c,
+            CC::SetStrokeStyle(c) => stroke = *c,
+            CC::SetLineWidth(v) => line_width = *v,
+            CC::SetFont(f) => {
+                font_size = f.split("px").next().and_then(|v| v.trim().parse().ok()).unwrap_or(10.0);
+            }
+            CC::Save => state.push((fill, stroke, line_width, font_size)),
+            CC::Restore => {
+                if let Some(v) = state.pop() { fill = v.0; stroke = v.1; line_width = v.2; font_size = v.3; }
+            }
+            CC::BeginPath => { path.clear(); stroke_path.clear(); stroke_path.push(Vec::new()); }
+            CC::MoveTo(x, y) => {
+                path.push((*x as f32, *y as f32));
+                stroke_path.push(vec![(*x as f32, *y as f32)]);
+            }
+            CC::LineTo(x, y) => {
+                path.push((*x as f32, *y as f32));
+                if let Some(last) = stroke_path.last_mut() { last.push((*x as f32, *y as f32)); }
+            }
+            CC::ClosePath => {
+                if let (Some(first), true) = (path.first().copied(), !path.is_empty()) { path.push(first); }
+                if let Some(last) = stroke_path.last_mut() {
+                    if let Some(first) = last.first().copied() { last.push(first); }
+                }
+            }
+            CC::Arc(cx, cy, rad, start, end, ccw) => {
+                let pts = arc_points(*cx, *cy, *rad, *start, *end, *ccw);
+                if let Some(first) = pts.first() {
+                    if path.is_empty() { path.push(*first); } else { path.push(*first); }
+                    if let Some(last) = stroke_path.last_mut() {
+                        if last.is_empty() { last.push(*first); } else { last.push(*first); }
+                    }
+                }
+                for p in pts.iter().skip(1) {
+                    path.push(*p);
+                    if let Some(sp) = stroke_path.last_mut() { sp.push(*p); }
+                }
+            }
+            CC::Fill => { if path.len() >= 3 { r.draw_polygon(&path, fill); } }
+            CC::Stroke => {
+                for seg in &stroke_path {
+                    for w in seg.windows(2) {
+                        r.draw_line(w[0].0 as i32, w[0].1 as i32, w[1].0 as i32, w[1].1 as i32, stroke, line_width.ceil().max(1.0) as i32);
+                    }
+                }
+            }
+            CC::FillRect(x, y, rw, rh) => r.rect(*x as i32, *y as i32, (*rw).max(0.0) as i32, (*rh).max(0.0) as i32, fill),
+            CC::StrokeRect(x, y, rw, rh) => r.border(*x as i32, *y as i32, (*rw).max(0.0) as i32, (*rh).max(0.0) as i32, stroke, line_width.ceil().max(1.0) as i32),
+            CC::ClearRect(x, y, rw, rh) => {
+                let (x, y, rw, rh) = (*x as i32, *y as i32, (*rw).max(0.0) as i32, (*rh).max(0.0) as i32);
+                for yy in y..y + rh {
+                    for xx in x..x + rw {
+                        if xx < 0 || yy < 0 || xx >= r.width as i32 || yy >= r.height as i32 { continue; }
+                        let i = ((yy as usize) * r.width + xx as usize) * 4;
+                        r.pixels[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    }
+                }
+            }
+            CC::FillText(text, x, y) => r.text(*x as i32, *y as i32, text, fill, font_size, false),
+            CC::StrokeText(text, x, y) => r.text(*x as i32, *y as i32, text, stroke, font_size, false),
+        }
+    }
+    Image { width: w, height: h, data: r.pixels }
 }
 
 fn ntp_search_rect(w: usize, top: i32) -> (i32, i32, i32, i32) {
@@ -601,7 +756,6 @@ fn draw_chrome(r: &mut Raster, v: &ChromeView) {
     r.icon_star(star_x, star_y, if bookmarked { C_ACCENT } else { C_MUTED }, bookmarked);
     // Profile and menu
     let profile_cx = w - 56;
-    let profile_y = nav_y;
     if inside(hov, profile_cx - 15, nav_y, 30, 30) {
         r.fill_circle_aa(profile_cx, nav_y + 15, 15.0, C_BORDER);
     }
@@ -653,16 +807,38 @@ fn draw_chrome(r: &mut Raster, v: &ChromeView) {
         r.line(ax as i32, ay as i32, cx as i32, cy as i32, C_ACCENT);
         r.icon_plus(ax as i32 - 8, ay as i32 - 8, C_TEXT);
     }
-}
 
+    // In-page find bar: overlay panel under the toolbar on the right.
+    if let Some(fv) = &v.find {
+        let bw = 300i32;
+        let bx = r.width as i32 - bw - 10;
+        let by = CHROME_H;
+        let bh = 34i32;
+        r.fill_rounded_rect(bx, by, bw, bh, 6.0, C_TOOLBAR);
+        r.border(bx, by, bw, bh, C_BORDER, 1);
+        let counter = if fv.total > 0 { format!("{}/{}", fv.current, fv.total) } else { "0/0".into() };
+        r.text(bx + 10, by + 9, "Find:", C_MUTED, 13.0, false);
+        let qw = r.text_width(&fv.query, 13.0);
+        let cx = bx + 56;
+        r.rect(cx - 4, by + 6, bw - 130, 22, C_OMNIBOX);
+        r.text(cx, by + 9, &fv.query, C_TEXT, 13.0, false);
+        r.rect(cx - 4 + qw as i32 + 2, by + 8, 1, 18, C_ACCENT);
+        let cw = r.text_width(&counter, 13.0);
+        r.text(bx + bw - 16 - cw, by + 9, &counter, if fv.total > 0 { C_ACCENT } else { C_MUTED }, 13.0, false);
+    }
+}
 fn render_page(page: &Page, width: usize, height: usize, browser: bool, scroll_y: f32, chrome: Option<&ChromeView>) -> Raster {
     let mut r = Raster::new(width, height, if page.url.scheme == "ferrum" { C_ACTIVE } else { 0xfff5f5f5 });
     paint_into(page, &mut r, browser, scroll_y, chrome);
     r
 }
 
+/// The layout box list is flat; find the box of a DOM node by id.
+fn find_box<'a>(boxes: &'a [LayoutBox], node: usize) -> Option<&'a LayoutBox> {
+    boxes.iter().find(|b| b.node == Some(node))
+}
+
 fn paint_into(page: &Page, r: &mut Raster, browser: bool, scroll_y: f32, chrome: Option<&ChromeView>) {
-    let width = r.width;
     let height = r.height;
     let base = if browser { CHROME_H as f32 } else { 0.0 } - scroll_y;
     let oy = base as i32;
@@ -730,6 +906,15 @@ fn paint_into(page: &Page, r: &mut Raster, browser: bool, scroll_y: f32, chrome:
             r.image_smooth(img.x as i32, sy as i32, data, img.width.max(1.0) as usize, img.height.max(1.0) as usize);
         }
     }
+    // <canvas> surfaces rendered by the JS interpreter, composited at the
+    // element's layout box position.
+    for (node, surface) in &page.canvas_surfaces {
+        if let Some(b) = find_box(&page.layout.boxes, *node) {
+            let sy = b.y + base;
+            if !visible(sy, b.height) { continue; }
+            r.image_smooth(b.x as i32, sy as i32, surface, (b.width.max(1.0) as usize).min(surface.width), (b.height.max(1.0) as usize).min(surface.height));
+        }
+    }
     for wm in &page.layout.writing_modes {
         if wm.mode.starts_with("vertical") {
             let sy = wm.y + base;
@@ -760,6 +945,13 @@ fn paint_into(page: &Page, r: &mut Raster, browser: bool, scroll_y: f32, chrome:
         if run.style.text_decoration == "underline" {
             let tw = r.text_width(&run.text, run.style.font_size);
             r.line(run.x as i32, sy as i32 + run.style.font_size as i32, run.x as i32 + tw as i32, sy as i32 + run.style.font_size as i32, c);
+        }
+    }
+    // Active find match highlight, then chrome on top.
+    if let Some(fv) = chrome.and_then(|c| c.find.as_ref()) {
+        if let Some((fx, fy, fw, fh)) = fv.rect {
+            let sy = fy + base;
+            r.rect(fx as i32 - 2, sy as i32 - 1, (fw + 4.0) as i32, (fh + 2.0) as i32, 0x88ffd54f);
         }
     }
     // Chrome is painted last so scrolled content never overlaps the toolbar.
@@ -821,7 +1013,7 @@ fn main() {
     if opts.insecure { client = client.insecure(); }
 
     match load_page(&mut client, &opts.url, (opts.width - 16) as f32, None, 0) {
-        Ok(mut page) => {
+        Ok(page) => {
             if opts.dump_dom { println!("{}", page.dom.serialize(page.dom.root)); }
             if opts.dump_text {
                 for run in &page.layout.runs {
@@ -835,7 +1027,7 @@ fn main() {
                     editing: false, selected: false, loading: false,
                     suggestions: &[], menu_open: false,
                     tabs: vec![TabInfo { title: page.title.clone(), hist_idx: 0, history_len: 1 }],
-                    active: 0, bookmarks: &[], home_search: None, hover: (-1.0, -1.0), autoscroll: None,
+                    active: 0, bookmarks: &[], home_search: None, hover: (-1.0, -1.0), autoscroll: None, find: None,
                 };
                 let raster = render_page(&page, opts.width, opts.height, !opts.headless, 0.0, Some(&chrome_view));
                 ferrum_render::release_transient_fonts();
@@ -854,7 +1046,7 @@ fn main() {
             }
             let tab = Tab {
                 page, history: vec![opts.url.clone()], hist_idx: 0,
-                scroll_y: 0.0, address: opts.url.clone(),
+                scroll_y: 0.0, address: opts.url.clone(), find: None,
             };
             run_gui(&mut client, &opts, tab);
         }
@@ -865,7 +1057,7 @@ fn main() {
             let page = builtin_page(&html, "ferrum://error", (opts.width - 16) as f32);
             let tab = Tab {
                 page, history: vec!["ferrum://error".into()], hist_idx: 0,
-                scroll_y: 0.0, address: "ferrum://error".into(),
+                scroll_y: 0.0, address: "ferrum://error".into(), find: None,
             };
             run_gui(&mut client, &opts, tab);
         }
@@ -1041,6 +1233,74 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
             self.dirty = true;
         }
 
+        // ---------- in-page find (Ctrl+F) ----------
+
+        fn open_find(&mut self) {
+            let query = self.tab().find.as_ref().map(|f| f.query.clone()).unwrap_or_default();
+            self.tab_mut().find = Some(FindState { query, matches: Vec::new(), current: 0 });
+            self.refresh_find(true);
+        }
+
+        fn close_find(&mut self) {
+            self.tab_mut().find = None;
+            self.dirty = true;
+        }
+
+        fn refresh_find(&mut self, scroll: bool) {
+            let query = self.tab().find.as_ref().map(|f| f.query.to_lowercase()).unwrap_or_default();
+            let matches: Vec<usize> = if query.is_empty() { Vec::new() } else {
+                self.tab().page.layout.runs.iter().enumerate()
+                    .filter(|(_, r)| r.text.to_lowercase().contains(&query))
+                    .map(|(i, _)| i).collect()
+            };
+            let (current, target) = {
+                let f = self.tab_mut().find.as_mut().unwrap();
+                f.matches = matches;
+                if f.current >= f.matches.len() { f.current = 0; }
+                (f.current, f.matches.get(f.current).copied())
+            };
+            if scroll {
+                if let Some(idx) = target {
+                    let run = &self.tab().page.layout.runs[idx];
+                    let top = run.y - CHROME_H as f32 - 8.0;
+                    self.tabs[self.active].scroll_y = top.max(0.0);
+                }
+            }
+            let _ = current;
+            self.dirty = true;
+        }
+
+        fn find_step(&mut self, back: bool) {
+            let total = self.tab().find.as_ref().map(|f| f.matches.len()).unwrap_or(0);
+            if total == 0 { return; }
+            let idx = {
+                let f = self.tab_mut().find.as_mut().unwrap();
+                f.current = if back {
+                    if f.current == 0 { total - 1 } else { f.current - 1 }
+                } else { (f.current + 1) % total };
+                f.matches[f.current]
+            };
+            let run = &self.tab().page.layout.runs[idx];
+            let top = run.y - CHROME_H as f32 - 8.0;
+            self.tabs[self.active].scroll_y = top.max(0.0);
+            self.dirty = true;
+        }
+
+        /// Build the chrome snapshot; rect is page-content absolute space.
+        fn find_view(&self) -> Option<FindView> {
+            let tab = self.tab();
+            let f = tab.find.as_ref()?;
+            let rect = f.matches.get(f.current).and_then(|&idx| {
+                tab.page.layout.runs.get(idx).map(|r| (r.x, r.y, r.width.max(4.0), r.height.max(r.style.font_size)))
+            });
+            Some(FindView {
+                query: f.query.clone(),
+                current: if f.matches.is_empty() { 0 } else { f.current + 1 },
+                total: f.matches.len(),
+                rect,
+            })
+        }
+
         fn toggle_bookmark(&mut self) {
             let url = self.address().to_string();
             if let Some(pos) = self.bookmarks.iter().position(|b| b == &url) {
@@ -1090,7 +1350,7 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
             };
             let _ = h;
             if self.cursor_icon != icon {
-                if let Some(win) = &self.window { win.set_cursor_icon(icon); }
+                if let Some(win) = &self.window { win.set_cursor(icon); }
                 self.cursor_icon = icon;
             }
         }
@@ -1336,6 +1596,9 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
                             Key::Character(c) if c.eq_ignore_ascii_case("r") => {
                                 let t = self.address().to_string(); self.navigate(t, false); return;
                             }
+                            Key::Character(c) if c.eq_ignore_ascii_case("f") => {
+                                self.open_find(); return;
+                            }
                             Key::Character(c) if c.eq_ignore_ascii_case("a") && self.focused_input.is_none() => {
                                 self.editing = true; self.selection = true; self.dirty = true; return;
                             }
@@ -1367,6 +1630,38 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
                     }
                     if matches!(logical_key, Key::Named(NamedKey::Escape)) && self.menu_open {
                         self.menu_open = false; self.dirty = true; return;
+                    }
+                    // find bar swallows input while it is open (except Ctrl-chords)
+                    if self.tab().find.is_some() && !self.mods.contains(ModifiersState::CONTROL) {
+                        match &logical_key {
+                            Key::Named(NamedKey::Escape) => { self.close_find(); return; }
+                            Key::Named(NamedKey::Enter) => { self.find_step(self.mods.contains(ModifiersState::SHIFT)); return; }
+                            Key::Character(c) if c == "\r" || c == "\n" => { self.find_step(self.mods.contains(ModifiersState::SHIFT)); return; }
+                            Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => {
+                                let f = self.tab_mut().find.as_mut().unwrap();
+                                f.query.pop();
+                                self.refresh_find(true);
+                                return;
+                            }
+                            _ => {}
+                        }
+                        if let Some(t) = text.as_ref() {
+                            if !t.is_empty() && !t.chars().any(|ch| ch.is_control()) {
+                                let f = self.tab_mut().find.as_mut().unwrap();
+                                f.query.push_str(t);
+                                self.refresh_find(true);
+                                return;
+                            }
+                        }
+                        // plain function keys still scroll while find is open
+                        match logical_key {
+                            Key::Named(NamedKey::ArrowDown) => { self.scroll_by(120.0); return; }
+                            Key::Named(NamedKey::ArrowUp) => { self.scroll_by(-120.0); return; }
+                            Key::Named(NamedKey::PageDown) => { self.scroll_by(420.0); return; }
+                            Key::Named(NamedKey::PageUp) => { self.scroll_by(-420.0); return; }
+                            _ => {}
+                        }
+                        return;
                     }
                     if let Some(t) = text.as_ref() {
                         if t.contains('\r') || t.contains('\n') {
@@ -1517,6 +1812,7 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
                 home_search: self.home_search_value(),
                 hover: self.cursor,
                 autoscroll: self.autoscroll,
+                find: self.find_view(),
             };
             let active_page = &self.tabs[self.active].page;
             if let (Some(win), Some(surface)) = (win.as_ref(), surface.as_mut()) {
@@ -1556,6 +1852,7 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
             scroll_y: 0.0,
             address: address.to_string(),
             page,
+            find: None,
         }
     }
 

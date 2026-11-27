@@ -39,7 +39,8 @@ GUI prefers native Wayland; `FERRUM_X11=1` forces the X11 backend.
 Environment: `FERRUM_NO_CURL=1` disables the HTTPS `curl` fallback;
 `FERRUM_X11=1` removes `WAYLAND_DISPLAY`. Default URL is `ferrum://home`;
 `about:blank` and `data:` image URIs are built in. GUI keys: Ctrl+L address,
-Ctrl+R reload, Alt+←/→ history.
+Ctrl+R reload, Alt+←/→ history, Ctrl+F in-page find (Enter/Shift+Enter steps
+matches, Esc closes), Ctrl+T/Ctrl+W tabs.
 
 ## Crates
 
@@ -72,11 +73,12 @@ Dependency flow: leaf crates (`url`, `compress`, `crypto`, `html`) → `tls`/`ht
 - CSS and layout cover a subset: flex and grid work partially, selectors skip
   advanced pseudo-classes; no full spec compliance, transforms/filters are not
   rendered.
-- JS is an interpreter: classes, generators, templates and spread are parsed,
-  but regex literals are not backed by `RegExp`, and there are no modules.
-  Canvas commands are recorded, not painted; no WebGL.
-- GUI is a minimal single-window shell: history, address bar and back/forward
-  keys are wired, but there are no real tabs or modern browser UI.
+- JS is an interpreter: classes, generators, templates and spread are parsed.
+  A built-in regex engine backs `RegExp` and string `match/search/replace/
+  split` (flags `i g m s`; no lookaround, no modules). Canvas 2D paths, arcs,
+  fills and text are painted into the page; no WebGL or `drawImage`.
+- GUI shell: tabs, address bar with autocomplete, history, bookmarks, dark
+  chrome and in-page find (Ctrl+F). No downloads panel or extensions.
 - Hard caps in the shell: DOM truncated at 1200 nodes, images over 2 MB skipped,
   bounded ffmpeg/WAV buffers and image dimensions.
 - Active development: individual crates may be temporarily uncompilable between

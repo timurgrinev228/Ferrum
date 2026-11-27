@@ -76,7 +76,7 @@ pub struct SvgShape {
     pub primitive: SvgPrimitive,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix {
     pub a: f32, pub b: f32, pub c: f32, pub d: f32, pub e: f32, pub f: f32,
 }
@@ -109,6 +109,114 @@ pub struct TransformRequest {
     pub origin_y: f32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnimatedValue {
+    Number(f32),
+    Color(u32),
+    Matrix(Matrix),
+    Text(String),
+}
+
+impl AnimatedValue {
+    pub fn as_number(&self) -> Option<f32> {
+        match self { Self::Number(v) => Some(*v), _ => None }
+    }
+    pub fn as_color(&self) -> Option<u32> {
+        match self { Self::Color(v) => Some(*v), _ => None }
+    }
+    pub fn as_matrix(&self) -> Option<Matrix> {
+        match self { Self::Matrix(v) => Some(*v), _ => None }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AnimationState {
+    pub node: NodeId,
+    pub name: String,
+    pub duration: f32,
+    pub elapsed: f32,
+    pub easing: String,
+    pub start: Vec<(String, String)>,
+    pub end: Vec<(String, String)>,
+}
+
+impl AnimationState {
+    pub fn progress(&self) -> f32 {
+        if self.duration <= 0.0 { 1.0 } else { (self.elapsed / self.duration).clamp(0.0, 1.0) }
+    }
+
+    pub fn value(&self, property: &str, progress: f32) -> Option<AnimatedValue> {
+        let raw = progress.clamp(0.0, 1.0);
+        let p = ease_value(raw, &self.easing);
+        let a = self.start.iter().rev().find(|(k, _)| k == property).map(|(_, v)| v.as_str())?;
+        let b = self.end.iter().rev().find(|(k, _)| k == property).map(|(_, v)| v.as_str())?;
+        interpolate_values(a, b, p)
+    }
+}
+
+fn ease_value(progress: f32, easing: &str) -> f32 {
+    match easing {
+        "ease-in" => progress * progress,
+        "ease-out" => 1.0 - (1.0 - progress) * (1.0 - progress),
+        "step-end" => if progress >= 1.0 { 1.0 } else { 0.0 },
+        "step-start" => if progress > 0.0 { 1.0 } else { 0.0 },
+        _ => progress * progress * (3.0 - 2.0 * progress), // ease / ease-in-out
+    }
+}
+
+fn interpolate_values(a: &str, b: &str, p: f32) -> Option<AnimatedValue> {
+    let clean = |v: &str| v.trim().trim_matches(';').to_string();
+    let (a, b) = (clean(a), clean(b));
+    if let (Ok(x), Ok(y)) = (a.parse::<f32>(), b.parse::<f32>()) {
+        return Some(AnimatedValue::Number(x + (y - x) * p));
+    }
+    if let (Some(x), Some(y)) = (parse_css_color(&a), parse_css_color(&b)) {
+        let ca = ferrum_render::rgba(x);
+        let cb = ferrum_render::rgba(y);
+        let ch = |i: usize| -> u8 { (ca[i] as f32 * (1.0 - p) + cb[i] as f32 * p).round() as u8 };
+        let color = (ch(3) as u32) << 24 | (ch(0) as u32) << 16 | (ch(1) as u32) << 8 | ch(2) as u32;
+        return Some(AnimatedValue::Color(color));
+    }
+    let (ma, mb) = (parse_transform(&a), parse_transform(&b));
+    if a.contains('(') && b.contains('(') && ma.a != 0.0 && mb.a != 0.0 {
+        let mix = |x: f32, y: f32| x + (y - x) * p;
+        return Some(AnimatedValue::Matrix(Matrix {
+            a: mix(ma.a, mb.a), b: mix(ma.b, mb.b), c: mix(ma.c, mb.c),
+            d: mix(ma.d, mb.d), e: mix(ma.e, mb.e), f: mix(ma.f, mb.f),
+        }));
+    }
+    Some(AnimatedValue::Text(if p < 0.5 { a } else { b }))
+}
+
+#[derive(Clone, Debug)]
+pub struct WritingModeRequest {
+    pub node: NodeId,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+    pub mode: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SvgImageRequest {
+    pub node: NodeId,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+    pub href: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SvgUseRequest {
+    pub node: NodeId,
+    pub target: Option<NodeId>,
+    pub x: f32, pub y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScrollSnapRequest {
+    pub node: NodeId,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+    pub snap_type: String,
+    pub align: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct AnimationRequest {
     pub node: NodeId,
@@ -117,6 +225,7 @@ pub struct AnimationRequest {
     pub start: Vec<(String, String)>,
     pub end: Vec<(String, String)>,
     pub is_transition: bool,
+    pub easing: String,
 }
 
 #[derive(Clone, Debug)]
@@ -159,7 +268,36 @@ pub struct Layout {
     pub clips: Vec<ClipRequest>,
     pub masks: Vec<MaskRequest>,
     pub animations: Vec<AnimationRequest>,
+    pub animation_states: Vec<AnimationState>,
+    pub scroll_snaps: Vec<ScrollSnapRequest>,
+    pub writing_modes: Vec<WritingModeRequest>,
+    pub svg_images: Vec<SvgImageRequest>,
+    pub svg_uses: Vec<SvgUseRequest>,
     pub counter_values: HashMap<NodeId, HashMap<String, i32>>,
+}
+
+impl Layout {
+    /// Advance all animation/transition states and return their current values.
+    /// The host can apply these to boxes/runs; layout itself stays static.
+    pub fn advance_animations(&mut self, elapsed_seconds: f32) -> Vec<(NodeId, String, AnimatedValue)> {
+        let mut values = Vec::new();
+        for i in 0..self.animation_states.len() {
+            let mut state = self.animation_states[i].clone();
+            state.elapsed += elapsed_seconds.max(0.0);
+            self.animation_states[i] = state.clone();
+            let progress = state.progress();
+            let mut properties: Vec<String> = state.start.iter().map(|(k, _)| k.clone()).collect();
+            for (k, _) in &state.end {
+                if !properties.contains(k) { properties.push(k.clone()); }
+            }
+            for property in properties {
+                if let Some(value) = state.value(&property, progress) {
+                    values.push((state.node, property, value));
+                }
+            }
+        }
+        values
+    }
 }
 
 /// Width of a text run in pixels. Uses the same font metrics as the rasteriser.
@@ -817,6 +955,13 @@ fn svg_attr<'a>(dom: &'a Dom, node: NodeId, name: &str) -> Option<&'a str> {
     }
 }
 
+fn node_by_id(dom: &Dom, id: &str) -> Option<NodeId> {
+    dom.nodes.iter().enumerate().find(|(_, node)| match &node.kind {
+        ferrum_html::NodeKind::Element { attrs, .. } => attrs.iter().any(|a| a.0 == "id" && a.1 == id),
+        _ => false,
+    }).map(|(i, _)| i)
+}
+
 fn svg_num(dom: &Dom, node: NodeId, name: &str, default: f32) -> f32 {
     svg_attr(dom, node, name).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -892,6 +1037,40 @@ fn collect_svg_nodes(l: &mut Layout, dom: &Dom, node: NodeId, ctx: &SvgCtx) {
     let scale_y = ctx.scale_y * ctx.mul;
     for child in dom.nodes[node].children.clone() {
         let ferrum_html::NodeKind::Element { tag, .. } = &dom.nodes[child].kind else { continue };
+        if tag == "image" {
+            let href = svg_attr(dom, child, "href")
+                .or_else(|| svg_attr(dom, child, "xlink:href"))
+                .unwrap_or("").to_string();
+            let sx = svg_num(dom, child, "x", 0.0);
+            let sy = svg_num(dom, child, "y", 0.0);
+            let sw = svg_num(dom, child, "width", 0.0);
+            let sh = svg_num(dom, child, "height", 0.0);
+            let (ax, ay) = map(sx, sy);
+            l.svg_images.push(SvgImageRequest {
+                node: child, x: ax, y: ay,
+                width: sw * ctx.scale_x * ctx.mul, height: sh * ctx.scale_y * ctx.mul,
+                href,
+            });
+            let mut style = ComputedStyle::default();
+            style.display = Display::None;
+            style.border_width = Edge { top: 1.0, right: 1.0, bottom: 1.0, left: 1.0 };
+            style.border_color = 0xff999999;
+            l.push_box(Box {
+                node: Some(child), x: ax, y: ay,
+                width: sw * ctx.scale_x * ctx.mul, height: sh * ctx.scale_y * ctx.mul,
+                style, children: Vec::new(), runs: Vec::new(), z_index: 0,
+            });
+            continue;
+        }
+        if tag == "use" {
+            let href = svg_attr(dom, child, "href")
+                .or_else(|| svg_attr(dom, child, "xlink:href"))
+                .unwrap_or("");
+            let target = href.strip_prefix('#').and_then(|id| node_by_id(dom, id));
+            let (ax, ay) = map(svg_num(dom, child, "x", 0.0), svg_num(dom, child, "y", 0.0));
+            l.svg_uses.push(SvgUseRequest { node: child, target, x: ax, y: ay });
+            continue;
+        }
         if tag == "g" {
             let m = parse_transform(svg_attr(dom, child, "transform").unwrap_or(""));
             let mut child_ctx = *ctx;
@@ -1595,6 +1774,8 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         transforms: Vec::new(),
         filters: Vec::new(), sticky: Vec::new(),
         clips: Vec::new(), masks: Vec::new(), animations: Vec::new(),
+        animation_states: Vec::new(), scroll_snaps: Vec::new(),
+        writing_modes: Vec::new(), svg_images: Vec::new(), svg_uses: Vec::new(),
         counter_values: HashMap::new(),
     };
     let root = dom.document_element().unwrap_or(dom.root);
@@ -1607,6 +1788,11 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
     let root_box_h = children_h + l.boxes[idx].style.padding.vertical() + l.boxes[idx].style.border_width.vertical();
     l.boxes[idx].height = root_box_h;
     l.height = root_box_h + 16.0;
+    l.animation_states = l.animations.iter().map(|a| AnimationState {
+        node: a.node, name: a.name.clone(), duration: a.duration,
+        elapsed: 0.0, easing: a.easing.clone(),
+        start: a.start.clone(), end: a.end.clone(),
+    }).collect();
     apply_transforms(&mut l, dom, &sheets);
     apply_clipping(&mut l, dom, &sheets);
     l.boxes.sort_by_key(|b| b.z_index);
@@ -2511,6 +2697,23 @@ fn layout_children(
                         });
                     }
                 }
+                if let Some(mode) = declared_string(dom, sheets, child, "writing-mode") {
+                    if mode.starts_with("vertical") {
+                        l.writing_modes.push(WritingModeRequest {
+                            node: child, x: box_x, y: box_y,
+                            width: box_width, height: final_h, mode,
+                        });
+                    }
+                }
+                let snap_type = declared_string(dom, sheets, child, "scroll-snap-type").unwrap_or_default();
+                let snap_align = declared_string(dom, sheets, child, "scroll-snap-align").unwrap_or_default();
+                if !snap_type.is_empty() || !snap_align.is_empty() {
+                    l.scroll_snaps.push(ScrollSnapRequest {
+                        node: child, x: box_x, y: box_y,
+                        width: box_width, height: final_h,
+                        snap_type, align: snap_align,
+                    });
+                }
                 if let Some(raw) = declared_string(dom, sheets, child, "animation") {
                     let mut tokens = raw.split_whitespace();
                     let name = tokens.next().unwrap_or("").to_string();
@@ -2523,8 +2726,10 @@ fn layout_children(
                         .map(|(_, decls)| decls.clone()).unwrap_or_default();
                     let end = frames.and_then(|k| k.steps.last())
                         .map(|(_, decls)| decls.clone()).unwrap_or_default();
+                    let easing = declared_string(dom, sheets, child, "animation-timing-function")
+                        .unwrap_or_else(|| "ease".into());
                     l.animations.push(AnimationRequest {
-                        node: child, name, duration, start, end, is_transition: false,
+                        node: child, name, duration, start, end, is_transition: false, easing,
                     });
                 }
                 if let Some(raw) = declared_string(dom, sheets, child, "transition") {
@@ -2532,9 +2737,12 @@ fn layout_children(
                     let duration = raw.split_whitespace()
                         .find_map(|t| t.strip_suffix('s').and_then(|v| v.parse::<f32>().ok()))
                         .unwrap_or(0.0);
+                    let easing = raw.split_whitespace()
+                        .find(|t| t.starts_with("ease") || t.starts_with("linear") || t.starts_with("step"))
+                        .unwrap_or("ease").to_string();
                     l.animations.push(AnimationRequest {
                         node: child, name: property, duration,
-                        start: Vec::new(), end: Vec::new(), is_transition: true,
+                        start: Vec::new(), end: Vec::new(), is_transition: true, easing,
                     });
                 }
                 if let Some(raw) = declared_string(dom, sheets, child, "filter") {
@@ -3714,6 +3922,91 @@ mod tests {
         assert!(a.start.iter().any(|(k, v)| k == "opacity" && v == "0"));
         assert!(a.end.iter().any(|(k, v)| k == "opacity" && v == "1"));
         assert!(!a.is_transition);
+    }
+
+    #[test]
+    fn scroll_snap_and_writing_mode_records() {
+        let sheets = vec![ferrum_css::parse(
+            ".snap{scroll-snap-type:y mandatory;scroll-snap-align:start}\
+             .vert{writing-mode:vertical-rl;width:80px;height:80px}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='snap'>прокрутка</div><div class='vert'>вертикаль</div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        assert_eq!(l.scroll_snaps.len(), 1);
+        assert_eq!(l.scroll_snaps[0].snap_type, "y mandatory");
+        assert_eq!(l.scroll_snaps[0].align, "start");
+        assert_eq!(l.writing_modes.len(), 1);
+        assert_eq!(l.writing_modes[0].mode, "vertical-rl");
+    }
+
+    #[test]
+    fn svg_image_and_use_records() {
+        let dom = ferrum_html::parse(
+            "<html><body><svg width='100' height='100' viewBox='0 0 100 100'>\
+             <rect id='box' x='0' y='0' width='20' height='20' fill='#f00'/>\
+             <image href='pic.png' x='30' y='10' width='20' height='15'/>\
+             <use href='#box' x='50' y='20'/></svg></body></html>",
+        );
+        let l = layout(&dom, &[], 300.0);
+        assert_eq!(l.svg_images.len(), 1);
+        assert_eq!(l.svg_images[0].href, "pic.png");
+        assert_eq!(l.svg_uses.len(), 1);
+        assert!(l.svg_uses[0].target.is_some());
+    }
+
+    #[test]
+    fn animation_values_interpolate_endpoints() {
+        let state = AnimationState {
+            node: 0, name: "fade".into(), duration: 2.0, elapsed: 0.0, easing: "linear".into(),
+            start: vec![
+                ("opacity".into(), "0".into()),
+                ("transform".into(), "translate(0px,0px)".into()),
+                ("color".into(), "#ff0000".into()),
+            ],
+            end: vec![
+                ("opacity".into(), "1".into()),
+                ("transform".into(), "translate(20px,10px)".into()),
+                ("color".into(), "#0000ff".into()),
+            ],
+        };
+        assert_eq!(state.value("opacity", 0.0).unwrap().as_number(), Some(0.0));
+        assert_eq!(state.value("opacity", 0.5).unwrap().as_number(), Some(0.5));
+        assert_eq!(state.value("opacity", 1.0).unwrap().as_number(), Some(1.0));
+        let m = state.value("transform", 0.5).unwrap().as_matrix().unwrap();
+        assert!((m.e - 10.0).abs() < 0.01 && (m.f - 5.0).abs() < 0.01);
+        let c = ferrum_render::rgba(state.value("color", 0.5).unwrap().as_color().unwrap());
+        assert!(c[0] > 110 && c[0] < 150 && c[2] > 110 && c[2] < 150, "colour lerp: {:?}", c);
+    }
+
+    #[test]
+    fn easing_modes_change_progress() {
+        let mut state = AnimationState {
+            node: 0, name: "x".into(), duration: 1.0, elapsed: 0.0, easing: "ease-in".into(),
+            start: vec![("opacity".into(), "0".into())],
+            end: vec![("opacity".into(), "1".into())],
+        };
+        assert!((state.value("opacity", 0.5).unwrap().as_number().unwrap() - 0.25).abs() < 0.01);
+        state.easing = "ease-out".into();
+        assert!((state.value("opacity", 0.5).unwrap().as_number().unwrap() - 0.75).abs() < 0.01);
+        state.easing = "ease".into();
+        assert!((state.value("opacity", 0.5).unwrap().as_number().unwrap() - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn advance_animations_updates_layout_state() {
+        let sheets = vec![ferrum_css::parse(
+            "@keyframes fade{from{opacity:0}to{opacity:1}}div{animation:fade 2s linear}",
+        )];
+        let dom = ferrum_html::parse("<html><body><div>x</div></body></html>");
+        let mut l = layout(&dom, &sheets, 300.0);
+        assert_eq!(l.animation_states.len(), 1);
+        let half = l.advance_animations(1.0);
+        assert!(half.iter().any(|(_, p, v)| p == "opacity"
+            && (v.as_number().unwrap() - 0.5).abs() < 0.01));
+        let full = l.advance_animations(1.0);
+        assert!(full.iter().any(|(_, p, v)| p == "opacity" && v.as_number() == Some(1.0)));
     }
 
     #[test]

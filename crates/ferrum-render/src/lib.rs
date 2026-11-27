@@ -428,6 +428,29 @@ impl Raster {
         }
     }
 
+    /// Render text rotated 90 degrees (writing-mode: vertical-rl/lr support).
+    pub fn text_vertical(
+        &mut self, x: i32, y: i32, text: &str, color: u32, size: f32, bold: bool, right_to_left: bool,
+    ) {
+        let w = self.text_width(text, size).max(1) as usize;
+        let h = (size * 1.3).ceil().max(1.0) as usize;
+        let mut tmp = Raster::new(w, h, 0);
+        tmp.text(0, 0, text, color, size, bold);
+        for row in 0..h {
+            for col in 0..w {
+                let i = (row * w + col) * 4;
+                if tmp.pixels[i + 3] == 0 { continue; }
+                let c = (tmp.pixels[i + 3] as u32) << 24 | (tmp.pixels[i] as u32) << 16
+                    | (tmp.pixels[i + 1] as u32) << 8 | tmp.pixels[i + 2] as u32;
+                if right_to_left {
+                    self.set(x + col as i32, y + (h - 1 - row) as i32, c);
+                } else {
+                    self.set(x + (w - 1 - col) as i32, y + row as i32, c);
+                }
+            }
+        }
+    }
+
     pub fn draw_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
         self.rect(x, y, w, h, color);
     }
@@ -861,6 +884,13 @@ mod tests {
 
     fn ink(ch: char, size: f32, bold: bool) -> usize {
         coverage(ch, size, bold).iter().filter(|&&v| v > 0).count()
+    }
+
+    #[test]
+    fn vertical_text_rotates() {
+        let mut r = Raster::new(100, 100, 0xffffffff);
+        r.text_vertical(20, 20, "ABC", 0xff000000, 20.0, false, true);
+        assert!(r.pixels.iter().any(|&v| v == 0), "vertical text should draw ink");
     }
 
     #[test]

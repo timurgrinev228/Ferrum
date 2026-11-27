@@ -714,9 +714,9 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         }
     }
 
-    // Use X11/XWayland when available: the compositor then gives the window
-    // keyboard focus normally, so typing into the address bar works.
-    if std::env::var("DISPLAY").is_ok() { unsafe { std::env::remove_var("WAYLAND_DISPLAY"); } }
+    // Native Wayland is preferred: lower latency and no XWayland round-trip.
+    // FERRUM_X11=1 is an escape hatch for compositors that do not focus new windows.
+    if std::env::var_os("FERRUM_X11").is_some() { unsafe { std::env::remove_var("WAYLAND_DISPLAY"); } }
     let event_loop = EventLoop::new().unwrap();
     let address = page.url.to_string();
     let history = vec![address.clone()];

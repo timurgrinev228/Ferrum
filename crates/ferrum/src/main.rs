@@ -62,7 +62,16 @@ struct Page {
     html: String,
 }
 
-const HOME_HTML: &str = "<html><head><title>Ferrum</title><style>body{font-size:16px}h1{font-size:28px}#box{width:600px;padding:12px}a{color:#0645ad}</style></head><body><div id='box'><h1>Ferrum</h1><p>A browser written from scratch in Rust.</p><p>Type a URL in the address bar and press Enter to navigate.</p><p>Try http://example.com or a local server.</p></div></body></html>";
+const HOME_HTML: &str = "<html><head><title>Ferrum</title><style>
+body{font-size:16px;background:#f5f6f8}h1{font-size:34px;color:#1b2430}
+#card{width:620px;background:#ffffff;padding:24px;border-radius:12px;box-shadow:0 2px 12px #c9ced6;border:1px solid #e2e6ec}
+a{color:#2a5db0;text-decoration:underline}
+.tag{display:inline-block;background:#e8f0fe;color:#244c8a;padding:2px 8px;border-radius:6px;font-size:12px}
+</style></head><body><div id='card'><h1>Ferrum</h1><p><span class='tag'>Rust</span> <span class='tag'>from scratch</span></p>
+<p>Браузер, написанный с нуля на Rust: свой TLS, HTML, CSS, JavaScript и рендер.</p>
+<p>Введите адрес в строке сверху и нажмите Enter. Попробуйте <a href='https://example.com'>example.com</a> или локальный сервер.</p>
+<p>Горячие клавиши: Ctrl+L — адрес, Ctrl+R — обновить, Alt+←/→ — история.</p>
+</div></body></html>";
 
 fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     let dom = ferrum_html::parse(html);

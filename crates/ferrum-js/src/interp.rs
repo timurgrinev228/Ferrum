@@ -74,6 +74,8 @@ pub struct Interp {
     pub logs: Vec<String>,
     pub location: String,
     pub cookies: String,
+    pub storage: HashMap<String, String>,
+    pub session: HashMap<String, String>,
     pub seed: u64,
     onclick: HashMap<NodeId, Value>,
     depth: usize,
@@ -84,7 +86,7 @@ impl Interp {
         let global = Env::new(None);
         let mut it = Self {
             dom, sheets, global: global.clone(), listeners: Vec::new(), pending_navigation: None,
-            logs: Vec::new(), location, cookies: String::new(), seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), depth: 0,
+            logs: Vec::new(), location, cookies: String::new(), storage: HashMap::new(), session: HashMap::new(), seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), depth: 0,
         };
         it.install_globals();
         it
@@ -166,6 +168,37 @@ impl Interp {
             g.define("alert", Value::Native(Rc::new(|_, a, _| {
                 Ok(Value::Str(a.first().map(to_string).unwrap_or_default()))
             })));
+            let storage_obj = |session: bool| {
+                let o = JsObject::new(ObjKind::Plain);
+                let get = Rc::new(move |it: &mut Interp, a: &[Value], _: Value| {
+                    let key = a.first().map(to_string).unwrap_or_default();
+                    let map = if session { &it.session } else { &it.storage };
+                    Ok(map.get(&key).map(|v| Value::Str(v.clone())).unwrap_or(Value::Null))
+                });
+                let set = Rc::new(move |it: &mut Interp, a: &[Value], _: Value| {
+                    let key = a.first().map(to_string).unwrap_or_default();
+                    let val = a.get(1).map(to_string).unwrap_or_default();
+                    let map = if session { &mut it.session } else { &mut it.storage };
+                    map.insert(key, val);
+                    Ok(Value::Undefined)
+                });
+                let remove = Rc::new(move |it: &mut Interp, a: &[Value], _: Value| {
+                    let key = a.first().map(to_string).unwrap_or_default();
+                    let map = if session { &mut it.session } else { &mut it.storage };
+                    map.remove(&key);
+                    Ok(Value::Undefined)
+                });
+                o.borrow_mut().props.insert("getItem".into(), Value::Native(get));
+                o.borrow_mut().props.insert("setItem".into(), Value::Native(set));
+                o.borrow_mut().props.insert("removeItem".into(), Value::Native(remove));
+                Value::Object(o)
+            };
+            g.define("localStorage", storage_obj(false));
+            g.define("sessionStorage", storage_obj(true));
+            let nav = JsObject::new(ObjKind::Plain);
+            nav.borrow_mut().props.insert("userAgent".into(), Value::Str("Ferrum/0.1 (rust-browser)".into()));
+            nav.borrow_mut().props.insert("language".into(), Value::Str("ru".into()));
+            g.define("navigator", Value::Object(nav));
         }
     }
 
@@ -584,6 +617,9 @@ impl Interp {
                     ObjKind::ClassList(id) => return self.classlist_prop(id, key),
                     ObjKind::Document => return self.document_prop(key),
                     ObjKind::Window => {
+                        if key == "innerWidth" { return Some(Value::Num(1024.0)); }
+                        if key == "innerHeight" { return Some(Value::Num(768.0)); }
+                        if key == "devicePixelRatio" { return Some(Value::Num(1.0)); }
                         if key == "location" { return b.props.get(key).cloned(); }
                         if let Some(p) = b.props.get(key) { return Some(p.clone()); }
                         return self.global.borrow().get(key);

@@ -111,6 +111,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     interp.run_timers();
 
     let mut images = HashMap::new();
+    let mut fetch_handles = Vec::new();
     for id in interp.dom.query_selector_all("img") {
         if let Some(src) = interp.dom.attr(id, "src") {
             if let Ok(u) = base.join(src) {
@@ -125,11 +126,16 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
                         }
                     }
                 }
-                if let Ok(r) = client.get(&u.to_string()) {
-                    if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
-                        images.insert(id, img);
-                    }
-                }
+                let url_text = u.to_string();
+                let mut image_client = client.clone();
+                fetch_handles.push((id, std::thread::spawn(move || image_client.get(&url_text))));
+            }
+        }
+    }
+    for (id, handle) in fetch_handles {
+        if let Ok(Ok(r)) = handle.join() {
+            if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
+                images.insert(id, img);
             }
         }
     }

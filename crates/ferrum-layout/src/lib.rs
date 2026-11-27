@@ -2703,6 +2703,44 @@ fn layout_grid_children(
         });
     }
     if items.is_empty() { return (0.0, x); }
+    if declared_string(dom, sheets, parent, "column-count").is_some() && areas.is_empty() {
+        let mut column_heights = vec![0.0f32; n];
+        let mut assignment: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+        let mut row_index = vec![0usize; n];
+        for item in &items {
+            let best = column_heights.iter().enumerate()
+                .map(|(i, h)| (i, h + item.h))
+                .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .map(|(i, _)| i).unwrap_or(0);
+            assignment.push((best, row_index[best]));
+            column_heights[best] += item.h + gap;
+            row_index[best] += 1;
+        }
+        for (i, item) in items.iter().enumerate() {
+            if let Some((r, _, rs, cs)) = item.area {
+                let _ = (r, rs, cs);
+            }
+            let (col, row) = assignment[i];
+            let col_offset = cols.iter().take(col).fold(0.0f32, |acc, c| acc + c) + gap * col as f32;
+            let cell_w = cols.get(col).copied().unwrap_or(1.0);
+            let y_offset: f32 = items.iter().take(i)
+                .enumerate()
+                .filter(|(j, _)| assignment[*j].0 == col && assignment[*j].1 < row)
+                .map(|(_, other)| other.h + gap).sum();
+            let bx = x + col_offset + match align_x {
+                1 => (cell_w - item.w).max(0.0) * 0.5,
+                2 => (cell_w - item.w).max(0.0),
+                _ => 0.0,
+            };
+            let by = inner_y + y_offset;
+            l.boxes[item.idx].x = bx;
+            l.boxes[item.idx].y = by;
+            for j in item.boxes.clone() { l.boxes[j].x += bx; l.boxes[j].y += by; }
+            for j in item.runs.clone() { l.runs[j].x += bx; l.runs[j].y += by; }
+        }
+        let tallest = column_heights.iter().fold(0.0f32, |a, h| a.max(*h));
+        return ((tallest - gap).max(1.0), x);
+    }
     let row_count = areas.values().map(|(r, _, rs, _)| r + rs).max().unwrap_or(0)
         .max((items.len() + n - 1) / n).max(1);
     let mut row_heights = vec![auto_rows; row_count];
@@ -2753,6 +2791,50 @@ fn layout_grid_children(
     }
     (total + content_offset * 2.0, x)
 
+}
+
+fn emit_text_decoration(
+    l: &mut Layout, style: &ComputedStyle, x: f32, y: f32, w: f32, text: &str,
+) {
+    let deco_style = style.text_decoration_style.clone();
+    if style.text_decoration.contains("underline") {
+        let uy = y + style.font_size * 1.05;
+        match deco_style.as_str() {
+            "dashed" => {
+                let mut dx = 0.0;
+                while dx < w {
+                    push_decor(l, x + dx, uy, 5.0f32.min(w - dx), 1.0, style.color);
+                    dx += 8.0;
+                }
+            }
+            "dotted" => {
+                let mut dx = 0.0;
+                while dx < w {
+                    push_decor(l, x + dx, uy, 2.0f32.min(w - dx), 2.0, style.color);
+                    dx += 4.0;
+                }
+            }
+            "wavy" => {
+                let mut dx = 0.0;
+                let mut step = 0usize;
+                while dx < w {
+                    push_decor(l, x + dx, uy + if step % 2 == 0 { 0.0 } else { 2.0 },
+                        4.0f32.min(w - dx), 1.0, style.color);
+                    dx += 4.0;
+                    step += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if style.text_emphasis != "none" && !text.is_empty() {
+            let mut cursor = x;
+            for ch in text.chars().take(40) {
+                let cw = measure_styled(&ch.to_string(), style.font_size, style.font_weight >= 600);
+                push_decor(l, cursor + cw * 0.5 - 1.0, y - 3.0, 2.0, 2.0, style.color);
+                cursor += cw;
+            }
+    }
 }
 
 fn layout_children(
@@ -2873,8 +2955,12 @@ fn layout_children(
                             l.boxes[parent_idx].runs.push(si);
                         }
                         let idx = l.runs.len();
-                        l.runs.push(Run { text, x: cursor + li.x_offset, y: ry, width: w, height: th, style, node });
+                        l.runs.push(Run {
+                            text: text.clone(), x: cursor + li.x_offset, y: ry,
+                            width: w, height: th, style: style.clone(), node,
+                        });
                         l.boxes[parent_idx].runs.push(idx);
+                        emit_text_decoration(l, &style, cursor + li.x_offset, ry, w, &text);
                     }
                     InlineItem::Block { box_idx, style, width, height, x: ox, y: oy, off_y, boxes, runs, shapes, texts } => {
                         let bx = cursor + li.x_offset;
@@ -3730,7 +3816,13 @@ fn atomic_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedS
         .or_else(|| attr_dim("width"))
         .unwrap_or_else(|| measure_styled(&dom.text_content(node), style.font_size, style.font_weight >= 600)
             + style.padding.horizontal());
-    let h = style.height.or_else(|| attr_dim("height"))
+    let css_height = declared_string(dom, sheets, node, "height")
+        .and_then(|v| v.strip_suffix('%').and_then(|p| p.parse::<f32>().ok())
+            .map(|n| n.clamp(0.0, 100.0) / 100.0 * available));
+    let h = css_height
+        .or_else(|| declared_len(dom, sheets, node, "height", style.font_size))
+        .or(style.height)
+        .or_else(|| attr_dim("height"))
         .or_else(|| aspect_height(dom, sheets, node, w))
         .unwrap_or_else(|| line_height(style) + style.padding.vertical());
     let w = if dom.tag(node) == Some("img") { w } else {
@@ -3783,20 +3875,35 @@ fn wrap_inline(items: &[InlineItem], max_width: f32, break_all: bool, hyphens: b
                         }
                         let mut chunk = String::new();
                         for ch in tok.chars() {
-                            let cw = measure_styled(&ch.to_string(), style.font_size, bold);
-                            let cchunk = measure_styled(&chunk, style.font_size, bold);
-                            if !chunk.is_empty() && width + cchunk + cw > max_width {
-                                let mut part = std::mem::take(&mut chunk);
-                                if hyphens && !part.ends_with('-') { part.push('-'); }
-                                let pw = measure_styled(&part, style.font_size, bold);
-                                current.push(LineItem {
-                                    item: InlineItem::Text { node: *node, text: part, style: style.clone() },
-                                    x_offset: 0.0, advance: pw,
-                                });
-                                height = height.max(lh);
-                                finish(&mut lines, &mut current, &mut width, &mut height);
-                            }
                             chunk.push(ch);
+                            let cw = measure_styled(&chunk, style.font_size, bold);
+                            if width + cw <= max_width || chunk.len() <= 1 { continue; }
+                            let available_here = (max_width - width).max(1.0);
+                            let natural = chunk.char_indices().rev()
+                                .filter(|(i, c)| *i > 0 && matches!(c, '/' | '-' | '.' | '_' | '?' | '=' | '&'))
+                                .map(|(i, c)| i + c.len_utf8())
+                                .find(|&at| measure_styled(&chunk[..at], style.font_size, bold) <= available_here);
+                            let split_at = natural.or_else(|| {
+                                let mut boundary = None;
+                                for (i, _) in chunk.char_indices().skip(1) {
+                                    if measure_styled(&chunk[..i], style.font_size, bold) <= available_here {
+                                        boundary = Some(i);
+                                    } else { break; }
+                                }
+                                boundary
+                            }).unwrap_or(chunk.len());
+                            if split_at >= chunk.len() { continue; }
+                            let mut first = chunk[..split_at].to_string();
+                            if natural.is_none() && hyphens && !first.ends_with('-') { first.push('-'); }
+                            let rest = chunk[split_at..].to_string();
+                            let pw = measure_styled(&first, style.font_size, bold);
+                            current.push(LineItem {
+                                item: InlineItem::Text { node: *node, text: first, style: style.clone() },
+                                x_offset: 0.0, advance: pw,
+                            });
+                            height = height.max(lh);
+                            finish(&mut lines, &mut current, &mut width, &mut height);
+                            chunk = rest;
                         }
                         if !chunk.is_empty() {
                             let cw = measure_styled(&chunk, style.font_size, bold);
@@ -4620,6 +4727,31 @@ mod tests {
     }
 
     #[test]
+    fn columns_balance_by_height() {
+        let sheets = vec![ferrum_css::parse(
+            ".cols{column-count:2;column-gap:10px;width:240px}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='cols'>\
+             <div style='height:100px'>A</div><div style='height:20px'>B</div>\
+             <div style='height:20px'>C</div><div style='height:100px'>D</div>\
+             </div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let items: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("div") && dom.attr(n, "style").is_some()))
+            .collect();
+        assert_eq!(items.len(), 4);
+        let left: Vec<&Box> = items.iter().copied().filter(|b| b.x < 100.0).collect();
+        let right: Vec<&Box> = items.iter().copied().filter(|b| b.x >= 100.0).collect();
+        assert!(!left.is_empty() && !right.is_empty(), "positions {:?}", items.iter().map(|b| (b.x, b.height)).collect::<Vec<_>>());
+        let left_h: f32 = left.iter().map(|b| b.height).sum();
+        let right_h: f32 = right.iter().map(|b| b.height).sum();
+        assert!((left_h - right_h).abs() < 100.0,
+            "columns should be height-balanced: {left_h} vs {right_h} {:?}", items.iter().map(|b| (b.x, b.height)).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn columns_layout_images_in_cells() {
         let sheets = vec![ferrum_css::parse(".cols{column-count:2;column-gap:10px}")];
         let dom = ferrum_html::parse(
@@ -5055,6 +5187,37 @@ mod tests {
         let img = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.tag(n) == Some("img"))).unwrap();
         assert!(img.y > 10.0, "object-position:bottom should push the image: {}", img.y);
         assert!(l.image_hints.iter().any(|h| h.position == "bottom"));
+    }
+
+    #[test]
+    fn text_decoration_styles_and_emphasis() {
+        let sheets = vec![ferrum_css::parse(
+            ".w{text-decoration:underline;text-decoration-style:wavy;text-emphasis:filled dot}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><span class='w'>ABCDE</span></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let small = l.boxes.iter().filter(|b| b.node.is_none() && b.height == 1.0 && b.width <= 4.0).count();
+        let dots = l.boxes.iter().filter(|b| b.node.is_none() && b.width == 2.0 && b.height == 2.0).count();
+        assert!(small >= 5, "wavy underline segments missing: {small}");
+        assert!(dots >= 5, "text-emphasis marks missing: {dots}");
+    }
+
+    #[test]
+    fn very_long_urls_wrap_at_separators_within_box() {
+        let sheets = vec![ferrum_css::parse(".u{width:80px;overflow-wrap:anywhere}")];
+        let url = "https://example.com/very/long/path/to/a/document?query=abcdefghijklmnop";
+        let dom = ferrum_html::parse(&format!(
+            "<html><body><div class='u'>{url}</div></body></html>"
+        ));
+        let l = layout(&dom, &sheets, 300.0);
+        let runs: Vec<&Run> = l.runs.iter().filter(|r| !r.text.is_empty()).collect();
+        assert!(runs.len() > 4, "URL should wrap into several runs");
+        assert!(runs.iter().all(|r| r.width <= 81.0), "runs overflow the 80px box");
+        assert!(runs.iter().any(|r| r.text.ends_with('/') || r.text.ends_with('.')
+            || r.text.ends_with('?') || r.text.ends_with('=')),
+            "prefer natural URL separators when breaking");
     }
 
     #[test]

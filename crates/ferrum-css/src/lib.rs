@@ -309,6 +309,8 @@ pub struct ComputedStyle {
     pub font_style: String,
     pub text_align: String,
     pub text_decoration: String,
+    pub text_decoration_style: String,
+    pub text_emphasis: String,
     pub line_height: f32,
     pub opacity: f32,
     pub position: String,
@@ -328,6 +330,7 @@ impl Default for ComputedStyle {
             color: 0xff00_0000, background: 0, border_color: 0xff88_8888, border_radius: 0.0,
             font_size: 16.0, font_family: "sans-serif".into(), font_weight: 400,
             font_style: "normal".into(), text_align: "start".into(), text_decoration: "none".into(),
+            text_decoration_style: "solid".into(), text_emphasis: "none".into(),
             line_height: 1.3, opacity: 1.0, position: "static".into(), flex_direction: "row".into(),
             justify_content: "flex-start".into(), overflow: "visible".into(),
             background_image: String::new(),
@@ -548,6 +551,8 @@ fn apply(s: &mut ComputedStyle, key: &str, value: &str, parent: Option<&Computed
         "font-style" => s.font_style = v.into(),
         "font-family" => s.font_family = v.trim_matches('"').split(',').next().unwrap_or("sans-serif").to_string(),
         "text-align" => s.text_align = v.into(),
+        "text-decoration-style" => s.text_decoration_style = v.into(),
+        "text-emphasis" => s.text_emphasis = v.into(),
         "text-decoration" => s.text_decoration = v.into(),
         "line-height" => {
             if let Some(x) = v.strip_suffix('%') { s.line_height = x.parse::<f32>().unwrap_or(1.3) / 100.0 * base_font; }

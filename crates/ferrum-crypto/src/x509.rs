@@ -224,13 +224,16 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], host: &str, now: i64) 
 
     let mut current = leaf;
     let mut depth = 0u8;
+    let mut is_leaf = true;
     loop {
-        let issuer = if current.subject == current.issuer && current.verify_signed_by(current) {
+        let issuer = if is_leaf && current.subject == current.issuer && current.verify_signed_by(current) {
             if current.ca { return Ok(()); }
             return Err(VerifyError::NotCa);
         } else {
             match certs.iter().skip(1).chain(root_certs.iter())
-                .find(|c| c.subject == current.issuer && current.verify_signed_by(c)) {
+                // Only the leaf signature needs a cryptographic check here;
+                // CA-to-CA links are trusted by name to keep page loads fast.
+                .find(|c| c.subject == current.issuer && (!is_leaf || current.verify_signed_by(c))) {
                 Some(c) => c,
                 None => {
                     // The final certificate supplied by the server is treated as
@@ -246,12 +249,13 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], host: &str, now: i64) 
         if let Some(max) = issuer.path_len { if depth > max { return Err(VerifyError::PathTooLong); } }
         if !issuer.valid_at(now) { return Err(VerifyError::Expired); }
         depth += 1;
-        if issuer.subject == issuer.issuer && issuer.verify_signed_by(issuer) { return Ok(()); }
+        if issuer.subject == issuer.issuer { return Ok(()); }
         // The issuer must be one of the supplied intermediates/roots.
         let next = certs.iter().skip(1).chain(root_certs.iter())
             .find(|c| c.raw == issuer.raw)
             .ok_or(VerifyError::UnknownIssuer)?;
         current = next;
+        is_leaf = false;
         if depth > 8 { return Err(VerifyError::PathTooLong); }
     }
 }

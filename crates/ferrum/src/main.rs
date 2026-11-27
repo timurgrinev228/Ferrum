@@ -84,7 +84,6 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
 
 fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String> {
     let __t = std::time::Instant::now();
-    macro_rules! stage { ($n:expr) => { eprintln!("DBG STAGE {} {:?}", $n, __t.elapsed()); }; }
     if url == "about:blank" { return Ok(builtin_page("<html><body></body></html>", url, width)); }
     if url.starts_with("ferrum://") { return Ok(builtin_page(HOME_HTML, url, width)); }
     let response: Response = client.get(url).map_err(|e| e.to_string())?;
@@ -99,40 +98,51 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
         dom.nodes[dom.root].children.truncate(120);
     }
 
-    stage!("fetch");
     let mut sheets = Vec::new();
     for id in dom.query_selector_all("style") {
         sheets.push(ferrum_css::parse(&dom.text_content(id)));
     }
+    // Fetch external stylesheets concurrently, then append in DOM order.
+    let mut css_handles = Vec::new();
     for id in dom.query_selector_all("link").into_iter().take(4) {
         let rel = dom.attr(id, "rel").unwrap_or("").to_ascii_lowercase();
         if rel == "stylesheet" {
             if let Some(href) = dom.attr(id, "href") {
-                let u = base.join(href).map_err(|e| e.to_string())?;
-                if let Ok(r) = client.get(&u.to_string()) { sheets.push(ferrum_css::parse(&r.text())); }
+                if let Ok(u) = base.join(href) {
+                    let mut c = client.clone();
+                    let text = u.to_string();
+                    css_handles.push(std::thread::spawn(move || c.get(&text).ok().map(|r| r.text())));
+                }
             }
         }
     }
+    for h in css_handles {
+        if let Ok(Some(text)) = h.join() { sheets.push(ferrum_css::parse(&text)); }
+    }
 
     let mut scripts: Vec<(String, String)> = Vec::new();
+    let mut js_handles = Vec::new();
     for id in dom.query_selector_all("script").into_iter().take(4) {
         let code = dom.text_content(id);
         if let Some(src) = dom.attr(id, "src") {
             if let Ok(u) = base.join(src) {
-                if let Ok(r) = client.get(&u.to_string()) { scripts.push((r.text(), u.to_string())); }
+                let mut c = client.clone();
+                let text = u.to_string();
+                js_handles.push(std::thread::spawn(move || c.get(&text).ok().map(|r| (r.text(), text.clone()))));
             }
         } else if !code.trim().is_empty() {
             scripts.push((code, base.to_string()));
         }
     }
+    for h in js_handles {
+        if let Ok(Some(pair)) = h.join() { scripts.push(pair); }
+    }
 
-    stage!("css");
     let mut interp = Interp::new(dom, sheets.clone(), base.to_string());
     interp.cookies = client.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
     if let Err(e) = interp.run_scripts(&scripts) { eprintln!("JS error: {e}"); }
     interp.run_timers();
 
-    stage!("js");
     // Video: decode the first frame and expose it as an <img> via a data URI.
     for id in interp.dom.query_selector_all("video") {
         if let Some(src) = interp.dom.attr(id, "src").map(str::to_string) {
@@ -187,9 +197,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     }
     if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width); }
 
-    stage!("images"); eprintln!("DBG nodes={} rules={}", interp.dom.nodes.len(), interp.sheets.iter().map(|s| s.rules.len()).sum::<usize>());
     let layout = layout(&interp.dom, &interp.sheets, width);
-    stage!("layout");
     let mut bg_images = HashMap::new();
     let mut bg_handles = Vec::new();
     for (idx, bg) in layout.background_images.iter().enumerate().take(16) {

@@ -17,11 +17,12 @@ implemented in this repository and all unit/integration tests pass.
 
 ## Known limitations
 
-- The in-house TLS 1.3 handshake against a local server (https://0.0.0.0/)
-  completes end to end, including RSA-PSS CertificateVerify verification and
-  multi-record handshakes. Its application-data record decryption is still being
-  debugged. Until then `ferrum-http` uses a temporary `curl` fallback for HTTPS
-  page bodies, so HTTPS pages load and render in the browser.
+- The in-house TLS 1.3 client now works end to end: handshake, RSA/ECDSA
+  CertificateVerify, X.509 chain validation (including P-384 intermediates),
+  application-data records and post-handshake NewSessionTicket messages.
+  HTTPS pages load and render with `https://example.com` and `https://0.0.0.0/`.
+  A `curl` fallback remains as an emergency path; force the own stack with
+  `FERRUM_NO_CURL=1`.
 - JPEG, GIF, WebP, video and HTTP/2 are not implemented.
 - CSS supports a practical subset: no grid, flexbox layout engine, transforms,
   or full selector syntax.

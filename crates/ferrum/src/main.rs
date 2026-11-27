@@ -243,6 +243,23 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
             }
         }
     }
+    // Above-the-fold logo images must be present on first paint; everything
+    // else is streamed in after the text/layout becomes visible.
+    let mut fetch_handles = fetch_handles;
+    let mut critical = Vec::new();
+    let mut deferred = Vec::new();
+    for (id, handle) in fetch_handles.drain(..) {
+        let is_logo = interp.dom.attr(id, "class").unwrap_or("").contains("logo");
+        if is_logo { critical.push((id, handle)); } else { deferred.push((id, handle)); }
+    }
+    for (id, handle) in critical {
+        if let Ok(Ok(r)) = handle.join() {
+            if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
+                images.insert(id, img);
+            }
+        }
+    }
+    let fetch_handles = deferred;
     if let Some(tx) = image_tx {
         for (id, handle) in fetch_handles {
             let tx = tx.clone();
@@ -903,7 +920,9 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 let size = win.inner_size();
                 let _ = surface.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap());
                 if let Ok(mut buf) = surface.buffer_mut() {
-                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true, self.editing, self.selection, self.pending, &suggestions, self.menu_open);
+                    let bw = buf.width().get() as usize;
+                    let bh = buf.height().get() as usize;
+                    let raster = render_page(self.page, bw, bh, &self.address, true, self.editing, self.selection, self.pending, &suggestions, self.menu_open);
                     for (dst, src) in buf.iter_mut().zip(raster.pixels.chunks_exact(4)) {
                         *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16 | (src[1] as u32) << 8 | src[2] as u32;
                     }

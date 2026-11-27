@@ -106,6 +106,7 @@ pub struct Interp {
     mutation_records: Vec<MutationRecord>,
     next_watcher_id: u64,
     resize_watchers: Vec<ResizeWatcher>,
+    yield_stack: Vec<Vec<Value>>,
     pub pending_navigation: Option<String>,
     pub logs: Vec<String>,
     pub location: String,
@@ -123,7 +124,7 @@ impl Interp {
         let title = dom.title();
         let global = Env::new(None);
         let mut it = Self {
-            dom, sheets, global: global.clone(), listeners: Vec::new(), capture_listeners: Vec::new(), frames: Vec::new(), next_frame_id: 1, canvas_commands: Vec::new(), watchers: Vec::new(), mutation_records: Vec::new(), next_watcher_id: 1, resize_watchers: Vec::new(), pending_navigation: None,
+            dom, sheets, global: global.clone(), listeners: Vec::new(), capture_listeners: Vec::new(), frames: Vec::new(), next_frame_id: 1, canvas_commands: Vec::new(), watchers: Vec::new(), mutation_records: Vec::new(), next_watcher_id: 1, resize_watchers: Vec::new(), yield_stack: Vec::new(), pending_navigation: None,
             logs: Vec::new(), title, location, cookies: String::new(), storage: HashMap::new(), session: HashMap::new(), seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), depth: 0,
         };
         it.install_globals();
@@ -202,6 +203,32 @@ impl Interp {
                 Ok(json_parse(&a.first().map(to_string).unwrap_or_default()).unwrap_or(Value::Null))
             })));
             g.define("JSON", Value::Object(json));
+            g.define("Symbol", Value::Native(Rc::new(|_, a, _| {
+                let description = a.first().map(to_string).unwrap_or_default();
+                Ok(Value::Str(if description.is_empty() { "Symbol()".into() } else { format!("Symbol({description})") }))
+            })));
+            let intl = JsObject::new(ObjKind::Plain);
+            intl.borrow_mut().props.insert("NumberFormat".into(), Value::Native(Rc::new(|_, a, _| {
+                let _locale = a.first().map(to_string).unwrap_or_default();
+                let formatter = JsObject::new(ObjKind::Plain);
+                formatter.borrow_mut().props.insert("format".into(), Value::Native(Rc::new(|_, a, _| {
+                    let value = a.first().map(to_num).unwrap_or(0.0);
+                    let digits = 2usize;
+                    let rounded = format!("{value:.digits$}");
+                    let (integer, fraction) = rounded.split_once('.').unwrap_or((&rounded, ""));
+                    let negative = integer.starts_with('-');
+                    let raw = integer.trim_start_matches('-');
+                    let mut grouped = String::new();
+                    for (i, ch) in raw.chars().enumerate() {
+                        if i > 0 && (raw.len() - i) % 3 == 0 { grouped.push(','); }
+                        grouped.push(ch);
+                    }
+                    Ok(Value::Str(format!("{}{}{}", if negative { "-" } else { "" }, grouped,
+                        if fraction.is_empty() { String::new() } else { format!(".{fraction}") })))
+                })));
+                Ok(Value::Object(formatter))
+            })));
+            g.define("Intl", Value::Object(intl));
             let object = JsObject::new(ObjKind::Plain);
             for (name, mode) in [("keys", "keys"), ("values", "values"), ("entries", "entries")] {
                 let m = mode.to_string();
@@ -772,6 +799,54 @@ impl Interp {
         Flow::Normal
     }
 
+    fn destructure(&mut self, pattern: &Pat, value: Value, env: EnvRef) -> Result<(), Value> {
+        match pattern {
+            Pat::Ident(name) => { env.borrow_mut().set(name, value); Ok(()) }
+            Pat::Rest(inner) => self.destructure(inner, value, env),
+            Pat::Array(items) => {
+                let values = self.values(&value);
+                for (index, (item, default)) in items.iter().enumerate() {
+                    if matches!(item, Pat::Rest(_)) {
+                        self.destructure(item, Value::Object(array_of(values.get(index..).unwrap_or(&[]).to_vec())), env.clone())?;
+                        break;
+                    }
+                    let mut current = values.get(index).cloned().unwrap_or(Value::Undefined);
+                    if matches!(current, Value::Undefined) {
+                        if let Some(expr) = default { current = self.eval(expr, env.clone(), Value::Undefined)?; }
+                    }
+                    self.destructure(item, current, env.clone())?;
+                }
+                Ok(())
+            }
+            Pat::Object(items) => {
+                let source = match &value {
+                    Value::Object(o) => o.clone(),
+                    _ => return self.destructure(&Pat::Ident("_".into()), Value::Undefined, env),
+                };
+                let used: Vec<String> = items.iter().filter(|(k, _, _)| k != "...").map(|(k, _, _)| k.clone()).collect();
+                for (key, item, default) in items {
+                    if key == "..." {
+                        if let Pat::Rest(inner) = item {
+                            let rest = JsObject::new(ObjKind::Plain);
+                            let props: Vec<(String, Value)> = source.borrow().props.iter()
+                                .filter(|(k, _)| !used.contains(k) && !k.starts_with("__"))
+                                .map(|(k, v)| (k.clone(), v.clone())).collect();
+                            for (k, v) in props { rest.borrow_mut().props.insert(k, v); }
+                            self.destructure(inner, Value::Object(rest), env.clone())?;
+                        }
+                        continue;
+                    }
+                    let mut current = { source.borrow().props.get(key).cloned().unwrap_or(Value::Undefined) };
+                    if matches!(current, Value::Undefined) {
+                        if let Some(expr) = default { current = self.eval(expr, env.clone(), Value::Undefined)?; }
+                    }
+                    self.destructure(item, current, env.clone())?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn exec(&mut self, stmt: &Stmt, env: EnvRef, this: Value) -> Flow {
         match stmt {
             Stmt::Empty => Flow::Normal,
@@ -781,9 +856,101 @@ impl Interp {
                 env.borrow_mut().define(name, v);
                 Flow::Normal
             }
+            Stmt::VarPat { kind: _, pattern, init } => {
+                let v = match init { Some(e) => match self.eval(e, env.clone(), this) { Ok(v) => v, Err(v) => return Flow::Throw(v) }, None => Value::Undefined };
+                match self.destructure(pattern, v, env) { Ok(()) => Flow::Normal, Err(v) => Flow::Throw(v) }
+            }
+            Stmt::Class { name, parent, methods, statics } => {
+                let parent_value = match parent {
+                    Some(expr) => self.eval(expr, env.clone(), Value::Undefined).ok().unwrap_or(Value::Undefined),
+                    None => Value::Undefined,
+                };
+                let parent_proto = match &parent_value {
+                    Value::Object(o) => o.borrow().props.get("prototype").cloned().unwrap_or(Value::Object(o.clone())),
+                    _ => Value::Undefined,
+                };
+                let proto = JsObject::new(ObjKind::Plain);
+                if !matches!(parent_proto, Value::Undefined) { proto.borrow_mut().props.insert("__proto__".into(), parent_proto.clone()); }
+                let method_env = Env::new(Some(env.clone()));
+                if let Value::Object(p) = &parent_proto { method_env.borrow_mut().define("super", Value::Object(p.clone())); }
+                for (method_name, method) in methods {
+                    if method_name == "constructor" { continue; }
+                    if let Ok(value) = self.eval(method, method_env.clone(), Value::Undefined) {
+                        proto.borrow_mut().props.insert(method_name.clone(), value);
+                    }
+                }
+                let constructor = methods.iter().find(|(n, _)| n == "constructor").map(|(_, e)| e);
+                let constructor_fn = match constructor {
+                    Some(expr) => self.eval(expr, method_env, Value::Undefined).unwrap_or(Value::Undefined),
+                    None => match &parent_value {
+                        Value::Object(o) => o.borrow().props.get("__ctor_fn").cloned().unwrap_or(Value::Undefined),
+                        _ => Value::Undefined,
+                    },
+                };
+                let proto_for_ctor = proto.clone();
+                let ctor_fn = constructor_fn.clone();
+                let constructor_native = Value::Native(Rc::new(move |it, args, _| {
+                    let instance = JsObject::new(ObjKind::Plain);
+                    instance.borrow_mut().props.insert("__proto__".into(), Value::Object(proto_for_ctor.clone()));
+                    let instance_value = Value::Object(instance);
+                    if !matches!(ctor_fn, Value::Undefined) {
+                        it.call_value(&ctor_fn, instance_value.clone(), args)?;
+                    }
+                    Ok(instance_value)
+                }));
+                let class_object = JsObject::new(ObjKind::Plain);
+                if !matches!(parent_value, Value::Undefined) {
+                    class_object.borrow_mut().props.insert("__proto__".into(), parent_value);
+                }
+                class_object.borrow_mut().props.insert("__construct".into(), constructor_native);
+                class_object.borrow_mut().props.insert("prototype".into(), Value::Object(proto));
+                class_object.borrow_mut().props.insert("__ctor_fn".into(), constructor_fn.clone());
+                for (static_name, static_method) in statics {
+                    if let Ok(value) = self.eval(static_method, env.clone(), Value::Undefined) {
+                        class_object.borrow_mut().props.insert(static_name.clone(), value);
+                    }
+                }
+                env.borrow_mut().define(name, Value::Object(class_object));
+                Flow::Normal
+            }
+            Stmt::Switch { expr, cases } => {
+                let value = match self.eval(expr, env.clone(), this.clone()) { Ok(v) => v, Err(v) => return Flow::Throw(v) };
+                let mut start = None;
+                for (index, (label, _)) in cases.iter().enumerate() {
+                    match label {
+                        Some(label) => match self.eval(label, env.clone(), this.clone()) {
+                            Ok(candidate) if strict_eq(&value, &candidate) => { start = Some(index); break; }
+                            Err(v) => return Flow::Throw(v),
+                            _ => {}
+                        },
+                        None => if start.is_none() { start = Some(index); },
+                    }
+                }
+                if let Some(start) = start {
+                    for (_, body) in &cases[start..] {
+                        match self.exec_block(body, Env::new(Some(env.clone())), this.clone()) {
+                            Flow::Normal | Flow::Continue => {}
+                            Flow::Break => break,
+                            other => return other,
+                        }
+                    }
+                }
+                Flow::Normal
+            }
             Stmt::Function { name, params, body } => {
                 let f = Value::Func(Rc::new(Function { name: Some(name.clone()), params: params.clone(), body: body.clone(), env: env.clone() }));
                 env.borrow_mut().define(name, f);
+                Flow::Normal
+            }
+            Stmt::GeneratorFunction { name, params, body } => {
+                let f = Rc::new(Function { name: Some(name.clone()), params: params.clone(), body: body.clone(), env: env.clone() });
+                let generator = Value::Native(Rc::new(move |it, args, this| {
+                    it.yield_stack.push(Vec::new());
+                    let _ = it.call_value(&Value::Func(f.clone()), this, args);
+                    let values = it.yield_stack.pop().unwrap_or_default();
+                    Ok(iterator_object(values))
+                }));
+                env.borrow_mut().define(name, generator);
                 Flow::Normal
             }
             Stmt::Block(body) => self.exec_block(body, Env::new(Some(env)), this),
@@ -894,16 +1061,33 @@ impl Interp {
         }
     }
 
-    fn values(&self, obj: &Value) -> Vec<Value> {
+    fn values(&mut self, obj: &Value) -> Vec<Value> {
         match obj {
             Value::Object(o) => {
+                let (kind, next) = {
+                    let b = o.borrow();
+                    (b.kind, b.props.get("next").cloned())
+                };
+                if kind == ObjKind::Plain {
+                    if let Some(Value::Native(n)) = next {
+                        let mut out = Vec::new();
+                        for _ in 0..10000 {
+                            let entry = match n(self, &[], Value::Object(o.clone())) { Ok(v) => v, Err(_) => break };
+                            let Value::Object(e) = entry else { break };
+                            let done = matches!(e.borrow().props.get("done"), Some(Value::Bool(true)));
+                            if done { break; }
+                            out.push(e.borrow().props.get("value").cloned().unwrap_or(Value::Undefined));
+                        }
+                        return out;
+                    }
+                }
                 let b = o.borrow();
-                match b.kind {
+                match kind {
                     ObjKind::Array => {
                         let n = to_num(b.props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
                         (0..n).map(|i| b.props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect()
                     }
-                    _ => b.props.values().cloned().collect(),
+                    _ => b.props.values().filter(|v| !matches!(v, Value::Native(_))).cloned().collect(),
                 }
             }
             Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
@@ -943,20 +1127,52 @@ impl Interp {
             Expr::Ident(name) => Ok(env.borrow().get(name).unwrap_or_else(|| self.get_prop(this.clone(), name).unwrap_or(Value::Undefined))),
             Expr::Array(items) => {
                 let o = JsObject::new(ObjKind::Array);
-                for (i, e) in items.iter().enumerate() {
-                    let v = self.eval(e, env.clone(), this.clone())?;
-                    o.borrow_mut().props.insert(i.to_string(), v);
+                let mut count = 0usize;
+                for e in items {
+                    if let Expr::Spread(inner) = e {
+                        let v = self.eval(inner, env.clone(), this.clone())?;
+                        for value in self.values(&v) { o.borrow_mut().props.insert(count.to_string(), value); count += 1; }
+                    } else {
+                        let v = self.eval(e, env.clone(), this.clone())?;
+                        o.borrow_mut().props.insert(count.to_string(), v);
+                        count += 1;
+                    }
                 }
-                o.borrow_mut().props.insert("length".into(), Value::Num(items.len() as f64));
+                o.borrow_mut().props.insert("length".into(), Value::Num(count as f64));
                 Ok(Value::Object(o))
             }
             Expr::Object(props) => {
                 let o = JsObject::new(ObjKind::Plain);
                 for (k, e) in props {
-                    let v = self.eval(e, env.clone(), this.clone())?;
-                    o.borrow_mut().props.insert(k.clone(), v);
+                    if k == "..." {
+                        if let Ok(Value::Object(source)) = self.eval(e, env.clone(), this.clone()) {
+                            let entries: Vec<(String, Value)> = source.borrow().props.iter()
+                                .filter(|(k, _)| !k.starts_with("__"))
+                                .map(|(k, v)| (k.clone(), v.clone())).collect();
+                            for (key, value) in entries { o.borrow_mut().props.insert(key, value); }
+                        }
+                    } else {
+                        let v = self.eval(e, env.clone(), this.clone())?;
+                        o.borrow_mut().props.insert(k.clone(), v);
+                    }
                 }
                 Ok(Value::Object(o))
+            }
+            Expr::Generator { name: _, params, body } => {
+                let f = Rc::new(Function { name: None, params: params.clone(), body: body.clone(), env: env.clone() });
+                Ok(Value::Native(Rc::new(move |it, args, this| {
+                    it.yield_stack.push(Vec::new());
+                    let _ = it.call_value(&Value::Func(f.clone()), this, args);
+                    let values = it.yield_stack.pop().unwrap_or_default();
+                    Ok(iterator_object(values))
+                })))
+            }
+            Expr::Yield(value) => {
+                let v = match value { Some(e) => self.eval(e, env, this)?, None => Value::Undefined };
+                if let Some(stack) = self.yield_stack.last_mut() {
+                    if stack.len() < 10000 { stack.push(v.clone()); }
+                }
+                Ok(v)
             }
             Expr::Function { name: _, params, body } => Ok(Value::Func(Rc::new(Function {
                 name: None, params: params.clone(), body: body.clone(), env: env.clone(),
@@ -1004,6 +1220,18 @@ impl Interp {
                 }
             }
             Expr::Assign { op, left, right } => {
+                if matches!(op.as_str(), "??=" | "||=" | "&&=") {
+                    let current = self.eval(left, env.clone(), this.clone())?;
+                    let assign = match op.as_str() {
+                        "??=" => matches!(current, Value::Undefined | Value::Null),
+                        "||=" => !truthy(&current),
+                        _ => truthy(&current),
+                    };
+                    if !assign { return Ok(current); }
+                    let value = self.eval(right, env.clone(), this.clone())?;
+                    self.assign(left, value.clone(), env, this)?;
+                    return Ok(value);
+                }
                 let r = self.eval(right, env.clone(), this.clone())?;
                 let value = if op == "=" { r } else {
                     let l = self.eval(left, env.clone(), this.clone())?;
@@ -1023,20 +1251,62 @@ impl Interp {
             }
             Expr::Member { obj, prop, .. } => {
                 let o = self.eval(obj, env, this)?;
+                if matches!(o, Value::Undefined | Value::Null) { return Ok(Value::Undefined); }
                 self.get_prop(o, prop).ok_or_else(|| Value::Str(format!("undefined property {prop}")))
             }
             Expr::Index { obj, index } => {
                 let o = self.eval(obj, env.clone(), this.clone())?;
+                if matches!(o, Value::Undefined | Value::Null) { return Ok(Value::Undefined); }
                 let k = to_string(&self.eval(index, env, this)?);
                 self.get_prop(o, &k).ok_or_else(|| Value::Str(format!("undefined property {k}")))
+            }
+            Expr::OptionalMember { obj, prop, .. } => {
+                let o = self.eval(obj, env, this)?;
+                if matches!(o, Value::Undefined | Value::Null) { return Ok(Value::Undefined); }
+                self.get_prop(o, prop).ok_or_else(|| Value::Str(format!("undefined property {prop}")))
+            }
+            Expr::OptionalIndex { obj, index } => {
+                let o = self.eval(obj, env.clone(), this.clone())?;
+                if matches!(o, Value::Undefined | Value::Null) { return Ok(Value::Undefined); }
+                let k = to_string(&self.eval(index, env, this)?);
+                self.get_prop(o, &k).ok_or_else(|| Value::Str(format!("undefined property {k}")))
+            }
+            Expr::OptionalCall { callee, args } => {
+                let f = self.eval(callee, env.clone(), this.clone())?;
+                if matches!(f, Value::Undefined | Value::Null) { return Ok(Value::Undefined); }
+                let mut vals = Vec::new();
+                for a in args {
+                    if let Expr::Spread(inner) = a {
+                        let v = self.eval(inner, env.clone(), this.clone())?;
+                        vals.extend(self.values(&v));
+                    } else { vals.push(self.eval(a, env.clone(), this.clone())?); }
+                }
+                let recv = match &**callee {
+                    Expr::Member { obj, .. } | Expr::Index { obj, .. } | Expr::OptionalMember { obj, .. } | Expr::OptionalIndex { obj, .. } => self.eval(obj, env, this)?,
+                    _ => Value::Undefined,
+                };
+                self.call_value(&f, recv, &vals)
+            }
+            Expr::Spread(inner) => self.eval(inner, env, this),
+            Expr::Template(parts) => {
+                let mut out = String::new();
+                for part in parts { out.push_str(&to_string(&self.eval(part, env.clone(), this.clone())?)); }
+                Ok(Value::Str(out))
             }
             Expr::Call { callee, args } => {
                 let f = self.eval(callee, env.clone(), this.clone())?;
                 let mut vals = Vec::new();
-                for a in args { vals.push(self.eval(a, env.clone(), this.clone())?); }
+                for a in args {
+                    if let Expr::Spread(inner) = a {
+                        let v = self.eval(inner, env.clone(), this.clone())?;
+                        vals.extend(self.values(&v));
+                    } else { vals.push(self.eval(a, env.clone(), this.clone())?); }
+                }
                 // Method calls need their object as `this`.
                 let recv = match &**callee {
-                    Expr::Member { obj, .. } | Expr::Index { obj, .. } => self.eval(obj, env, this.clone())?,
+                    Expr::Member { obj, .. } | Expr::Index { obj, .. } | Expr::OptionalMember { obj, .. } | Expr::OptionalIndex { obj, .. } => {
+                        if matches!(&**obj, Expr::Ident(name) if name == "super") { this.clone() } else { self.eval(obj, env, this.clone())? }
+                    }
                     _ => Value::Undefined,
                 };
                 self.call_value(&f, recv, &vals)
@@ -1044,7 +1314,12 @@ impl Interp {
             Expr::New { callee, args } => {
                 let f = self.eval(callee, env.clone(), this.clone())?;
                 let mut vals = Vec::new();
-                for a in args { vals.push(self.eval(a, env.clone(), this.clone())?); }
+                for a in args {
+                    if let Expr::Spread(inner) = a {
+                        let v = self.eval(inner, env.clone(), this.clone())?;
+                        vals.extend(self.values(&v));
+                    } else { vals.push(self.eval(a, env.clone(), this.clone())?); }
+                }
                 match &f {
                     Value::Func(_fun) => {
                         let obj = Value::Object(JsObject::new(ObjKind::Plain));
@@ -1052,6 +1327,13 @@ impl Interp {
                         Ok(obj)
                     }
                     Value::Native(n) => n(self, &vals, Value::Undefined),
+                    Value::Object(o) => {
+                        let constructor = { o.borrow().props.get("__construct").cloned() };
+                        match constructor {
+                            Some(Value::Native(n)) => n(self, &vals, Value::Undefined),
+                            _ => Err(Value::Str("not a constructor".into())),
+                        }
+                    }
                     _ => Err(Value::Str("not a constructor".into())),
                 }
             }
@@ -1081,7 +1363,11 @@ impl Interp {
             Value::Func(fun) => {
                 let local = Env::new(Some(fun.env.clone()));
                 for (i, p) in fun.params.iter().enumerate() {
-                    local.borrow_mut().define(p, args.get(i).cloned().unwrap_or(Value::Undefined));
+                    if let Some(name) = p.strip_prefix("...") {
+                        local.borrow_mut().define(name, Value::Object(array_of(args.get(i..).unwrap_or(&[]).to_vec())));
+                    } else {
+                        local.borrow_mut().define(p, args.get(i).cloned().unwrap_or(Value::Undefined));
+                    }
                 }
                 local.borrow_mut().define("arguments", {
                     let o = JsObject::new(ObjKind::Array);
@@ -1100,10 +1386,24 @@ impl Interp {
         }
     }
 
+    fn primitive_then(value: Value) -> NativeFn {
+        Rc::new(move |it, a, _| {
+            let result = match a.first() {
+                Some(f) => it.call_value(f, Value::Undefined, &[value.clone()])?,
+                None => value.clone(),
+            };
+            Ok(promise_of(result))
+        })
+    }
+
     fn get_prop(&mut self, v: Value, key: &str) -> Option<Value> {
         match &v {
-            Value::Str(s) => return string_prop(s, key),
+            Value::Str(s) => {
+                if key == "then" { return Some(Value::Native(Self::primitive_then(v.clone()))); }
+                return string_prop(s, key);
+            }
             Value::Num(n) => {
+                if key == "then" { return Some(Value::Native(Self::primitive_then(v.clone()))); }
                 if key == "toFixed" {
                     let value = *n;
                     return Some(Value::Native(Rc::new(move |_, a, _| {
@@ -1113,7 +1413,10 @@ impl Interp {
                 }
                 return None;
             }
-            Value::Bool(_) => return None,
+            Value::Bool(_) => {
+                if key == "then" { return Some(Value::Native(Self::primitive_then(v.clone()))); }
+                return None;
+            }
             Value::Object(o) => {
                 let b = o.borrow();
                 match b.kind {
@@ -1181,15 +1484,31 @@ impl Interp {
                     ObjKind::Location => return self.location_prop(key),
                     ObjKind::Event => return b.props.get(key).cloned(),
                     ObjKind::Array => {
+                        if key == "Symbol.iterator" {
+                            let values: Vec<Value> = (0..to_num(b.props.get("length").unwrap_or(&Value::Num(0.0))) as usize)
+                                .map(|i| b.props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect();
+                            return Some(Value::Native(Rc::new(move |_, _, _| Ok(iterator_object(values.clone())))));
+                        }
                         if let Some(p) = b.props.get(key) { return Some(p.clone()); }
                         if let Some(f) = array_prop(key) { return Some(Value::Native(f)); }
                     }
                     ObjKind::Plain => {
+                        if key == "Symbol.iterator" && b.props.contains_key("next") {
+                            return Some(Value::Native(Rc::new(move |_, _, this| Ok(this))));
+                        }
                         if let Some(p) = b.props.get(key) { return Some(p.clone()); }
+                        if key != "__proto__" {
+                            let parent = b.props.get("__proto__").cloned();
+                            drop(b);
+                            if let Some(Value::Object(proto)) = parent {
+                                return self.get_prop(Value::Object(proto), key);
+                            }
+                        }
                     }
                 }
             }
             Value::Native(_) => {
+                if key == "iterator" { return Some(Value::Str("Symbol.iterator".into())); }
                 if key == "isFinite" {
                     return Some(Value::Native(Rc::new(|_, a, _| {
                         Ok(Value::Bool(a.first().map(to_num).map(|n| n.is_finite()).unwrap_or(false)))
@@ -1891,6 +2210,32 @@ fn xpath_evaluate(it: &mut Interp, context: NodeId, expr: &str) -> Value {
         *i += 1;
         Ok(value)
     })));
+    Value::Object(o)
+}
+
+fn iterator_object(values: Vec<Value>) -> Value {
+    let o = JsObject::new(ObjKind::Plain);
+    let index = Rc::new(RefCell::new(0usize));
+    let cursor = index.clone();
+    let items = values.clone();
+    o.borrow_mut().props.insert("next".into(), Value::Native(Rc::new(move |_, _, _| {
+        let mut i = cursor.borrow_mut();
+        let entry = JsObject::new(ObjKind::Plain);
+        if *i < items.len() {
+            entry.borrow_mut().props.insert("value".into(), items[*i].clone());
+            entry.borrow_mut().props.insert("done".into(), Value::Bool(false));
+            *i += 1;
+        } else {
+            entry.borrow_mut().props.insert("value".into(), Value::Undefined);
+            entry.borrow_mut().props.insert("done".into(), Value::Bool(true));
+        }
+        Ok(Value::Object(entry))
+    })));
+    let cursor = index.clone();
+    o.borrow_mut().props.insert("__values".into(), Value::Native(Rc::new(move |_, _, _| {
+        Ok(Value::Object(array_of(values.clone())))
+    })));
+    let _ = cursor;
     Value::Object(o)
 }
 

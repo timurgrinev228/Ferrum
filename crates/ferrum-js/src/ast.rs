@@ -22,6 +22,13 @@ pub enum Expr {
     New { callee: Box<Expr>, args: Vec<Expr> },
     Member { obj: Box<Expr>, prop: String, computed: bool },
     Index { obj: Box<Expr>, index: Box<Expr> },
+    OptionalMember { obj: Box<Expr>, prop: String, computed: bool },
+    OptionalIndex { obj: Box<Expr>, index: Box<Expr> },
+    OptionalCall { callee: Box<Expr>, args: Vec<Expr> },
+    Spread(Box<Expr>),
+    Yield(Option<Box<Expr>>),
+    Generator { name: Option<String>, params: Vec<String>, body: Vec<Stmt> },
+    Template(Vec<Expr>),
     Sequence(Vec<Expr>),
 }
 
@@ -29,9 +36,18 @@ pub enum Expr {
 pub enum ArrowBody { Expr(Box<Expr>), Block(Vec<Stmt>) }
 
 #[derive(Clone, Debug)]
+pub enum Pat {
+    Ident(String),
+    Array(Vec<(Pat, Option<Expr>)>),
+    Object(Vec<(String, Pat, Option<Expr>)>),
+    Rest(Box<Pat>),
+}
+
+#[derive(Clone, Debug)]
 pub enum Stmt {
     Expr(Expr),
     Var { kind: String, name: String, init: Option<Expr> },
+    VarPat { kind: String, pattern: Pat, init: Option<Expr> },
     Block(Vec<Stmt>),
     If { cond: Expr, then: Box<Stmt>, otherwise: Option<Box<Stmt>> },
     While { cond: Expr, body: Box<Stmt> },
@@ -40,6 +56,9 @@ pub enum Stmt {
     ForIn { name: String, iterable: Expr, body: Box<Stmt> },
     ForOf { name: String, iterable: Expr, body: Box<Stmt> },
     Function { name: String, params: Vec<String>, body: Vec<Stmt> },
+    GeneratorFunction { name: String, params: Vec<String>, body: Vec<Stmt> },
+    Class { name: String, parent: Option<Expr>, methods: Vec<(String, Expr)>, statics: Vec<(String, Expr)> },
+    Switch { expr: Expr, cases: Vec<(Option<Expr>, Vec<Stmt>)> },
     Return(Option<Expr>),
     Break,
     Continue,

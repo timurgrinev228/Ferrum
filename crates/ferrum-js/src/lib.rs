@@ -243,6 +243,64 @@ mod tests {
     }
 
     #[test]
+    fn optional_chaining_and_nullish_assignment() {
+        let out = run("let o={a:{b:2}, f(){return 3}}; let nil=null; \
+            console.log(o?.a?.b, nil?.a?.b, o?.['a']?.b, nil?.f?.()); \
+            let a=null; a??=5; let b=0; b||=7; let c=1; c&&=9; let d=2; d??=8; \
+            console.log(a,b,c,d);");
+        assert_eq!(out, "log: 2 undefined 2 undefined\nlog: 5 7 9 2");
+    }
+
+    #[test]
+    fn spread_and_rest() {
+        let out = run("let a=[1,2]; let b=[...a,3]; \
+            function f(x,...rest){ return x+':'+rest.join(','); } \
+            let o={...{x:1,y:2}, z:3}; \
+            console.log(b.join(','), f(1,2,3), Math.max(...a), o.x+o.y+o.z);");
+        assert_eq!(out, "log: 1,2,3 1:2,3 2 6");
+    }
+
+    #[test]
+    fn classes_extends_and_super() {
+        let out = run("class A { constructor(x){ this.x=x; } get(){ return this.x; } static tag(){ return 'A'; } } \
+            class B extends A { get(){ return super.get()*2; } } \
+            let b=new B(4); console.log(b.x, b.get(), B.tag(), A.tag());");
+        assert_eq!(out, "log: 4 8 A A");
+    }
+
+    #[test]
+    fn destructuring_and_templates() {
+        let out = run("const o={a:1,b:9,c:3}; const {a,b:ren=5,...rest}=o; \
+            const arr=[10,20,30,40]; const [x,,z=99,...tail]=arr; \
+            const name='world'; console.log(a,ren,z,tail.join(','),JSON.stringify(rest)); \
+            console.log(`hello ${name} ${1+2}`);");
+        assert_eq!(out, "log: 1 9 30 40 {\"c\":3}\nlog: hello world 3");
+    }
+
+    #[test]
+    fn switch_async_and_catch_without_param() {
+        let out = run("let v=2; switch(v){ case 1: console.log('one'); break; case 2: console.log('two'); default: console.log('fall'); } \
+            async function f(){ return 7; } f().then(x=>console.log('async'+x)); \
+            try { throw 'x'; } catch { console.log('caught'); }");
+        assert_eq!(out, "log: two\nlog: fall\nlog: async7\nlog: caught");
+    }
+
+    #[test]
+    fn generators_and_iterators() {
+        let out = run("function* gen(){ yield 1; yield 2; yield 3; } \
+            let it=gen(); console.log(it.next().value, it.next().value, it.next().done); \
+            let seen=[]; for(let v of gen()) seen.push(v); console.log(seen.join(',')); \
+            let arr=[4,5][Symbol.iterator](); console.log(arr.next().value, arr.next().value);");
+        assert_eq!(out, "log: 1 2 false\nlog: 1,2,3\nlog: 4 5");
+    }
+
+    #[test]
+    fn intl_number_format() {
+        let out = run("console.log(new Intl.NumberFormat('en-US').format(1234567.5));");
+        assert_eq!(out, "log: 1,234,567.50");
+    }
+
+    #[test]
     fn strings_and_conditionals() {
         assert_eq!(run("let s='Hello'.toLowerCase(); console.log(s.includes('ell') ? 'yes':'no');"), "log: yes");
     }

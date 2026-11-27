@@ -12,6 +12,13 @@ pub fn parse(src: &str) -> PResult<Vec<Stmt>> {
     p.program()
 }
 
+pub fn parse_expression(src: &str) -> PResult<Expr> {
+    let mut p = Parser { toks: lex(src), pos: 0 };
+    let expression = p.expr(0)?;
+    if p.cur().kind != Kind::Eof { return Err(format!("unexpected token {:?}", p.cur().text)); }
+    Ok(expression)
+}
+
 impl Parser {
     fn cur(&self) -> &Token { &self.toks[self.pos] }
     fn kind_ok(t: &Token, s: &str) -> bool {
@@ -44,12 +51,20 @@ impl Parser {
                 let kind = self.cur().text.clone(); self.pos += 1;
                 self.var_decl(&kind, true)
             }
+            "async" if matches!(self.toks.get(self.pos + 1).map(|t| t.text.as_str()), Some("function")) => {
+                self.pos += 1;
+                self.statement()
+            }
             "function" => {
                 self.pos += 1;
+                let generator = self.eat("*");
                 let name = self.ident()?;
                 let (params, body) = self.function_tail()?;
-                Ok(Stmt::Function { name, params, body })
+                if generator { Ok(Stmt::GeneratorFunction { name, params, body }) }
+                else { Ok(Stmt::Function { name, params, body }) }
             }
+            "class" => self.class_stmt(),
+            "switch" => self.switch_stmt(),
             "if" => {
                 self.pos += 1;
                 self.expect("(")?;
@@ -108,23 +123,67 @@ impl Parser {
         Ok(out)
     }
     fn var_decl(&mut self, kind: &str, semicolon: bool) -> PResult<Stmt> {
-        let name = self.ident()?;
-        let init = if self.eat("=") { Some(self.expr(1)?) } else { None };
-        while self.eat(",") {
-            let n = self.ident()?;
-            let v = if self.eat("=") { Some(self.expr(1)?) } else { None };
-            // Multiple declarators become separate statements via a sequence.
-            let _ = (n, v);
+        let mut declarations = Vec::new();
+        loop {
+            let pattern = self.pattern()?;
+            let init = if self.eat("=") { Some(self.expr(1)?) } else { None };
+            declarations.push(Stmt::VarPat { kind: kind.to_string(), pattern, init });
+            if !self.eat(",") { break; }
         }
         if semicolon { self.eat(";"); }
-        Ok(Stmt::Var { kind: kind.to_string(), name, init })
+        if declarations.len() == 1 { Ok(declarations.remove(0)) } else { Ok(Stmt::Block(declarations)) }
+    }
+    fn pattern(&mut self) -> PResult<Pat> {
+        if self.eat("...") { return Ok(Pat::Rest(Box::new(self.pattern()?))); }
+        if self.is("[") {
+            self.pos += 1;
+            let mut items = Vec::new();
+            while !self.is("]") && self.cur().kind != Kind::Eof {
+                if self.is(",") {
+                    items.push((Pat::Ident("_".into()), None));
+                    self.pos += 1;
+                    continue;
+                }
+                let pattern = self.pattern()?;
+                let default = if self.eat("=") { Some(self.expr(1)?) } else { None };
+                items.push((pattern, default));
+                if !self.eat(",") { break; }
+            }
+            self.expect("]")?;
+            return Ok(Pat::Array(items));
+        }
+        if self.is("{") {
+            self.pos += 1;
+            let mut items = Vec::new();
+            while !self.is("}") && self.cur().kind != Kind::Eof {
+                if self.eat("...") {
+                    items.push(("...".into(), Pat::Rest(Box::new(Pat::Ident(self.ident()?))), None));
+                } else {
+                    let key = self.ident()?;
+                    let (name, default) = if self.eat(":") {
+                        let pattern = self.pattern()?;
+                        let default = if self.eat("=") { Some(self.expr(1)?) } else { None };
+                        (pattern, default)
+                    } else {
+                        let default = if self.eat("=") { Some(self.expr(1)?) } else { None };
+                        (Pat::Ident(key.clone()), default)
+                    };
+                    items.push((key, name, default));
+                }
+                if !self.eat(",") { break; }
+            }
+            self.expect("}")?;
+            return Ok(Pat::Object(items));
+        }
+        Ok(Pat::Ident(self.ident()?))
     }
     fn function_tail(&mut self) -> PResult<(Vec<String>, Vec<Stmt>)> {
         self.expect("(")?;
         let mut params = Vec::new();
         if !self.is(")") {
             loop {
-                params.push(self.ident()?);
+                if self.eat("...") { params.push(format!("...{}", self.ident()?)); }
+                else { params.push(self.ident()?); }
                 if !self.eat(",") { break; }
             }
         }
@@ -166,7 +225,7 @@ impl Parser {
         loop {
             if self.cur().kind != Kind::Punct { break; }
             let (op, prec, right_assoc) = match self.cur().text.as_str() {
-                "=" | "+=" | "-=" | "*=" | "/=" | "%=" => (self.cur().text.clone(), 1, true),
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "??=" | "||=" | "&&=" => (self.cur().text.clone(), 1, true),
                 "?" => ("?".into(), 2, true),
                 "??" => ("??".into(), 3, false),
                 "||" => ("||".into(), 4, false),
@@ -195,7 +254,7 @@ impl Parser {
             let next_min = if right_assoc { prec } else { prec + 1 };
             let right = self.expr(next_min)?;
             left = match op.as_str() {
-                "=" | "+=" | "-=" | "*=" | "/=" | "%=" => Expr::Assign { op, left: Box::new(left), right: Box::new(right) },
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "??=" | "||=" | "&&=" => Expr::Assign { op, left: Box::new(left), right: Box::new(right) },
                 "&&" | "||" | "??" => Expr::Logical { op, left: Box::new(left), right: Box::new(right) },
                 "," => match left { Expr::Sequence(mut v) => { v.push(right); Expr::Sequence(v) }, _ => Expr::Sequence(vec![left, right]) },
                 _ => Expr::Binary { op, left: Box::new(left), right: Box::new(right) },
@@ -206,13 +265,19 @@ impl Parser {
 
     fn unary(&mut self) -> PResult<Expr> {
         if (self.cur().kind == Kind::Punct && matches!(self.cur().text.as_str(), "!" | "-" | "+" | "~"))
-            || (self.cur().kind == Kind::Ident && matches!(self.cur().text.as_str(), "typeof" | "void" | "delete")) {
+            || (self.cur().kind == Kind::Ident && matches!(self.cur().text.as_str(), "typeof" | "void" | "delete" | "await")) {
             let op = self.cur().text.clone(); self.pos += 1;
             return Ok(Expr::Unary { op, expr: Box::new(self.unary()?) });
         }
         if self.is("++") || self.is("--") {
             let op = self.cur().text.clone(); self.pos += 1;
             return Ok(Expr::Update { op, expr: Box::new(self.unary()?), prefix: true });
+        }
+        if self.eat("yield") {
+            let value = if self.is(";") || self.is(")") || self.is("}") || self.is(",") || self.cur().kind == Kind::Eof {
+                None
+            } else { Some(Box::new(self.expr(1)?)) };
+            return Ok(Expr::Yield(value));
         }
         if self.eat("new") {
             let callee = self.new_target()?;
@@ -249,6 +314,19 @@ impl Parser {
     fn postfix(&mut self) -> PResult<Expr> {
         let mut e = self.primary()?;
         loop {
+            if self.eat("?.") {
+                if self.eat("(") {
+                    let args = self.args_after_open()?;
+                    e = Expr::OptionalCall { callee: Box::new(e), args };
+                } else if self.eat("[") {
+                    let index = self.expr(0)?;
+                    self.expect("]")?;
+                    e = Expr::OptionalIndex { obj: Box::new(e), index: Box::new(index) };
+                } else {
+                    e = Expr::OptionalMember { obj: Box::new(e), prop: self.ident()?, computed: false };
+                }
+                continue;
+            }
             if self.eat(".") {
                 e = Expr::Member { obj: Box::new(e), prop: self.ident()?, computed: false };
             } else if self.eat("[") {
@@ -266,10 +344,14 @@ impl Parser {
 
     fn args(&mut self) -> PResult<Vec<Expr>> {
         self.expect("(")?;
+        self.args_after_open()
+    }
+    fn args_after_open(&mut self) -> PResult<Vec<Expr>> {
         let mut out = Vec::new();
         if !self.is(")") {
             loop {
-                out.push(self.expr(1)?);
+                if self.eat("...") { out.push(Expr::Spread(Box::new(self.expr(1)?))); }
+                else { out.push(self.expr(1)?); }
                 if !self.eat(",") { break; }
             }
         }
@@ -281,7 +363,8 @@ impl Parser {
         let t = self.cur().clone();
         match t.kind {
             Kind::Num => { self.pos += 1; Ok(Expr::Num(t.num)) }
-            Kind::Str | Kind::Template => { self.pos += 1; Ok(Expr::Str(t.text)) }
+            Kind::Str => { self.pos += 1; Ok(Expr::Str(t.text)) }
+            Kind::Template => { self.pos += 1; parse_template(&t.text) }
             Kind::Ident => {
                 if t.text == "true" { self.pos += 1; return Ok(Expr::Bool(true)); }
                 if t.text == "false" { self.pos += 1; return Ok(Expr::Bool(false)); }
@@ -289,9 +372,15 @@ impl Parser {
                 if t.text == "this" { self.pos += 1; return Ok(Expr::This); }
                 if t.text == "function" {
                     self.pos += 1;
+                    let generator = self.eat("*");
                     let name = if self.cur().kind == Kind::Ident { Some(self.ident()?) } else { None };
                     let (params, body) = self.function_tail()?;
-                    return Ok(Expr::Function { name, params, body });
+                    return if generator { Ok(Expr::Generator { name, params, body }) }
+                        else { Ok(Expr::Function { name, params, body }) };
+                }
+                if t.text == "async" && matches!(self.toks.get(self.pos + 1).map(|x| x.text.as_str()), Some("function")) {
+                    self.pos += 1;
+                    return self.primary();
                 }
                 self.pos += 1;
                 if self.is("=>") {
@@ -327,7 +416,8 @@ impl Parser {
                     let mut items = Vec::new();
                     if !self.is("]") {
                         loop {
-                            items.push(self.expr(1)?);
+                            if self.eat("...") { items.push(Expr::Spread(Box::new(self.expr(1)?))); }
+                            else { items.push(self.expr(1)?); }
                             if !self.eat(",") { break; }
                         }
                     }
@@ -338,6 +428,12 @@ impl Parser {
                     self.pos += 1;
                     let mut props = Vec::new();
                     while !self.is("}") && self.cur().kind != Kind::Eof {
+                        if self.eat("...") {
+                            let value = self.expr(1)?;
+                            props.push(("...".into(), value));
+                            if !self.eat(",") { break; }
+                            continue;
+                        }
                         let key = if self.cur().kind == Kind::Str || self.cur().kind == Kind::Num {
                             let k = self.cur().text.clone(); self.pos += 1; k
                         } else { self.ident()? };
@@ -360,6 +456,85 @@ impl Parser {
             Kind::Eof => Err("unexpected EOF".into()),
         }
     }
+    fn class_stmt(&mut self) -> PResult<Stmt> {
+        self.expect("class")?;
+        let name = self.ident()?;
+        let parent = if self.eat("extends") { Some(self.postfix()?) } else { None };
+        self.expect("{")?;
+        let mut methods = Vec::new();
+        let mut statics = Vec::new();
+        while !self.is("}") && self.cur().kind != Kind::Eof {
+            let is_static = self.eat("static");
+            let key = if self.cur().kind == Kind::Str || self.cur().kind == Kind::Num {
+                let k = self.cur().text.clone(); self.pos += 1; k
+            } else { self.ident()? };
+            let (params, body) = self.function_tail()?;
+            let function = Expr::Function { name: Some(key.clone()), params, body };
+            if is_static { statics.push((key, function)); } else { methods.push((key, function)); }
+        }
+        self.expect("}")?;
+        Ok(Stmt::Class { name, parent, methods, statics })
+    }
+
+    fn switch_stmt(&mut self) -> PResult<Stmt> {
+        self.expect("switch")?;
+        self.expect("(")?;
+        let expr = self.expr(0)?;
+        self.expect(")")?;
+        self.expect("{")?;
+        let mut cases = Vec::new();
+        while !self.is("}") && self.cur().kind != Kind::Eof {
+            let label = if self.eat("case") {
+                let value = self.expr(1)?;
+                self.expect(":")?;
+                Some(value)
+            } else if self.eat("default") {
+                self.expect(":")?;
+                None
+            } else { return Err(format!("expected case/default, got {:?}", self.cur().text)); };
+            let mut body = Vec::new();
+            while !self.is("case") && !self.is("default") && !self.is("}") && self.cur().kind != Kind::Eof {
+                body.push(self.statement()?);
+            }
+            cases.push((label, body));
+        }
+        self.expect("}")?;
+        Ok(Stmt::Switch { expr, cases })
+    }
+}
+
+fn parse_template(text: &str) -> PResult<Expr> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        if start > 0 { parts.push(Expr::Str(rest[..start].to_string())); }
+        let inner = &rest[start + 2..];
+        let bytes = inner.as_bytes();
+        let mut depth = 1usize;
+        let mut end = bytes.len();
+        let mut quote = 0u8;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if quote != 0 {
+                if c == b'\\' { i += 2; continue; }
+                if c == quote { quote = 0; }
+            } else if c == b'"' || c == b'\'' || c == b'`' {
+                quote = c;
+            } else if c == b'{' {
+                depth += 1;
+            } else if c == b'}' {
+                depth -= 1;
+                if depth == 0 { end = i; break; }
+            }
+            i += 1;
+        }
+        parts.push(parse_expression(&inner[..end])?);
+        rest = if end < bytes.len() { &inner[end + 1..] } else { "" };
+    }
+    if !rest.is_empty() { parts.push(Expr::Str(rest.to_string())); }
+    if parts.is_empty() { parts.push(Expr::Str(String::new())); }
+    Ok(Expr::Template(parts))
 }
 
 impl Expr {

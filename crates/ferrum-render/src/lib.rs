@@ -428,6 +428,191 @@ impl Raster {
         }
     }
 
+    pub fn draw_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        self.rect(x, y, w, h, color);
+    }
+
+    pub fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32, thickness: i32) {
+        let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+        let t = thickness.max(1);
+        for i in 0..=steps {
+            let x = x0 + ((x1 - x0) * i / steps);
+            let y = y0 + ((y1 - y0) * i / steps);
+            self.rect(x - t / 2, y - t / 2, t, t, color);
+        }
+    }
+
+    pub fn draw_circle(&mut self, cx: i32, cy: i32, r: i32, color: u32) {
+        self.draw_ellipse(cx, cy, r, r, color);
+    }
+
+    pub fn draw_ellipse(&mut self, cx: i32, cy: i32, rx: i32, ry: i32, color: u32) {
+        if rx <= 0 || ry <= 0 { return; }
+        for dy in -ry..=ry {
+            let ratio = 1.0 - (dy as f32 / ry as f32).powi(2);
+            if ratio <= 0.0 { continue; }
+            let half = (rx as f32 * ratio.sqrt()).round() as i32;
+            self.rect(cx - half, cy + dy, half * 2 + 1, 1, color);
+        }
+    }
+
+    pub fn draw_polygon(&mut self, points: &[(f32, f32)], color: u32) {
+        if points.len() < 3 { return; }
+        let min_y = points.iter().map(|p| p.1.floor() as i32).min().unwrap();
+        let max_y = points.iter().map(|p| p.1.ceil() as i32).max().unwrap();
+        for y in min_y..=max_y {
+            let sample = y as f32 + 0.5;
+            let mut xs = Vec::new();
+            for i in 0..points.len() {
+                let (x0, y0) = points[i];
+                let (x1, y1) = points[(i + 1) % points.len()];
+                if (y0 <= sample && sample < y1) || (y1 <= sample && sample < y0) {
+                    xs.push(x0 + (sample - y0) / (y1 - y0) * (x1 - x0));
+                }
+            }
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            for pair in xs.chunks_exact(2) {
+                let x0 = pair[0].ceil() as i32;
+                let x1 = pair[1].floor() as i32;
+                if x1 >= x0 { self.rect(x0, y, x1 - x0 + 1, 1, color); }
+            }
+        }
+    }
+
+    /// Minimal path renderer: M/L/H/V/C/Q/Z, cubic and quadratic curves are
+    /// flattened into short line segments.
+    pub fn draw_path(&mut self, d: &str, color: u32) {
+        let bytes = d.as_bytes();
+        let mut i = 0;
+        let mut cursor = (0.0f32, 0.0f32);
+        let mut start = (0.0f32, 0.0f32);
+        let mut current: Vec<(f32, f32)> = Vec::new();
+        let mut command = 'M';
+        let mut numbers = Vec::new();
+        let read_number = |bytes: &[u8], i: &mut usize| -> Option<f32> {
+            while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') { *i += 1; }
+            let begin = *i;
+            while *i < bytes.len() {
+                let c = bytes[*i];
+                if c.is_ascii_digit() || c == b'-' || c == b'+' || c == b'.' || c == b'e' || c == b'E' { *i += 1; }
+                else { break; }
+            }
+            if begin == *i { return None; }
+            std::str::from_utf8(&bytes[begin..*i]).ok()?.parse().ok()
+        };
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') { i += 1; }
+            if i >= bytes.len() { break; }
+            if bytes[i].is_ascii_alphabetic() {
+                if !numbers.is_empty() {
+                    self.exec_path_command(command, &numbers, &mut cursor, &mut start, &mut current, color);
+                    numbers.clear();
+                }
+                command = bytes[i] as char;
+                i += 1;
+                if command == 'Z' || command == 'z' {
+                    if current.len() >= 3 { self.draw_polygon(&current, color); }
+                    current.clear();
+                    cursor = start;
+                    continue;
+                }
+                continue;
+            }
+            if let Some(n) = read_number(bytes, &mut i) { numbers.push(n); }
+            else { i += 1; }
+        }
+        if !numbers.is_empty() {
+            self.exec_path_command(command, &numbers, &mut cursor, &mut start, &mut current, color);
+        }
+    }
+
+    fn exec_path_command(
+        &mut self, command: char, nums: &[f32], cursor: &mut (f32, f32),
+        start: &mut (f32, f32), path: &mut Vec<(f32, f32)>, color: u32,
+    ) {
+        match command {
+            'M' | 'm' => {
+                if nums.len() < 2 { return; }
+                if path.len() >= 3 { self.draw_polygon(path, color); }
+                path.clear();
+                *cursor = (nums[0], nums[1]);
+                *start = *cursor;
+                path.push(*cursor);
+            }
+            'L' | 'l' => {
+                for pair in nums.chunks_exact(2) {
+                    *cursor = (pair[0], pair[1]);
+                    path.push(*cursor);
+                    self.draw_line(cursor.0.round() as i32, cursor.1.round() as i32,
+                        cursor.0.round() as i32, cursor.1.round() as i32, color, 1);
+                }
+            }
+            'H' | 'h' => {
+                for &x in nums { cursor.0 = x; path.push(*cursor); }
+            }
+            'V' | 'v' => {
+                for &y in nums { cursor.1 = y; path.push(*cursor); }
+            }
+            'C' | 'c' => {
+                for seg in nums.chunks_exact(6) {
+                    let p0 = *cursor;
+                    let p1 = (seg[0], seg[1]);
+                    let p2 = (seg[2], seg[3]);
+                    let p3 = (seg[4], seg[5]);
+                    for step in 1..=16 {
+                        let t = step as f32 / 16.0;
+                        let u = 1.0 - t;
+                        let x = u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0;
+                        let y = u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1;
+                        path.push((x, y));
+                    }
+                    *cursor = p3;
+                }
+            }
+            'Q' | 'q' => {
+                for seg in nums.chunks_exact(4) {
+                    let p0 = *cursor;
+                    let p1 = (seg[0], seg[1]);
+                    let p2 = (seg[2], seg[3]);
+                    for step in 1..=12 {
+                        let t = step as f32 / 12.0;
+                        let u = 1.0 - t;
+                        let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
+                        let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
+                        path.push((x, y));
+                    }
+                    *cursor = p2;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn draw_gradient(&mut self, x: i32, y: i32, w: i32, h: i32, stops: &[(f32, u32)], horizontal: bool) {
+        if stops.is_empty() || w <= 0 || h <= 0 { return; }
+        let length = if horizontal { w as f32 } else { h as f32 };
+        let count = if horizontal { w } else { h };
+        for i in 0..count {
+            let t = i as f32 / length.max(1.0);
+            let mut left = stops[0];
+            let mut right = stops[stops.len() - 1];
+            for pair in stops.windows(2) {
+                if t >= pair[0].0 && t <= pair[1].0 { left = pair[0]; right = pair[1]; break; }
+            }
+            let span = (right.0 - left.0).max(0.001);
+            let k = ((t - left.0) / span).clamp(0.0, 1.0);
+            let a = rgba(left.1);
+            let b = rgba(right.1);
+            let channel = |j: usize| -> u8 {
+                (a[j] as f32 * (1.0 - k) + b[j] as f32 * k).round() as u8
+            };
+            let color = (channel(3) as u32) << 24 | (channel(0) as u32) << 16
+                | (channel(1) as u32) << 8 | channel(2) as u32;
+            if horizontal { self.rect(x + i, y, 1, h, color); }
+            else { self.rect(x, y + i, w, 1, color); }
+        }
+    }
+
     /// Draw a text run. `x, y` is the top-left of the line box; glyphs are
     /// placed relative to the font baseline derived from it.
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: u32, size: f32, bold: bool) {
@@ -530,6 +715,28 @@ mod tests {
 
     fn ink(ch: char, size: f32, bold: bool) -> usize {
         coverage(ch, size, bold).iter().filter(|&&v| v > 0).count()
+    }
+
+    #[test]
+    fn svg_primitives_and_gradient() {
+        let mut r = Raster::new(40, 40, 0xffffffff);
+        r.draw_circle(20, 20, 10, 0xff000000);
+        assert_eq!(r.pixels[(20 * 40 + 20) * 4], 0);
+        assert_eq!(r.pixels[(20 * 40 + 2) * 4], 255, "outside the circle stays white");
+
+        let mut p = Raster::new(40, 40, 0xffffffff);
+        p.draw_polygon(&[(0.0, 0.0), (30.0, 0.0), (30.0, 30.0)], 0xff000000);
+        assert_eq!(p.pixels[(10 * 40 + 20) * 4], 0);
+
+        let mut path = Raster::new(40, 40, 0xffffffff);
+        path.draw_path("M2 2 L30 2 L30 30 Z", 0xff000000);
+        assert_eq!(path.pixels[(10 * 40 + 20) * 4], 0);
+
+        let mut grad = Raster::new(20, 10, 0xffffffff);
+        grad.draw_gradient(0, 0, 20, 10, &[(0.0, 0xffff0000), (1.0, 0xff0000ff)], true);
+        let left = grad.pixels[5 * 4 * 4];
+        let right = grad.pixels[5 * 4 * 4 + 19 * 4];
+        assert!(left > 180 && right < 80, "gradient ends: {left} {right}");
     }
 
     #[test]

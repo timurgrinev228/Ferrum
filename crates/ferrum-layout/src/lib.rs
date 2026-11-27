@@ -40,6 +40,33 @@ pub struct ImageHint {
     pub rendering: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct GradientRequest {
+    pub node: NodeId,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+    pub horizontal: bool,
+    pub stops: Vec<(f32, u32)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum SvgPrimitive {
+    Rect { x: f32, y: f32, width: f32, height: f32, rx: f32, ry: f32, fill: u32, stroke: u32, stroke_width: f32 },
+    Circle { cx: f32, cy: f32, r: f32, fill: u32, stroke: u32, stroke_width: f32 },
+    Ellipse { cx: f32, cy: f32, rx: f32, ry: f32, fill: u32, stroke: u32, stroke_width: f32 },
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, stroke: u32, stroke_width: f32 },
+    Polyline { points: Vec<(f32, f32)>, stroke: u32, stroke_width: f32 },
+    Polygon { points: Vec<(f32, f32)>, fill: u32, stroke: u32, stroke_width: f32 },
+    Path { d: String, fill: u32, stroke: u32, stroke_width: f32 },
+}
+
+#[derive(Clone, Debug)]
+pub struct SvgShape {
+    pub node: NodeId,
+    pub x: f32, pub y: f32,
+    pub scale_x: f32, pub scale_y: f32,
+    pub primitive: SvgPrimitive,
+}
+
 pub struct Layout {
     pub boxes: Vec<Box>,
     pub runs: Vec<Run>,
@@ -47,6 +74,8 @@ pub struct Layout {
     pub height: f32,
     pub background_images: Vec<BackgroundImage>,
     pub image_hints: Vec<ImageHint>,
+    pub gradients: Vec<GradientRequest>,
+    pub svg_shapes: Vec<SvgShape>,
 }
 
 /// Width of a text run in pixels. Uses the same font metrics as the rasteriser.
@@ -457,6 +486,216 @@ fn parse_shadow(value: &str) -> Option<(f32, f32, f32, u32)> {
     ))
 }
 
+fn lerp_color(a: u32, b: u32, k: f32) -> u32 {
+    let ca = ferrum_render::rgba(a);
+    let cb = ferrum_render::rgba(b);
+    let mix = |i: usize| -> u8 { (ca[i] as f32 * (1.0 - k) + cb[i] as f32 * k).round() as u8 };
+    (mix(3) as u32) << 24 | (mix(0) as u32) << 16 | (mix(1) as u32) << 8 | mix(2) as u32
+}
+
+fn parse_gradient(value: &str) -> Option<(bool, Vec<(f32, u32)>)> {
+    let inner = value.trim().strip_prefix("linear-gradient(")?.strip_suffix(')')?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() < 2 { return None; }
+    let head = parts[0].trim().to_ascii_lowercase();
+    let horizontal = head.contains("to right") || head.contains("to left")
+        || head == "90deg" || head == "270deg";
+    let mut stops = Vec::new();
+    let last = parts.len() - 2;
+    for (i, part) in parts[1..].iter().enumerate() {
+        let (color, position) = match part.rfind(' ') {
+            Some(at) => (part[..at].trim(), part[at + 1..].trim()),
+            None => (part.trim(), ""),
+        };
+        let pos = position.strip_suffix('%')
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|n| (n / 100.0).clamp(0.0, 1.0))
+            .unwrap_or(if last == 0 { 0.0 } else { i as f32 / last as f32 });
+        if let Some(c) = parse_css_color(color) { stops.push((pos, c)); }
+    }
+    if stops.is_empty() { None } else { Some((horizontal, stops)) }
+}
+
+fn svg_attr<'a>(dom: &'a Dom, node: NodeId, name: &str) -> Option<&'a str> {
+    match &dom.nodes[node].kind {
+        ferrum_html::NodeKind::Element { attrs, .. } => attrs.iter()
+            .find(|a| a.0.eq_ignore_ascii_case(name))
+            .map(|a| a.1.as_str()),
+        _ => None,
+    }
+}
+
+fn svg_num(dom: &Dom, node: NodeId, name: &str, default: f32) -> f32 {
+    svg_attr(dom, node, name).and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn svg_color(value: Option<&str>, default: u32) -> u32 {
+    match value {
+        None => default,
+        Some(v) if v == "none" || v == "transparent" => 0,
+        Some(v) => parse_css_color(v).unwrap_or(default),
+    }
+}
+
+fn svg_points(value: &str) -> Vec<(f32, f32)> {
+    let numbers: Vec<f32> = value.split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(|p| p.parse().ok()).collect();
+    numbers.chunks_exact(2).map(|p| (p[0], p[1])).collect()
+}
+
+fn emit_svg_line(l: &mut Layout, x0: f32, y0: f32, x1: f32, y1: f32, color: u32, thickness: f32) {
+    if (color >> 24) == 0 { return; }
+    let steps = ((x1 - x0).abs()).max((y1 - y0).abs()).ceil().max(1.0) as usize;
+    let t = thickness.round().max(1.0) as usize;
+    let mut style = ComputedStyle::default();
+    style.display = Display::None;
+    style.background = color;
+    for i in 0..=steps {
+        let x = (x0 + (x1 - x0) * i as f32 / steps as f32).round() as i32;
+        let y = (y0 + (y1 - y0) * i as f32 / steps as f32).round() as i32;
+        l.push_box(Box {
+            node: None, x: x as f32 - t as f32 * 0.5, y: y as f32 - t as f32 * 0.5,
+            width: t as f32, height: t as f32, style: style.clone(),
+            children: Vec::new(), runs: Vec::new(), z_index: 0,
+        });
+    }
+}
+
+fn collect_svg(
+    l: &mut Layout, dom: &Dom, node: NodeId, x: f32, y: f32, w: f32, h: f32,
+) {
+    let view: Vec<f32> = svg_attr(dom, node, "viewBox").unwrap_or("")
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(|v| v.parse().ok()).collect();
+    let (vx, vy, vw, vh) = if view.len() == 4 {
+        (view[0], view[1], view[2].max(1.0), view[3].max(1.0))
+    } else { (0.0, 0.0, w.max(1.0), h.max(1.0)) };
+    let scale_x = w / vw;
+    let scale_y = h / vh;
+    let map = |px: f32, py: f32| (x + (px - vx) * scale_x, y + (py - vy) * scale_y);
+    for child in dom.nodes[node].children.clone() {
+        let ferrum_html::NodeKind::Element { tag, .. } = &dom.nodes[child].kind else { continue };
+        let fill = svg_color(svg_attr(dom, child, "fill"), 0xff000000);
+        let stroke = svg_color(svg_attr(dom, child, "stroke"), 0);
+        let sw = svg_num(dom, child, "stroke-width", 1.0) * scale_x.max(1.0);
+        let primitive = match tag.as_str() {
+            "rect" => {
+                let rx = svg_num(dom, child, "x", 0.0);
+                let ry = svg_num(dom, child, "y", 0.0);
+                let rw = svg_num(dom, child, "width", 0.0);
+                let rh = svg_num(dom, child, "height", 0.0);
+                let (ax, ay) = map(rx, ry);
+                let mut style = ComputedStyle::default();
+                style.display = Display::None;
+                style.background = fill;
+                if (fill >> 24) != 0 {
+                    l.push_box(Box {
+                        node: Some(child), x: ax, y: ay, width: rw * scale_x, height: rh * scale_y,
+                        style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
+                    });
+                }
+                if (stroke >> 24) != 0 {
+                    let mut border = style.clone();
+                    border.background = 0;
+                    border.border_width = Edge { top: sw, right: sw, bottom: sw, left: sw };
+                    border.border_color = stroke;
+                    l.push_box(Box {
+                        node: None, x: ax, y: ay, width: rw * scale_x, height: rh * scale_y,
+                        style: border, children: Vec::new(), runs: Vec::new(), z_index: 0,
+                    });
+                }
+                Some(SvgPrimitive::Rect {
+                    x: rx, y: ry, width: rw, height: rh,
+                    rx: svg_num(dom, child, "rx", 0.0), ry: svg_num(dom, child, "ry", 0.0),
+                    fill, stroke, stroke_width: sw,
+                })
+            }
+            "circle" | "ellipse" => {
+                let cx = svg_num(dom, child, "cx", 0.0);
+                let cy = svg_num(dom, child, "cy", 0.0);
+                let rx = svg_num(dom, child, "r", svg_num(dom, child, "rx", 0.0));
+                let ry = if tag == "circle" { rx } else { svg_num(dom, child, "ry", 0.0) };
+                let (ax, ay) = map(cx, cy);
+                if (fill >> 24) != 0 && rx > 0.0 && ry > 0.0 {
+                    let mut style = ComputedStyle::default();
+                    style.display = Display::None;
+                    style.background = fill;
+                    let half_h = (ry * scale_y).round() as i32;
+                    for dy in -half_h..=half_h {
+                        let ratio = 1.0 - (dy as f32 / half_h.max(1) as f32).powi(2);
+                        if ratio <= 0.0 { continue; }
+                        let half = (rx * scale_x * ratio.sqrt()).round() as i32;
+                        l.push_box(Box {
+                            node: None, x: ax.round() as f32 - half as f32, y: ay.round() as f32 + dy as f32,
+                            width: (half * 2 + 1).max(1) as f32, height: 1.0, style: style.clone(),
+                            children: Vec::new(), runs: Vec::new(), z_index: 0,
+                        });
+                    }
+                }
+                if tag == "circle" {
+                    Some(SvgPrimitive::Circle { cx, cy, r: rx, fill, stroke, stroke_width: sw })
+                } else {
+                    Some(SvgPrimitive::Ellipse { cx, cy, rx, ry, fill, stroke, stroke_width: sw })
+                }
+            }
+            "line" | "polyline" | "polygon" => {
+                let points = if tag == "line" {
+                    vec![(svg_num(dom, child, "x1", 0.0), svg_num(dom, child, "y1", 0.0)),
+                         (svg_num(dom, child, "x2", 0.0), svg_num(dom, child, "y2", 0.0))]
+                } else {
+                    svg_points(svg_attr(dom, child, "points").unwrap_or(""))
+                };
+                let color = if (stroke >> 24) != 0 { stroke } else { fill };
+                for pair in points.windows(2) {
+                    let (ax, ay) = map(pair[0].0, pair[0].1);
+                    let (bx, by) = map(pair[1].0, pair[1].1);
+                    emit_svg_line(l, ax, ay, bx, by, color, sw.max(1.0));
+                }
+                if tag == "line" {
+                    Some(SvgPrimitive::Line {
+                        x1: points[0].0, y1: points[0].1,
+                        x2: points[1].0, y2: points[1].1, stroke, stroke_width: sw,
+                    })
+                } else if tag == "polyline" {
+                    Some(SvgPrimitive::Polyline { points, stroke, stroke_width: sw })
+                } else {
+                    Some(SvgPrimitive::Polygon { points, fill, stroke, stroke_width: sw })
+                }
+            }
+            "path" => {
+                let d = svg_attr(dom, child, "d").unwrap_or("");
+                let numbers: Vec<f32> = d.split(|c: char| c == ',' || c.is_whitespace()
+                        || c.is_ascii_alphabetic())
+                    .filter_map(|v| v.parse().ok()).collect();
+                let points: Vec<(f32, f32)> = numbers.chunks_exact(2)
+                    .map(|p| (p[0], p[1])).collect();
+                let ink = if (stroke >> 24) != 0 { stroke } else { fill };
+                for pair in points.windows(2) {
+                    let (ax, ay) = map(pair[0].0, pair[0].1);
+                    let (bx, by) = map(pair[1].0, pair[1].1);
+                    emit_svg_line(l, ax, ay, bx, by, ink, sw.max(1.0));
+                }
+                if d.contains('Z') || d.contains('z') {
+                    if let (Some(first), Some(last)) = (points.first(), points.last()) {
+                        let (ax, ay) = map(first.0, first.1);
+                        let (bx, by) = map(last.0, last.1);
+                        emit_svg_line(l, bx, by, ax, ay, ink, sw.max(1.0));
+                    }
+                }
+                Some(SvgPrimitive::Path {
+                    d: d.to_string(), fill, stroke, stroke_width: sw,
+                })
+            }
+            _ => None,
+        };
+        if let Some(primitive) = primitive {
+            l.svg_shapes.push(SvgShape {
+                node: child, x, y, scale_x, scale_y, primitive,
+            });
+        }
+    }
+}
+
 fn len_str(value: &str, base: f32) -> Option<f32> {
     let value = value.trim();
     if let Some(px) = value.strip_suffix("px") { return px.trim().parse().ok(); }
@@ -572,6 +811,9 @@ fn layout_table(
     }
 
     let collapsed = declared_string(dom, sheets, node, "border-collapse").as_deref() == Some("collapse");
+    let spacing = if collapsed { 0.0 } else {
+        declared_len(dom, sheets, node, "border-spacing", style.font_size).unwrap_or(0.0).max(0.0)
+    };
     let border_color = {
         let c = style.border_color;
         if (c >> 24) == 0 { 0xffb0_b0b0 } else { c }
@@ -601,7 +843,7 @@ fn layout_table(
                 .max(line_height(&cs));
             row_h = row_h.max(h);
             placed.push((idx, cs, cw, cell_x));
-            cell_x += cw;
+            cell_x += cw + spacing;
         }
         if row_h <= 0.0 { continue; }
         for (idx, _, _, _) in &placed { l.boxes[*idx].height = row_h; }
@@ -622,7 +864,7 @@ fn layout_table(
                 });
             }
         }
-        cy += row_h;
+        cy += row_h + spacing;
     }
     cy - y
 }
@@ -780,6 +1022,7 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
     let mut l = Layout {
         boxes: Vec::new(), runs: Vec::new(), width: viewport_width,
         height: 0.0, background_images: Vec::new(), image_hints: Vec::new(),
+        gradients: Vec::new(), svg_shapes: Vec::new(),
     };
     let root = dom.document_element().unwrap_or(dom.root);
     let style = compute(dom, root, &sheets, None);
@@ -1031,14 +1274,16 @@ fn grid_columns(value: &str, content_width: f32, gap: f32) -> Vec<f32> {
 fn layout_grid_children(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], parent: NodeId,
     start_x: f32, start_y: f32, available: f32, parent_idx: usize,
+    columns_override: Option<Vec<f32>>,
 ) -> (f32, f32) {
     let pstyle = l.boxes[parent_idx].style.clone();
     let inner_y = start_y + pstyle.padding.top + pstyle.border_width.top;
     let x = start_x + pstyle.padding.left + pstyle.border_width.left;
     let content_width = (available - pstyle.padding.horizontal() - pstyle.border_width.horizontal()).max(1.0);
     let gap = declared_len(dom, sheets, parent, "gap", pstyle.font_size).unwrap_or(0.0).max(0.0);
-    let cols = grid_columns(&declared_string(dom, sheets, parent, "grid-template-columns")
-        .unwrap_or_default(), content_width, gap);
+    let cols = columns_override.unwrap_or_else(|| grid_columns(
+        &declared_string(dom, sheets, parent, "grid-template-columns").unwrap_or_default(),
+        content_width, gap));
     let mut items: Vec<FlexItem> = Vec::new();
     for (item_index, child) in dom.nodes[parent].children.clone().into_iter().enumerate() {
         let ferrum_html::NodeKind::Element { tag, .. } = &dom.nodes[child].kind else { continue };
@@ -1106,8 +1351,17 @@ fn layout_children(
     let mut y = inner_y;
     let x = start_x + pstyle.padding.left + pstyle.border_width.left;
     let content_width = (available - pstyle.padding.horizontal() - pstyle.border_width.horizontal()).max(1.0);
+    if let Some(count) = declared_len(dom, sheets, parent, "column-count", pstyle.font_size) {
+        let count = (count as usize).clamp(1, 8);
+        let gap = declared_len(dom, sheets, parent, "column-gap", pstyle.font_size)
+            .or_else(|| declared_len(dom, sheets, parent, "gap", pstyle.font_size))
+            .unwrap_or(0.0).max(0.0);
+        let col_w = ((content_width - gap * (count - 1) as f32) / count as f32).max(1.0);
+        return layout_grid_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx,
+            Some(vec![col_w; count]));
+    }
     if declared_string(dom, sheets, parent, "display").as_deref() == Some("grid") {
-        return layout_grid_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx);
+        return layout_grid_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx, None);
     }
     if pstyle.display == Display::Flex {
         return layout_flex_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx);
@@ -1313,6 +1567,21 @@ fn layout_children(
                     continue;
                 }
 
+                if tag == "svg" {
+                    let w = style.width.or(declared_len(dom, sheets, child, "width", style.font_size))
+                        .unwrap_or_else(|| svg_num(dom, child, "width", 300.0)).max(1.0);
+                    let h = style.height.or(declared_len(dom, sheets, child, "height", style.font_size))
+                        .unwrap_or_else(|| svg_num(dom, child, "height", 150.0)).max(1.0);
+                    let idx = l.push_box(Box {
+                        node: Some(child), x: box_x, y: box_y, width: w, height: h,
+                        style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
+                    });
+                    l.boxes[parent_idx].children.push(idx);
+                    collect_svg(l, dom, child, box_x, box_y, w, h);
+                    y += h + style.margin.vertical();
+                    continue;
+                }
+
                 if is_control(Some(&tag)) {
                     let (_, h) = control_size(dom, sheets, child, &style, box_width);
                     let (control_idx, _) = make_control_box(l, dom, sheets, child, &style, box_x, box_y, box_width, h);
@@ -1363,6 +1632,27 @@ fn layout_children(
                     }));
                 }
 
+                let gradient = parse_gradient(&resolve_vars(&style.background_image,
+                    &css_variables(sheets))).map(|(horizontal, stops)| {
+                    let i = l.gradients.len();
+                    l.gradients.push(GradientRequest {
+                        node: child, x: box_x, y: box_y, width: box_width, height: 1.0,
+                        horizontal, stops: stops.clone(),
+                    });
+                    (i, horizontal, stops)
+                });
+                let mut gradient_strips: Vec<usize> = Vec::new();
+                if gradient.is_some() {
+                    for _ in 0..512 {
+                        let mut strip_style = ComputedStyle::default();
+                        strip_style.display = Display::None;
+                        gradient_strips.push(l.push_box(Box {
+                            node: None, x: 0.0, y: 0.0, width: 0.0, height: 0.0,
+                            style: strip_style, children: Vec::new(), runs: Vec::new(), z_index: 0,
+                        }));
+                    }
+                }
+
                 let idx = l.push_box(Box {
                     node: Some(child), x: box_x, y: box_y, width: box_width, height: 0.0,
                     style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
@@ -1396,6 +1686,56 @@ fn layout_children(
                 let dashed = matches!(border_style.as_str(), "dashed" | "dotted");
                 if dashed { l.boxes[idx].style.border_width = Edge::default(); }
                 if let Some(i) = bg_index { l.background_images[i].height = final_h; }
+                if let Some((i, horizontal, stops)) = &gradient {
+                    l.gradients[*i].height = final_h;
+                    let pixels = if *horizontal { box_width.ceil() as usize } else { final_h.ceil() as usize };
+                    let n = pixels.min(512).max(1);
+                    for (step, strip) in gradient_strips.iter().enumerate() {
+                        let b = &mut l.boxes[*strip];
+                        if step >= n {
+                            b.width = 0.0; b.height = 0.0;
+                            continue;
+                        }
+                        let t = step as f32 / (n - 1).max(1) as f32;
+                        let mut left = stops[0];
+                        let mut right = stops[stops.len() - 1];
+                        for pair in stops.windows(2) {
+                            if t >= pair[0].0 && t <= pair[1].0 { left = pair[0]; right = pair[1]; break; }
+                        }
+                        let span = (right.0 - left.0).max(0.001);
+                        let k = ((t - left.0) / span).clamp(0.0, 1.0);
+                        b.style.background = lerp_color(left.1, right.1, k);
+                        if *horizontal {
+                            b.x = box_x + step as f32;
+                            b.y = box_y;
+                            b.width = 1.0;
+                            b.height = final_h;
+                        } else {
+                            b.x = box_x;
+                            b.y = box_y + step as f32;
+                            b.width = box_width;
+                            b.height = 1.0;
+                        }
+                    }
+                }
+                let overflow_mode = declared_string(dom, sheets, child, "overflow").unwrap_or_default();
+                if matches!(overflow_mode.as_str(), "auto" | "scroll") && h > final_h + 1.0 {
+                    let mut track = ComputedStyle::default();
+                    track.display = Display::None;
+                    track.background = 0xffd8_d8d8;
+                    l.push_box(Box {
+                        node: None, x: box_x + box_width - 8.0, y: box_y,
+                        width: 8.0, height: final_h, style: track.clone(),
+                        children: Vec::new(), runs: Vec::new(), z_index: 0,
+                    });
+                    let thumb_h = (final_h * final_h / h).max(10.0).min(final_h);
+                    track.background = 0xff88_8888;
+                    l.push_box(Box {
+                        node: None, x: box_x + box_width - 8.0, y: box_y,
+                        width: 8.0, height: thumb_h, style: track,
+                        children: Vec::new(), runs: Vec::new(), z_index: 0,
+                    });
+                }
                 for s in &shadows {
                     l.boxes[*s].height = final_h;
                 }
@@ -1505,6 +1845,24 @@ fn collect_inline(
             if tag == "br" { items.push(InlineItem::Break); return; }
             let style = child_style(dom, sheets, node, inherited);
             if style.display == Display::None { return; }
+            if dom.tag(node) == Some("svg") {
+                let w = style.width.or(declared_len(dom, sheets, node, "width", style.font_size))
+                    .unwrap_or_else(|| svg_num(dom, node, "width", 300.0)).max(1.0);
+                let h = style.height.or(declared_len(dom, sheets, node, "height", style.font_size))
+                    .unwrap_or_else(|| svg_num(dom, node, "height", 150.0)).max(1.0);
+                let run_start = l.runs.len();
+                let idx = l.push_box(Box {
+                    node: Some(node), x: 0.0, y: 0.0, width: w, height: h,
+                    style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
+                });
+                let box_start = l.boxes.len();
+                collect_svg(l, dom, node, 0.0, 0.0, w, h);
+                items.push(InlineItem::Block {
+                    box_idx: idx, style: style.clone(), width: w, height: h,
+                    x: 0.0, y: 0.0, boxes: box_start..l.boxes.len(), runs: run_start..l.runs.len(),
+                });
+                return;
+            }
             if is_control(dom.tag(node)) {
                 let (w, h) = control_size(dom, sheets, node, &style, available);
                 let (control_idx, runs) = make_control_box(l, dom, sheets, node, &style, 0.0, 0.0, w, h);
@@ -2053,6 +2411,80 @@ mod tests {
             "contain should be 100x50: {:?}", (imgs[0].width, imgs[0].height));
         assert!(imgs[1].width > imgs[0].width && imgs[1].height >= 40.0,
             "cover should fill the slot (and be clipped by the parent): {:?}", (imgs[1].width, imgs[1].height));
+    }
+
+    #[test]
+    fn table_border_spacing_adds_gaps() {
+        let sheets = vec![ferrum_css::parse("table{border-spacing:8px}")];
+        let dom = ferrum_html::parse(
+            "<html><body><table><tr><td style='width:50px'>a</td><td style='width:50px'>b</td></tr></table></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let cells: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("td"))).collect();
+        assert_eq!(cells.len(), 2);
+        assert!(cells[1].x - cells[0].x - cells[0].width >= 7.0,
+            "border-spacing missing: {} {} {}", cells[0].x, cells[0].width, cells[1].x);
+    }
+
+    #[test]
+    fn svg_shapes_are_recorded_with_viewbox_scaling() {
+        let dom = ferrum_html::parse(
+            "<html><body><svg width='200' height='100' viewBox='0 0 100 50'>\
+             <rect x='10' y='5' width='20' height='10' fill='#ff0000'/>\
+             <circle cx='50' cy='25' r='8' fill='blue'/>\
+             <line x1='0' y1='0' x2='100' y2='50' stroke='black' stroke-width='2'/>\
+             <polygon points='60,5 90,5 90,45' fill='#00ff00'/>\
+             <path d='M0 0 L10 0 L10 10 Z' fill='black'/></svg></body></html>",
+        );
+        let l = layout(&dom, &[], 400.0);
+        assert_eq!(l.svg_shapes.len(), 5, "all SVG children should be recorded");
+        let rect = l.svg_shapes.iter().find(|s| matches!(s.primitive, SvgPrimitive::Rect { .. })).unwrap();
+        assert!((rect.scale_x - 2.0).abs() < 0.01 && (rect.scale_y - 2.0).abs() < 0.01,
+            "scale {} {}", rect.scale_x, rect.scale_y);
+        assert!(l.boxes.iter().any(|b| (b.x - 28.0).abs() < 1.0 && b.width == 40.0),
+            "rect should be drawn at svg_x + 10*2 with width 20*2");
+        assert!(matches!(rect.primitive, SvgPrimitive::Rect { fill, .. } if fill == 0xffff_0000));
+        assert!(l.svg_shapes.iter().any(|s| matches!(s.primitive, SvgPrimitive::Path { .. })));
+    }
+
+    #[test]
+    fn linear_gradient_records_stops_and_strips() {
+        let sheets = vec![ferrum_css::parse(
+            ".grad{width:100px;height:40px;background-image:linear-gradient(to right,#ff0000,#0000ff)}",
+        )];
+        let dom = ferrum_html::parse("<html><body><div class='grad'>x</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        assert_eq!(l.gradients.len(), 1);
+        assert!(l.gradients[0].horizontal);
+        assert_eq!(l.gradients[0].stops.len(), 2);
+        let strips = l.boxes.iter().filter(|b| b.node.is_none() && b.height == 40.0 && b.width <= 4.0).count();
+        assert!(strips >= 30, "gradient strips missing: {strips}");
+    }
+
+    #[test]
+    fn column_count_distributes_children() {
+        let sheets = vec![ferrum_css::parse(".cols{column-count:2;column-gap:10px}")];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='cols'><div>a</div><div>b</div><div>c</div><div>d</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 420.0);
+        let items: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("div") && dom.attr(n, "class").is_none()))
+            .collect();
+        assert_eq!(items.len(), 4);
+        assert!(items[0].x < items[1].x && items[2].x == items[0].x, "children should fill columns left-to-right");
+    }
+
+    #[test]
+    fn overflow_auto_adds_scrollbar() {
+        let sheets = vec![ferrum_css::parse(".scroll{width:100px;height:40px;overflow:auto}")];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='scroll'><div style='height:300px'>cony</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let bars = l.boxes.iter().filter(|b| b.node.is_none() && b.width == 8.0 && b.height > 0.0).count();
+        assert!(bars >= 2, "scrollbar track and thumb missing: {bars}");
     }
 
     #[test]

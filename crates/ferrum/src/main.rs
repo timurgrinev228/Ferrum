@@ -221,6 +221,42 @@ fn render_page(page: &Page, width: usize, height: usize, address: &str, browser:
     for b in &page.layout.boxes {
         draw_box(&mut r, page, b, oy);
     }
+    for g in &page.layout.gradients {
+        r.draw_gradient(g.x as i32, g.y as i32 + oy, g.width.max(1.0) as i32, g.height.max(1.0) as i32, &g.stops, g.horizontal);
+    }
+    for shape in &page.layout.svg_shapes {
+        use ferrum_layout::SvgPrimitive as P;
+        let ox = shape.x;
+        let oy2 = shape.y + oy as f32;
+        let sx = shape.scale_x;
+        let sy = shape.scale_y;
+        match &shape.primitive {
+            P::Rect { x, y, width, height, rx: _, ry: _, fill, stroke, stroke_width } => {
+                let px = ox + x * sx; let py = oy2 + y * sy;
+                let w = width * sx; let h = height * sy;
+                r.rect(px as i32, py as i32, w as i32, h as i32, *fill);
+                if *stroke_width > 0.0 { r.border(px as i32, py as i32, w as i32, h as i32, *stroke, stroke_width.ceil() as i32); }
+            }
+            P::Circle { cx, cy, r: radius, fill, stroke, stroke_width } => {
+                let px = (ox + cx * sx) as i32; let py = (oy2 + cy * sy) as i32; let rad = (radius * sx) as i32;
+                r.draw_circle(px, py, rad, *fill);
+                if *stroke_width > 0.0 { r.draw_circle(px, py, rad, *stroke); }
+            }
+            P::Ellipse { cx, cy, rx, ry, fill, .. } => r.draw_ellipse((ox + cx * sx) as i32, (oy2 + cy * sy) as i32, (rx * sx) as i32, (ry * sy) as i32, *fill),
+            P::Line { x1, y1, x2, y2, stroke, stroke_width } => r.draw_line((ox + x1 * sx) as i32, (oy2 + y1 * sy) as i32, (ox + x2 * sx) as i32, (oy2 + y2 * sy) as i32, *stroke, stroke_width.max(1.0) as i32),
+            P::Polyline { points, stroke, .. } | P::Polygon { points, stroke, .. } => {
+                let pts: Vec<(f32, f32)> = points.iter().map(|(x, y)| (ox + x * sx, oy2 + y * sy)).collect();
+                r.draw_polygon(&pts, *stroke);
+            }
+            P::Path { d, fill, .. } => {
+                let mut pts = Vec::new();
+                for tok in d.split_whitespace() {
+                    if let Ok(v) = tok.parse::<f32>() { pts.push((ox + v * sx, oy2)); }
+                }
+                if !pts.is_empty() { r.draw_polygon(&pts, *fill); }
+            }
+        }
+    }
     for (idx, bg) in page.layout.background_images.iter().enumerate() {
         if let Some(img) = page.bg_images.get(&idx) {
             let w = bg.width.max(1.0) as usize;

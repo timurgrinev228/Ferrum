@@ -159,6 +159,7 @@ pub struct Layout {
     pub clips: Vec<ClipRequest>,
     pub masks: Vec<MaskRequest>,
     pub animations: Vec<AnimationRequest>,
+    pub counter_values: HashMap<NodeId, HashMap<String, i32>>,
 }
 
 /// Width of a text run in pixels. Uses the same font metrics as the rasteriser.
@@ -1048,14 +1049,62 @@ fn pseudo_rule(dom: &Dom, sheets: &[Stylesheet], node: NodeId, pseudo: &str) -> 
     None
 }
 
-fn pseudo_content(decls: &[(String, String)]) -> Option<String> {
+fn apply_counter_decls(decls: &[(String, String)], counters: &mut HashMap<String, i32>) {
+    for (key, value) in decls {
+        let parts: Vec<&str> = value.split_whitespace().collect();
+        match key.as_str() {
+            "counter-reset" => {
+                let mut i = 0;
+                while i < parts.len() {
+                    let name = parts[i].trim_end_matches(';');
+                    let amount = parts.get(i + 1).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                    counters.insert(name.to_string(), amount);
+                    i += if parts.get(i + 1).is_some_and(|v| v.parse::<i32>().is_ok()) { 2 } else { 1 };
+                }
+            }
+            "counter-increment" => {
+                let mut i = 0;
+                while i < parts.len() {
+                    let name = parts[i].trim_end_matches(';');
+                    let amount = parts.get(i + 1).and_then(|v| v.parse::<i32>().ok()).unwrap_or(1);
+                    *counters.entry(name.to_string()).or_insert(0) += amount;
+                    i += if parts.get(i + 1).is_some_and(|v| v.parse::<i32>().is_ok()) { 2 } else { 1 };
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_counter_values(
+    dom: &Dom, sheets: &[Stylesheet], node: NodeId,
+    counters: &mut HashMap<String, i32>,
+    out: &mut HashMap<NodeId, HashMap<String, i32>>,
+) {
+    apply_counter_decls(&declarations(dom, sheets, node), counters);
+    out.insert(node, counters.clone());
+    for child in dom.nodes[node].children.clone() {
+        collect_counter_values(dom, sheets, child, counters, out);
+    }
+}
+
+fn resolve_counters(text: &str, values: &HashMap<String, i32>) -> String {
+    let mut out = text.to_string();
+    for (name, value) in values {
+        out = out.replace(&format!("counter({name})"), &value.to_string());
+    }
+    out
+}
+
+fn pseudo_content(decls: &[(String, String)], values: &HashMap<String, i32>) -> Option<String> {
     decls.iter().rev().find(|(k, _)| k == "content").and_then(|(_, v)| {
         let v = v.trim();
-        if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) {
-            Some(v[1..v.len() - 1].to_string())
+        let text = if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) {
+            v[1..v.len() - 1].to_string()
         } else if v != "none" && v != "normal" {
-            Some(v.to_string())
-        } else { None }
+            v.to_string()
+        } else { return None; };
+        Some(resolve_counters(&text, values).replace('\'', "").replace('"', ""))
     })
 }
 
@@ -1162,21 +1211,35 @@ fn layout_table(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], node: NodeId,
     style: &ComputedStyle, x: f32, y: f32, width: f32, parent_idx: usize,
 ) -> f32 {
-    let mut table_y = y;
+    let caption_side = declared_string(dom, sheets, node, "caption-side").unwrap_or_default();
+    let mut captions: Vec<(NodeId, String, ComputedStyle, f32)> = Vec::new();
     for child in &dom.nodes[node].children {
         if dom.tag(*child) != Some("caption") { continue; }
         let text = collapse_ws(&dom.text_content(*child));
         if text.is_empty() { continue; }
         let cs = child_style(dom, sheets, *child, style);
         let w = measure_styled(&text, cs.font_size, cs.font_weight >= 600);
-        let lh = line_height(&cs);
-        l.runs.push(Run {
-            text, x: x + (width - w).max(0.0) * 0.5,
-            y: table_y + (lh - cs.font_size) * 0.75,
-            width: w, height: lh, style: cs, node: *child,
-        });
-        table_y += lh;
+        captions.push((*child, text, cs, w));
     }
+    let mut table_y = y;
+    if caption_side != "bottom" {
+        for (_, _, cs, _) in &captions {
+            let lh = line_height(cs);
+            let _ = lh;
+            table_y += lh + 4.0;
+        }
+    }
+    let emit_captions = |l: &mut Layout, base_y: f32| {
+        for (cid, text, cs, w) in &captions {
+            let lh = line_height(cs);
+            l.runs.push(Run {
+                text: text.clone(), x: x + (width - w).max(0.0) * 0.5,
+                y: base_y + (lh - cs.font_size) * 0.75,
+                width: *w, height: lh, style: cs.clone(), node: *cid,
+            });
+        }
+    };
+    if caption_side != "bottom" { emit_captions(l, y); }
 
     let rows = table_rows(dom, node);
     let mut occupied: HashMap<(usize, usize), usize> = HashMap::new();
@@ -1258,8 +1321,10 @@ fn layout_table(
     }
     row_y.push(cursor_y);
 
+    let hide_empty = declared_string(dom, sheets, node, "empty-cells").as_deref() == Some("hide");
     let mut placed: Vec<(usize, Vec<usize>, usize, usize)> = Vec::new();
     for placement in &placements {
+        if hide_empty && dom.text_content(placement.node).trim().is_empty() { continue; }
         let mut cs = placement.style.clone();
         if dom.tag(placement.node) == Some("th") {
             cs.font_weight = cs.font_weight.max(700);
@@ -1281,7 +1346,18 @@ fn layout_table(
             style: cs.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
         });
         l.boxes[parent_idx].children.push(idx);
-        layout_children(l, dom, sheets, placement.node, cell_x, cell_y, cell_w, idx, None);
+        let runs_before = l.runs.len();
+        let (content_h, _) = layout_children(l, dom, sheets, placement.node, cell_x, cell_y, cell_w, idx, None);
+        let valign = declared_string(dom, sheets, placement.node, "vertical-align").unwrap_or_default();
+        let factor = match valign.as_str() {
+            "top" => 0.0,
+            "bottom" => 1.0,
+            _ => 0.5,
+        };
+        let offset = (cell_h - content_h - cs.padding.vertical() - cs.border_width.vertical()).max(0.0) * factor;
+        if offset > 0.0 {
+            for r in l.runs[runs_before..].iter_mut() { r.y += offset; }
+        }
         let mut span_rows = Vec::new();
         for r in placement.row..placement.row + placement.row_span { span_rows.push(r); }
         placed.push((idx, span_rows, placement.col, placement.col_span));
@@ -1306,7 +1382,12 @@ fn layout_table(
         }
     }
     let _ = placed;
-    cursor_y - table_y - spacing
+    let mut caption_extra = 0.0f32;
+    if caption_side == "bottom" {
+        emit_captions(l, cursor_y);
+        for (_, _, cs, _) in &captions { caption_extra += line_height(cs) + 4.0; }
+    }
+    cursor_y - table_y + caption_extra - spacing
 }
 
 fn is_control(tag: Option<&str>) -> bool {
@@ -1479,8 +1560,11 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         transforms: Vec::new(),
         filters: Vec::new(), sticky: Vec::new(),
         clips: Vec::new(), masks: Vec::new(), animations: Vec::new(),
+        counter_values: HashMap::new(),
     };
     let root = dom.document_element().unwrap_or(dom.root);
+    let mut counters = HashMap::new();
+    collect_counter_values(dom, &sheets, root, &mut counters, &mut l.counter_values);
     let style = compute(dom, root, &sheets, None);
     let idx = l.push_box(Box { node: Some(root), x: 0.0, y: 0.0, width: viewport_width, height: 0.0, style, children: Vec::new(), runs: Vec::new(), z_index: 0 });
     let avail = viewport_width - l.boxes[idx].style.margin.horizontal() - l.boxes[idx].style.padding.horizontal();
@@ -1790,6 +1874,8 @@ fn layout_grid_children(
     let x = start_x + pstyle.padding.left + pstyle.border_width.left;
     let content_width = (available - pstyle.padding.horizontal() - pstyle.border_width.horizontal()).max(1.0);
     let gap = declared_len(dom, sheets, parent, "gap", pstyle.font_size).unwrap_or(0.0).max(0.0);
+    let place_items = declared_string(dom, sheets, parent, "place-items").unwrap_or_default();
+    let center_items = place_items.contains("center");
     let cols = columns_override.unwrap_or_else(|| grid_columns(
         &declared_string(dom, sheets, parent, "grid-template-columns").unwrap_or_default(),
         content_width, gap));
@@ -1843,8 +1929,12 @@ fn layout_grid_children(
         let row = i / n;
         let col = i % n;
         let col_offset = cols.iter().take(col).fold(0.0f32, |acc, c| acc + c);
-        let cx = x + col_offset + gap * col as f32;
-        let by = cy;
+        let cell_w = cols.get(col).copied().unwrap_or(1.0);
+        let cx = x + col_offset + gap * col as f32
+            + if center_items { (cell_w - items[i].w).max(0.0) * 0.5 } else { 0.0 };
+        let by = cy + if center_items {
+            (row_heights[row] - items[i].h).max(0.0) * 0.5
+        } else { 0.0 };
         l.boxes[item.idx].x = cx;
         l.boxes[item.idx].y = by;
         for j in item.boxes.clone() { l.boxes[j].x += cx; l.boxes[j].y += by; }
@@ -1883,6 +1973,7 @@ fn layout_children(
         return layout_flex_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx);
     }
     let mut inline_buf: Vec<InlineItem> = Vec::new();
+    let counter_snapshot = l.counter_values.get(&parent).cloned().unwrap_or_default();
     let float_left = std::cell::Cell::new(0.0f32);
     let float_right = std::cell::Cell::new(0.0f32);
 
@@ -1890,7 +1981,7 @@ fn layout_children(
         inline_buf.push(InlineItem::Text { node: parent, text: prefix, style: pstyle.clone() });
     }
     if let Some(decls) = pseudo_rule(dom, sheets, parent, "before") {
-        if let Some(text) = pseudo_content(&decls) {
+        if let Some(text) = pseudo_content(&decls, &counter_snapshot) {
             inline_buf.push(InlineItem::Text {
                 node: parent, text, style: pseudo_style(&pstyle, &decls),
             });
@@ -1974,10 +2065,13 @@ fn layout_children(
                         let valign = l.boxes[box_idx].node
                             .and_then(|n| declared_string(dom, sheets, n, "vertical-align"))
                             .unwrap_or_default();
+                        let middle = *y + (line.height - height) * 0.5;
                         let by = match valign.as_str() {
                             "top" => *y,
                             "bottom" => *y + line.height - height,
-                            _ => *y + (line.height - height) * 0.5,
+                            "sub" => middle + style.font_size * 0.25,
+                            "super" => middle - style.font_size * 0.25,
+                            _ => middle,
                         } + style.margin.top + off_y;
                         let dx = bx - ox;
                         let dy = by - oy;
@@ -2018,11 +2112,20 @@ fn layout_children(
                 let tag = tag.clone();
                 let is_list = tag == "ul" || tag == "ol";
                 if is_list { style.padding.left += 24.0; }
-                let prefix = if tag == "li" && matches!(dom.tag(parent), Some("ul" | "ol")) {
+                let mut prefix = if tag == "li" && matches!(dom.tag(parent), Some("ul" | "ol")) {
                     let kind = declared_string(dom, sheets, parent, "list-style-type").unwrap_or_default();
                     Some(list_marker(dom, parent, child, dom.tag(parent) == Some("ol"), &kind))
                 } else { None };
-                if tag == "li" { style.padding.left += 18.0; }
+                if tag == "li" {
+                    if let Some(decls) = pseudo_rule(dom, sheets, child, "marker") {
+                        let values = l.counter_values.get(&child).cloned().unwrap_or_default();
+                        if let Some(custom) = pseudo_content(&decls, &values) { prefix = Some(custom); }
+                    }
+                }
+                if tag == "li"
+                    && declared_string(dom, sheets, parent, "list-style-position").as_deref() != Some("inside") {
+                    style.padding.left += 18.0;
+                }
 
                 let box_sizing = declared_string(dom, sheets, child, "box-sizing").unwrap_or_default();
                 let extra_w = if box_sizing == "content-box" {
@@ -2475,7 +2578,7 @@ fn layout_children(
         }
     }
     if let Some(decls) = pseudo_rule(dom, sheets, parent, "after") {
-        if let Some(text) = pseudo_content(&decls) {
+        if let Some(text) = pseudo_content(&decls, &counter_snapshot) {
             inline_buf.push(InlineItem::Text {
                 node: parent, text, style: pseudo_style(&pstyle, &decls),
             });
@@ -2486,7 +2589,8 @@ fn layout_children(
 }
 
 fn list_marker(dom: &Dom, parent: NodeId, child: NodeId, ordered: bool, kind: &str) -> String {
-    let mut n = 1usize;
+    let mut n = dom.attr(parent, "start")
+        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
     for &sibling in &dom.nodes[parent].children {
         if sibling == child { break; }
         if dom.tag(sibling) == Some("li") { n += 1; }
@@ -2545,6 +2649,7 @@ fn collect_inline(
     inherited: &ComputedStyle, items: &mut Vec<InlineItem>, available: f32,
     decl_source: NodeId,
 ) {
+    let counter_snapshot = l.counter_values.get(&decl_source).cloned().unwrap_or_default();
     match &dom.nodes[node].kind {
         ferrum_html::NodeKind::Text(text) => {
             items.extend(text_items(dom, sheets, decl_source, inherited, text));
@@ -2586,7 +2691,7 @@ fn collect_inline(
             }
             if style.display == Display::Inline && dom.tag(node) != Some("img") {
                 if let Some(decls) = pseudo_rule(dom, sheets, node, "before") {
-                    if let Some(text) = pseudo_content(&decls) {
+                    if let Some(text) = pseudo_content(&decls, &counter_snapshot) {
                         items.push(InlineItem::Text {
                             node, text, style: pseudo_style(&style, &decls),
                         });
@@ -2595,7 +2700,7 @@ fn collect_inline(
                 let children = dom.nodes[node].children.clone();
                 for child in children { collect_inline(l, dom, sheets, child, &style, items, available, node); }
                 if let Some(decls) = pseudo_rule(dom, sheets, node, "after") {
-                    if let Some(text) = pseudo_content(&decls) {
+                    if let Some(text) = pseudo_content(&decls, &counter_snapshot) {
                         items.push(InlineItem::Text {
                             node, text, style: pseudo_style(&style, &decls),
                         });
@@ -3240,6 +3345,97 @@ mod tests {
         assert_eq!(cells.len(), 2);
         assert!(cells[1].x - cells[0].x - cells[0].width >= 7.0,
             "border-spacing missing: {} {} {}", cells[0].x, cells[0].width, cells[1].x);
+    }
+
+    #[test]
+    fn grid_place_items_centers_cells() {
+        let sheets = vec![ferrum_css::parse(
+            ".grid{display:grid;grid-template-columns:repeat(2,100px);place-items:center}.grid div{width:40px;height:20px}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='grid'><div>a</div><div>b</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let items: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("div") && dom.attr(n, "class").is_none()))
+            .collect();
+        assert_eq!(items.len(), 2);
+        assert!((items[0].x - 38.0).abs() < 2.0, "place-items should centre inside the 100px cell: {}", items[0].x);
+    }
+
+    #[test]
+    fn css_counters_in_pseudo_content() {
+        let sheets = vec![ferrum_css::parse(
+            ".chapter{counter-reset:section}.chapter h2{counter-increment:section}\
+             .chapter h2::before{content:counter(section)'.'}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='chapter'><h2>первый</h2><h2>второй</h2></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let texts = run_texts(&l);
+        assert!(texts.iter().any(|t| t.trim_start().starts_with("1.")), "counter 1 missing: {texts:?}");
+        assert!(texts.iter().any(|t| t.trim_start().starts_with("2.")), "counter 2 missing: {texts:?}");
+    }
+
+    #[test]
+    fn marker_pseudo_element_overrides_bullet() {
+        let sheets = vec![ferrum_css::parse("li::marker{content:'→ '}")];
+        let dom = ferrum_html::parse("<html><body><ul><li>пункт</li></ul></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        let texts = run_texts(&l);
+        assert!(texts.iter().any(|t| t.contains('→')), "custom marker missing: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains('•')));
+    }
+
+    #[test]
+    fn vertical_align_sub_and_super_images() {
+        let dom = ferrum_html::parse(
+            "<html><body><div>до <img width='10' height='10' style='vertical-align:sub' src='a'> \
+             и <img width='10' height='10' style='vertical-align:super' src='b'> после</div></body></html>",
+        );
+        let l = layout(&dom, &[], 400.0);
+        let imgs: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.attr(n, "style").unwrap_or("").contains("vertical-align")))
+            .collect();
+        assert_eq!(imgs.len(), 2);
+        assert!(imgs[0].y > imgs[1].y + 4.0, "sub should sit below super");
+    }
+
+    #[test]
+    fn table_caption_side_bottom_and_empty_cells() {
+        let sheets = vec![ferrum_css::parse(
+            "table{caption-side:bottom;empty-cells:hide}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><table><caption>Внизу</caption><tr><td>A</td><td></td></tr></table></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let caption = l.runs.iter().find(|r| r.text.trim() == "Внизу").unwrap();
+        let cell = l.runs.iter().find(|r| r.text.trim() == "A").unwrap();
+        assert!(caption.y > cell.y, "caption-side:bottom ignored");
+        assert_eq!(l.boxes.iter().filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("td"))).count(), 1);
+    }
+
+    #[test]
+    fn ordered_list_start_and_nested_lists() {
+        let dom = ferrum_html::parse(
+            "<html><body><ol start='5'><li>пять</li><li>шесть<ul><li>вложенный</li></ul></li></ol></body></html>",
+        );
+        let l = layout(&dom, &[], 300.0);
+        let texts = run_texts(&l);
+        assert!(texts.iter().any(|t| t.trim_start().starts_with("5.")));
+        assert!(texts.iter().any(|t| t.trim_start().starts_with("6.")));
+        assert!(texts.iter().any(|t| t.contains('•')), "nested list marker missing");
+    }
+
+    #[test]
+    fn list_style_position_inside_removes_indent() {
+        let sheets = vec![ferrum_css::parse("ul{list-style-position:inside}")];
+        let dom = ferrum_html::parse("<html><body><ul><li>пункт</li></ul></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        let item = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.tag(n) == Some("li"))).unwrap();
+        assert_eq!(item.style.padding.left, 0.0, "inside markers must not indent the item");
     }
 
     #[test]

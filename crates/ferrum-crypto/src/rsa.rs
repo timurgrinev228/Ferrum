@@ -204,24 +204,6 @@ fn limbs_to_big(v: &[u32]) -> Big {
     Big::from_bytes_be(&bytes)
 }
 
-fn cmp_limbs(a: &[u32], b: &[u32]) -> Ordering {
-    for i in (0..a.len()).rev() {
-        match a[i].cmp(&b[i]) { Ordering::Equal => {}, o => return o }
-    }
-    Ordering::Equal
-}
-
-fn sub_limbs(a: &mut [u32], b: &[u32]) {
-    let mut borrow = 0i64;
-    for i in 0..a.len() {
-        let v = a[i] as i64 - b[i] as i64 - borrow;
-        a[i] = v as u32;
-        borrow = if v < 0 { 1 } else { 0 };
-    }
-    // A borrow of 1 means the caller is subtracting a high limb (R) as well.
-    debug_assert!(borrow == 0 || borrow == 1);
-}
-
 /// -m^-1 mod 2^32 via Newton iteration; m must be odd.
 fn neg_mod_inv(m: &[u32]) -> u32 {
     let mut inv = 1u32;
@@ -276,10 +258,11 @@ fn mont_mul(a: &[u32], b: &[u32], m: &[u32], mp: u32, out: &mut [u32], t: &mut [
         t[t.len() - 1] = 0;
     }
     // t[k] carries the R multiple; subtracting m with a borrow reduces it too.
-    if t[k] != 0 || cmp_limbs(&t[..k], m) != Ordering::Less {
-        sub_limbs(&mut t[..k], m);
-    }
-    out.copy_from_slice(&t[..k]);
+    // Branchless: the private exponent drives this decision, so it must not
+    // leak through a conditional jump.
+    let ge = crate::bigint::ct_ge_limbs(&t[..k], m) | (t[k] != 0) as u32;
+    let reduced = crate::bigint::ct_sub_masked_limbs(&t[..k], m, 0u32.wrapping_sub(ge));
+    out.copy_from_slice(&reduced);
 }
 
 /// Longest odd digit of at most `w` bits ending at bit `pos`.

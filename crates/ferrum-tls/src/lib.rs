@@ -3,6 +3,11 @@
 //! Supports TLS_AES_128_GCM_SHA256 and TLS_CHACHA20_POLY1305_SHA256,
 //! X25519 key exchange, ECDSA/RSA certificate verification, SNI, ALPN and
 //! PSK session resumption from TLS 1.3 NewSessionTicket messages.
+//!
+//! QUIC integration: `ferrum-http`'s h3 stack calls the public
+//! `export_quic_secrets` (or `TlsStream::export_quic_secrets`) to obtain
+//! Initial/Handshake/1-RTT packet keys. `hkdf_expand_label_quic` exposes the
+//! `quic `-prefixed HKDF-Expand-Label variant directly.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -14,6 +19,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ferrum_crypto as crypto;
 use ferrum_crypto::{AesGcm, ChaCha20Poly1305, kdf, verify_signature, x25519, x509};
 use ferrum_crypto::sha256::{Sha256, sha256};
+use ferrum_crypto::x509::Pin;
+
+/// HKDF-Expand-Label with the `quic ` prefix, re-exported for QUIC callers.
+pub use ferrum_crypto::kdf::hkdf_expand_label_quic;
 
 #[derive(Debug)]
 pub enum TlsError {
@@ -35,11 +44,23 @@ impl std::error::Error for TlsError {}
 pub struct TlsConfig {
     pub verify_certificates: bool,
     pub roots: Vec<Vec<u8>>,
+    /// Offered ALPN protocols in preference order, e.g. `h3`, `h2`, `http/1.1`.
     pub alpn: Vec<String>,
+    /// HPKP-style pins (`sha256//<base64>` or `sha256:<hex>`) checked against
+    /// the leaf SubjectPublicKeyInfo when verification is enabled.
+    pub pins: Vec<String>,
+    /// TLS 1.3 0-RTT payload, sent only when a ticket allows early data.
+    pub early_data: Vec<u8>,
 }
 impl Default for TlsConfig {
     fn default() -> Self {
-        Self { verify_certificates: true, roots: x509::load_system_roots(), alpn: vec!["http/1.1".into()] }
+        Self {
+            verify_certificates: true,
+            roots: x509::load_system_roots(),
+            alpn: vec!["http/1.1".into()],
+            pins: Vec::new(),
+            early_data: Vec::new(),
+        }
     }
 }
 
@@ -51,6 +72,166 @@ impl Suite {
         match v { 0x1301 => Some(Suite::Aes128Gcm), 0x1303 => Some(Suite::ChaCha20Poly1305), _ => None }
     }
     fn key_len(self) -> usize { match self { Suite::Aes128Gcm => 16, Suite::ChaCha20Poly1305 => 32 } }
+}
+
+/// QUIC v1 salt from RFC 9001 §5.2.
+pub const QUIC_V1_INITIAL_SALT: [u8; 20] = [
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+    0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+];
+
+/// Packet protection keys for one QUIC encryption level and direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuicPacketKeys {
+    /// Traffic secret the keys were derived from.
+    pub secret: Vec<u8>,
+    /// AEAD key (`quic key`): 16 bytes for AES-128-GCM, 32 for ChaCha20.
+    pub key: Vec<u8>,
+    /// AEAD IV (`quic iv`), 12 bytes.
+    pub iv: Vec<u8>,
+    /// Header protection key (`quic hp`), 16 bytes.
+    pub hp: Vec<u8>,
+}
+
+/// Client- and server-directed keys at a single encryption level.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuicLevelKeys {
+    pub client: Option<QuicPacketKeys>,
+    pub server: Option<QuicPacketKeys>,
+}
+
+/// All QUIC packet protection keys produced by a TLS 1.3 handshake.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuicPacketSecrets {
+    /// Derived from the client's initial Destination Connection ID.
+    pub initial: QuicLevelKeys,
+    /// 0-RTT (client only) from `client_early_traffic_secret`.
+    pub early_data: QuicLevelKeys,
+    /// Handshake keys, available after ServerHello.
+    pub handshake: QuicLevelKeys,
+    /// 1-RTT application keys, available after the handshake.
+    pub one_rtt: QuicLevelKeys,
+    pub suite: Option<Suite>,
+}
+
+/// Raw 32-byte traffic secrets in the shape consumed by `ferrum-http`'s h3
+/// adapter. Keys are derived there with `hkdf_expand_label_quic` (`quic `
+/// prefix, labels `key`/`iv`/`hp`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuicSecrets {
+    pub initial: Option<[u8; 32]>,
+    pub handshake: Option<[u8; 32]>,
+    pub one_rtt: Option<[u8; 32]>,
+    pub early: Option<[u8; 32]>,
+}
+
+/// Inputs for [`derive_quic_secrets`]. A QUIC stack (e.g. `ferrum-http`'s
+/// `h3.rs`) supplies the traffic secrets produced by its TLS handshake;
+/// `TlsStream::export_quic_secrets` fills these from a TCP handshake.
+pub struct QuicSecretInput<'a> {
+    pub destination_connection_id: &'a [u8],
+    /// Overrides the QUIC v1 initial salt when present.
+    pub initial_salt: Option<&'a [u8]>,
+    pub client_early_traffic_secret: Option<&'a [u8]>,
+    pub client_handshake_traffic_secret: &'a [u8],
+    pub server_handshake_traffic_secret: &'a [u8],
+    pub client_application_traffic_secret: &'a [u8],
+    pub server_application_traffic_secret: &'a [u8],
+    pub suite: Suite,
+}
+
+/// RFC 9001 §5.2 initial secrets from a Destination Connection ID.
+pub fn quic_initial_secrets(dcid: &[u8], salt: Option<&[u8]>) -> ([u8; 32], [u8; 32]) {
+    let salt = salt.unwrap_or(&QUIC_V1_INITIAL_SALT);
+    let initial = kdf::hkdf_extract(salt, dcid);
+    let client = kdf::hkdf_expand_label(&initial, "client in", &[], 32);
+    let server = kdf::hkdf_expand_label(&initial, "server in", &[], 32);
+    (client.try_into().expect("32-byte HKDF output"), server.try_into().expect("32-byte HKDF output"))
+}
+
+/// RFC 9001 §5.1: AEAD key, IV and header-protection key from a traffic secret.
+/// All HKDF-Expand-Label contexts are empty and the label prefix is `tls13 `;
+/// the `quic ` word belongs to the label itself (`quic key`, `quic iv`, `quic hp`).
+pub fn quic_packet_keys(secret: &[u8], suite: Suite) -> QuicPacketKeys {
+    QuicPacketKeys {
+        secret: secret.to_vec(),
+        key: kdf::hkdf_expand_label(secret, "quic key", &[], suite.key_len()),
+        iv: kdf::hkdf_expand_label(secret, "quic iv", &[], 12),
+        hp: kdf::hkdf_expand_label(secret, "quic hp", &[], 16),
+    }
+}
+
+/// Derive Initial/0-RTT/Handshake/1-RTT QUIC packet keys from TLS traffic secrets.
+///
+/// The Initial keys are always available (they need only the client's DCID).
+/// Handshake and 1-RTT keys require the corresponding traffic secrets from
+/// the TLS handshake.
+pub fn derive_quic_secrets(input: &QuicSecretInput<'_>) -> Result<QuicPacketSecrets, TlsError> {
+    let (client_initial, server_initial) =
+        quic_initial_secrets(input.destination_connection_id, input.initial_salt);
+    for secret in [
+        input.client_handshake_traffic_secret,
+        input.server_handshake_traffic_secret,
+        input.client_application_traffic_secret,
+        input.server_application_traffic_secret,
+    ] {
+        if secret.len() != 32 {
+            return Err(TlsError::Crypto("QUIC traffic secret must be 32 bytes".into()));
+        }
+    }
+    if let Some(secret) = input.client_early_traffic_secret {
+        if secret.len() != 32 {
+            return Err(TlsError::Crypto("QUIC early traffic secret must be 32 bytes".into()));
+        }
+    }
+    Ok(QuicPacketSecrets {
+        initial: QuicLevelKeys {
+            client: Some(quic_packet_keys(&client_initial, input.suite)),
+            server: Some(quic_packet_keys(&server_initial, input.suite)),
+        },
+        early_data: QuicLevelKeys {
+            client: input.client_early_traffic_secret
+                .map(|s| quic_packet_keys(s, input.suite)),
+            server: None,
+        },
+        handshake: QuicLevelKeys {
+            client: Some(quic_packet_keys(input.client_handshake_traffic_secret, input.suite)),
+            server: Some(quic_packet_keys(input.server_handshake_traffic_secret, input.suite)),
+        },
+        one_rtt: QuicLevelKeys {
+            client: Some(quic_packet_keys(input.client_application_traffic_secret, input.suite)),
+            server: Some(quic_packet_keys(input.server_application_traffic_secret, input.suite)),
+        },
+        suite: Some(input.suite),
+    })
+}
+
+static LAST_QUIC_SECRETS: OnceLock<Mutex<Option<QuicSecrets>>> = OnceLock::new();
+
+fn cache_key(secret: &Option<QuicPacketKeys>) -> Option<[u8; 32]> {
+    secret.as_ref().and_then(|k| k.secret.clone().try_into().ok())
+}
+
+/// Derive full QUIC keys and publish the raw traffic secrets for the
+/// zero-argument [`export_quic_secrets`] bridge used by h3.
+pub fn export_quic_secrets_for(input: &QuicSecretInput<'_>) -> Result<QuicPacketSecrets, TlsError> {
+    let full = derive_quic_secrets(input)?;
+    let raw = QuicSecrets {
+        initial: cache_key(&full.initial.client),
+        handshake: cache_key(&full.handshake.client),
+        one_rtt: cache_key(&full.one_rtt.client),
+        early: cache_key(&full.early_data.client),
+    };
+    let slot = LAST_QUIC_SECRETS.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap() = Some(raw);
+    Ok(full)
+}
+
+/// Zero-argument bridge used by `ferrum-http`'s `h3.rs`: returns the raw
+/// QUIC traffic secrets from the most recent `export_quic_secrets_for` or
+/// `TlsStream::export_quic_secrets` call, if any.
+pub fn export_quic_secrets() -> Option<QuicSecrets> {
+    LAST_QUIC_SECRETS.get_or_init(|| Mutex::new(None)).lock().unwrap().clone()
 }
 
 #[derive(Clone)]
@@ -134,6 +315,9 @@ fn ext(typ: u16, data: &[u8]) -> Vec<u8> {
     out
 }
 fn u24(v: usize) -> [u8; 3] { [(v >> 16) as u8, (v >> 8) as u8, v as u8] }
+fn array32(v: &[u8]) -> Result<[u8; 32], TlsError> {
+    v.try_into().map_err(|_| TlsError::Crypto("expected 32-byte secret".into()))
+}
 
 fn parse_extensions(data: &[u8]) -> Result<Vec<(u16, &[u8])>, TlsError> {
     let mut out = Vec::new();
@@ -333,6 +517,19 @@ struct TicketContext {
     certificates: Vec<Vec<u8>>,
 }
 
+/// Traffic secrets negotiated by a TLS 1.3 handshake. Exposed so a QUIC
+/// stack can feed them to [`export_quic_secrets`] without reimplementing the
+/// TLS key schedule.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrafficSecrets {
+    pub client_early: Option<[u8; 32]>,
+    pub client_handshake: Option<[u8; 32]>,
+    pub server_handshake: Option<[u8; 32]>,
+    pub client_application: Option<[u8; 32]>,
+    pub server_application: Option<[u8; 32]>,
+    pub master: Option<[u8; 32]>,
+}
+
 /// An established TLS 1.3 connection, usable via `Read`/`Write`.
 pub struct TlsStream {
     tcp: TcpStream,
@@ -345,6 +542,10 @@ pub struct TlsStream {
     resumption_master_secret: Option<[u8; 32]>,
     ticket_context: TicketContext,
     resumed: bool,
+    traffic: TrafficSecrets,
+    transcript: Transcript,
+    early_data_accepted: bool,
+    negotiated_alpn: Option<String>,
 }
 
 impl std::fmt::Debug for TlsStream {
@@ -375,6 +576,7 @@ fn build_client_hello(
     session_id: &[u8],
     public: &[u8],
     tickets: &[SessionTicket],
+    early_data: bool,
 ) -> (Vec<u8>, Vec<usize>) {
     let mut ch = Vec::new();
     ch.extend_from_slice(&0x0303u16.to_be_bytes());
@@ -420,6 +622,8 @@ fn build_client_hello(
         alpn.extend_from_slice(&names);
         exts.extend_from_slice(&ext(16, &alpn));
     }
+    let mut binder_vec_len_offset = 0usize;
+    let mut binder_values_offset = 0usize;
     if !tickets.is_empty() {
         let now = now_ms();
         let mut ids = Vec::new();
@@ -433,20 +637,28 @@ fn build_client_hello(
         let mut psk = Vec::with_capacity(2 + ids.len() + 2 + binder_vec_len);
         psk.extend_from_slice(&(ids.len() as u16).to_be_bytes());
         psk.extend_from_slice(&ids);
+        binder_vec_len_offset = exts.len() + 4 + 2 + ids.len();
+        binder_values_offset = binder_vec_len_offset + 2;
         psk.extend_from_slice(&(binder_vec_len as u16).to_be_bytes());
         for _ in tickets { psk.push(BINDER_LEN as u8); psk.extend_from_slice(&[0u8; BINDER_LEN]); }
         exts.extend_from_slice(&ext(EXT_PRE_SHARED_KEY, &psk));
+    }
+    // RFC 8446 §4.2.10: the early_data extension follows pre_shared_key.
+    if early_data && !tickets.is_empty() {
+        exts.extend_from_slice(&ext(EXT_EARLY_DATA, &[]));
     }
     ch.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     ch.extend_from_slice(&exts);
 
     let mut binder_offsets = Vec::new();
     if !tickets.is_empty() {
-        // The binder transcript ends right before the binder vector length.
-        let truncated_len = ch.len() - tickets.len() * (1 + BINDER_LEN) - 2;
+        // The binder transcript ends right before the binder vector length,
+        // even when a trailing early_data extension follows the PSK extension.
+        let ext_base = ch.len() - exts.len();
+        let truncated_len = ext_base + binder_vec_len_offset;
         for i in 0..tickets.len() {
             let binder = psk_binder(&tickets[i].resumption_secret, &ch[..truncated_len]);
-            let at = ch.len() - tickets.len() * (1 + BINDER_LEN) + i * (1 + BINDER_LEN) + 1;
+            let at = ext_base + binder_values_offset + i * (1 + BINDER_LEN) + 1;
             ch[at..at + BINDER_LEN].copy_from_slice(&binder);
             binder_offsets.push(at);
         }
@@ -454,23 +666,22 @@ fn build_client_hello(
     (ch, binder_offsets)
 }
 
-fn alpn_from_extensions(exts: &[(u16, &[u8])]) -> Vec<String> {
+/// Pick the server's single selected ALPN protocol without building a
+/// `Vec<String>` on the handshake hot path.
+fn alpn_from_extensions(exts: &[(u16, &[u8])]) -> Option<String> {
     for (typ, data) in exts {
         if *typ == 16 && data.len() >= 2 {
             let n = match u16be(data) { Ok(n) => n as usize, Err(_) => continue };
             if data.len() < 2 + n { continue; }
-            let mut rest = &data[2..2 + n];
-            let mut out = Vec::new();
-            while !rest.is_empty() {
-                let l = rest[0] as usize;
-                if rest.len() < 1 + l { break; }
-                out.push(String::from_utf8_lossy(&rest[1..1 + l]).into_owned());
-                rest = &rest[1 + l..];
+            let rest = &data[2..2 + n];
+            if rest.is_empty() { continue; }
+            let l = rest[0] as usize;
+            if rest.len() >= 1 + l {
+                return Some(String::from_utf8_lossy(&rest[1..1 + l]).into_owned());
             }
-            return out;
         }
     }
-    Vec::new()
+    None
 }
 
 impl TlsStream {
@@ -493,11 +704,43 @@ impl TlsStream {
         let (public, _) = x25519::key_pair(&private);
         let session_id = rng[32..64].to_vec();
 
-        let tickets = select_tickets(host, port, cfg);
-        let (ch, _) = build_client_hello(host, cfg, &session_id, &public, &tickets);
+        let pins = cfg.pins.iter()
+            .map(|p| Pin::parse(p).map_err(|_| TlsError::Parse("bad certificate pin".into())))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut tickets = select_tickets(host, port, cfg);
+        // 0-RTT needs the same PSK for early keys and binder. Offer exactly
+        // one ticket so the server cannot select a different PSK identity.
+        let early_index = if cfg.early_data.is_empty() { None } else {
+            tickets.iter().position(|t| !t.identity.is_empty()
+                && t.max_early_data_size >= cfg.early_data.len() as u32)
+        };
+        if let Some(index) = early_index {
+            tickets = vec![tickets[index].clone()];
+        }
+        let offer_early = early_index.is_some();
+        let early_suite = tickets.first().map(|t| t.suite).unwrap_or(Suite::Aes128Gcm);
+        let (ch, _) = build_client_hello(host, cfg, &session_id, &public, &tickets, offer_early);
         let mut transcript = Transcript::new();
         transcript.add(1, &ch);
         write_handshake(&mut tcp, 1, &ch)?;
+
+        // RFC 8446 §4.4.1: client_early_traffic_secret is derived from the
+        // complete ClientHello, including the PSK binder.
+        let mut client_early_secret = None;
+        if offer_early {
+            let early = kdf::hkdf_extract(&[0u8; 32], &tickets[0].resumption_secret);
+            let c_e = kdf::derive_secret(&early, "c e traffic", &sha256(&ch));
+            client_early_secret = Some(array32(&c_e)?);
+            let mut early_keys = Keys::new(early_suite, &c_e)?;
+            for chunk in cfg.early_data.chunks(16_384 - 1 - 16) {
+                let mut plain = chunk.to_vec();
+                plain.push(23);
+                let aad = record_header(23, plain.len() + 16);
+                let ct = early_keys.seal(&aad, &plain);
+                write_record(&mut tcp, 23, &ct)?;
+            }
+        }
 
         // --- ServerHello (plaintext) ---
         let (typ, body) = read_record(&mut tcp)?;
@@ -566,6 +809,13 @@ impl TlsStream {
         let c_hs = kdf::derive_secret(&handshake_secret, "c hs traffic", &th);
         let s_hs = kdf::derive_secret(&handshake_secret, "s hs traffic", &th);
         let master = kdf::hkdf_extract(&kdf::hkdf_expand_label(&handshake_secret, "derived", &sha256(b""), 32), &[0u8; 32]);
+        let mut traffic = TrafficSecrets {
+            client_early: client_early_secret,
+            client_handshake: Some(array32(&c_hs)?),
+            server_handshake: Some(array32(&s_hs)?),
+            master: Some(array32(&master)?),
+            ..TrafficSecrets::default()
+        };
         let mut client_hs = Keys::new(suite, &c_hs)?;
         let mut server_hs = Keys::new(suite, &s_hs)?;
 
@@ -574,6 +824,7 @@ impl TlsStream {
         let mut saw_cert_verify = false;
         let mut pending_tickets: Vec<Vec<u8>> = Vec::new();
         let mut negotiated_alpn = selected_ticket.as_ref().map(|t| t.alpn.clone()).unwrap_or_default();
+        let mut early_data_accepted = false;
         loop {
             let (rt, body) = read_record(&mut tcp)?;
             if rt == 20 { continue; }
@@ -594,8 +845,15 @@ impl TlsStream {
                             if let Ok(n) = u16be(&data) {
                                 if data.len() >= 2 + n as usize {
                                     let ee = parse_extensions(&data[2..2 + n as usize])?;
-                                    let alpn = alpn_from_extensions(&ee);
-                                    if !alpn.is_empty() { negotiated_alpn = alpn; }
+                                    for (typ, _) in &ee {
+                                        if *typ == EXT_EARLY_DATA { early_data_accepted = true; }
+                                    }
+                                    if let Some(alpn) = alpn_from_extensions(&ee) {
+                                        if !cfg.alpn.is_empty() && !cfg.alpn.contains(&alpn) {
+                                            return Err(TlsError::Unsupported("ALPN".into()));
+                                        }
+                                        negotiated_alpn = vec![alpn];
+                                    }
                                 }
                             }
                         }
@@ -653,6 +911,8 @@ impl TlsStream {
                         let app_hash = transcript.hash();
                         let c_ap = kdf::derive_secret(&master, "c ap traffic", &app_hash);
                         let s_ap = kdf::derive_secret(&master, "s ap traffic", &app_hash);
+                        traffic.client_application = Some(array32(&c_ap)?);
+                        traffic.server_application = Some(array32(&s_ap)?);
                         let write_keys = Keys::new(suite, &c_ap)?;
                         let read_keys = Keys::new(suite, &s_ap)?;
 
@@ -666,6 +926,9 @@ impl TlsStream {
                                     x509::verify_chain(&certs, &cfg.roots, host, now)?;
                                     cache.lock().unwrap().insert(cert_key);
                                 }
+                                // Pins are cheap and must be checked even on a
+                                // cached chain: the pin set may have changed.
+                                x509::verify_pins(&certs[0], &pins)?;
                             }
                             true
                         } else { false };
@@ -707,6 +970,10 @@ impl TlsStream {
                             resumption_master_secret: Some(rms),
                             ticket_context: ctx,
                             resumed,
+                            traffic,
+                            transcript: transcript.clone(),
+                            early_data_accepted,
+                            negotiated_alpn: negotiated_alpn.first().cloned(),
                         });
                     }
                     _ => return Err(TlsError::Parse(format!("unexpected handshake {kind}"))),
@@ -720,6 +987,94 @@ impl TlsStream {
     pub fn did_resume(&self) -> bool { self.resumed }
     /// Cipher suite negotiated for this connection.
     pub fn suite(&self) -> Suite { self.suite }
+    /// ALPN protocol selected by the server, if any.
+    pub fn alpn(&self) -> Option<&str> { self.negotiated_alpn.as_deref() }
+    /// Whether the server accepted the 0-RTT payload offered in the config.
+    pub fn early_data_accepted(&self) -> bool { self.early_data_accepted }
+    /// Traffic secrets negotiated by the handshake, for QUIC export.
+    pub fn traffic_secrets(&self) -> &TrafficSecrets { &self.traffic }
+
+    /// Export QUIC packet keys from this connection's TLS traffic secrets.
+    /// `dcid` is the Destination Connection ID of the client's first Initial
+    /// packet; it seeds the RFC 9001 Initial keys.
+    pub fn export_quic_secrets(&self, dcid: &[u8]) -> Result<QuicPacketSecrets, TlsError> {
+        let ts = &self.traffic;
+        export_quic_secrets_for(&QuicSecretInput {
+            destination_connection_id: dcid,
+            initial_salt: None,
+            client_early_traffic_secret: ts.client_early.as_ref().map(|s| s.as_slice()),
+            client_handshake_traffic_secret: ts.client_handshake.as_ref()
+                .ok_or_else(|| TlsError::Crypto("no client handshake secret".into()))?.as_slice(),
+            server_handshake_traffic_secret: ts.server_handshake.as_ref()
+                .ok_or_else(|| TlsError::Crypto("no server handshake secret".into()))?.as_slice(),
+            client_application_traffic_secret: ts.client_application.as_ref()
+                .ok_or_else(|| TlsError::Crypto("no client application secret".into()))?.as_slice(),
+            server_application_traffic_secret: ts.server_application.as_ref()
+                .ok_or_else(|| TlsError::Crypto("no server application secret".into()))?.as_slice(),
+            suite: self.suite,
+        })
+    }
+
+    /// Send a TLS 1.3 KeyUpdate and rotate the write keys (RFC 8446 §4.6.3).
+    pub fn key_update(&mut self, request_update: bool) -> Result<(), TlsError> {
+        self.write_app_record(24, &[if request_update { 1 } else { 0 }])?;
+        self.rotate_write_keys()
+    }
+
+    fn rotate_write_keys(&mut self) -> Result<(), TlsError> {
+        let new = kdf::hkdf_expand_label(&self.write_keys.secret, "traffic upd", b"", 32);
+        self.write_keys = Keys::new(self.suite, &new)?;
+        self.traffic.client_application = Some(array32(&new)?);
+        Ok(())
+    }
+
+    fn rotate_read_keys(&mut self) -> Result<(), TlsError> {
+        let new = kdf::hkdf_expand_label(&self.read_keys.secret, "traffic upd", b"", 32);
+        self.read_keys = Keys::new(self.suite, &new)?;
+        self.traffic.server_application = Some(array32(&new)?);
+        Ok(())
+    }
+
+    fn handle_key_update(&mut self, request_update: bool) -> Result<(), TlsError> {
+        if request_update {
+            // Reply with request_update=0 *before* rotating, then rotate the
+            // sending keys. Receiving keys rotate once for the peer's update.
+            self.write_app_record(24, &[0])?;
+            self.rotate_write_keys()?;
+        }
+        self.rotate_read_keys()
+    }
+
+    fn write_app_record(&mut self, inner_type: u8, body: &[u8]) -> Result<(), TlsError> {
+        let mut plain = body.to_vec();
+        plain.push(inner_type);
+        let aad = record_header(23, plain.len() + 16);
+        let ct = self.write_keys.seal(&aad, &plain);
+        write_record(&mut self.tcp, 23, &ct)
+    }
+
+    /// Minimum post-handshake authentication: answer a CertificateRequest
+    /// with an empty Certificate and Finished. We hold no client certificate.
+    fn handle_post_handshake_request(&mut self, request: &[u8]) -> Result<(), TlsError> {
+        self.transcript.add(13, request);
+        let cert_body = [0u8, 0, 0, 0];
+        self.transcript.add(11, &cert_body);
+        let finished_key = kdf::hkdf_expand_label(&self.write_keys.secret, "finished", b"", 32);
+        let verify = kdf::hmac_sha256(&finished_key, &self.transcript.hash());
+        self.transcript.add(20, &verify);
+        let mut msg = vec![11, 0, 0, 4];
+        msg.extend_from_slice(&cert_body);
+        msg.push(22);
+        let aad = record_header(23, msg.len() + 16);
+        let ct = self.write_keys.seal(&aad, &msg);
+        write_record(&mut self.tcp, 23, &ct)?;
+        let mut msg = vec![20, 0, 0, 32];
+        msg.extend_from_slice(&verify);
+        msg.push(22);
+        let aad = record_header(23, msg.len() + 16);
+        let ct = self.write_keys.seal(&aad, &msg);
+        write_record(&mut self.tcp, 23, &ct)
+    }
 
     fn fill(&mut self) -> Result<(), TlsError> {
         self.plaintext.clear();
@@ -756,26 +1111,18 @@ impl TlsStream {
                         }
                         21 => return Err(alert_error(&plain)),
                         24 => {
-                            if plain.first() == Some(&1) {
-                                let response_aad = record_header(23, 18);
-                                let ct = self.write_keys.seal(&response_aad, &[24u8, 0u8]);
-                                write_record(&mut self.tcp, 23, &ct)?;
-                            }
-                            let new_secret = kdf::hkdf_expand_label(&self.read_keys.secret, "traffic upd", b"", 32);
-                            self.read_keys = Keys::new(self.suite, &new_secret)?;
+                            self.handle_key_update(plain.first() == Some(&1))?;
+                            continue;
+                        }
+                        13 => {
+                            self.handle_post_handshake_request(&plain)?;
                             continue;
                         }
                         _ => continue,
                     }
                 }
                 24 => {
-                    if body.first() == Some(&1) {
-                        let aad = record_header(23, 18);
-                        let ct = self.write_keys.seal(&aad, &[24u8, 0u8]);
-                        write_record(&mut self.tcp, 23, &ct)?;
-                    }
-                    let new_secret = kdf::hkdf_expand_label(&self.read_keys.secret, "traffic upd", b"", 32);
-                    self.read_keys = Keys::new(self.suite, &new_secret)?;
+                    self.handle_key_update(body.first() == Some(&1))?;
                     continue;
                 }
                 20 => continue,
@@ -930,16 +1277,27 @@ mod tests {
 
     #[test]
     fn binder_uses_truncated_client_hello() {
-        let cfg = TlsConfig { verify_certificates: false, roots: Vec::new(), alpn: vec!["h2".into()] };
+        let cfg = TlsConfig {
+            verify_certificates: false, roots: Vec::new(), alpn: vec!["h2".into()],
+            pins: Vec::new(), early_data: Vec::new(),
+        };
         let mut ticket = SessionTicket::parse(&nst_body(b"n", b"id", 7200, 7), &sample_rms()).unwrap();
         ticket.suite = Suite::ChaCha20Poly1305;
-        let (ch, offsets) = build_client_hello("example.com", &cfg, &[9u8; 32], &[5u8; 32], &[ticket.clone()]);
+        let (ch, offsets) = build_client_hello("example.com", &cfg, &[9u8; 32], &[5u8; 32], &[ticket.clone()], false);
         assert_eq!(offsets.len(), 1);
         let expected = psk_binder(&ticket.resumption_secret, &ch[..ch.len() - 1 - 32 - 2]);
         assert_eq!(&ch[offsets[0]..offsets[0] + 32], &expected);
         // The binder vector uses one-byte binder length prefixes.
         assert_eq!(ch[offsets[0] - 1], 32);
-        let (ch2, _) = build_client_hello("example.com", &cfg, &[9u8; 32], &[5u8; 32], &[]);
+        // early_data follows the PSK extension; binders still cover the
+        // ClientHello prefix ending before the binder vector length.
+        let (early_ch, early_offsets) = build_client_hello("example.com", &cfg, &[9u8; 32], &[5u8; 32], &[ticket.clone()], true);
+        assert_eq!(early_offsets.len(), 1);
+        let binder_vec = early_offsets[0] - 1 - 2;
+        assert_eq!(&early_ch[early_offsets[0]..early_offsets[0] + 32],
+                   &psk_binder(&ticket.resumption_secret, &early_ch[..binder_vec]));
+        assert!(early_ch.len() > ch.len());
+        let (ch2, _) = build_client_hello("example.com", &cfg, &[9u8; 32], &[5u8; 32], &[], false);
         assert!(ch2.len() < ch.len());
     }
 

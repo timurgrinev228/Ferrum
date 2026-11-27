@@ -13,7 +13,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ferrum_crypto::bigint::Big;
 use ferrum_crypto::encoding::hex_decode;
@@ -40,6 +40,8 @@ const SUITE_CHACHA: u16 = 0x1303;
 // ---------------------------------------------------------------------------
 // TLS wire helpers (scripted server side)
 // ---------------------------------------------------------------------------
+
+fn h(s: &str) -> Vec<u8> { hex_decode(s).expect("valid hex") }
 
 fn u16be(b: &[u8]) -> usize {
     u16::from_be_bytes([b[0], b[1]]) as usize
@@ -102,7 +104,6 @@ where
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
         let (s, _) = listener.accept().unwrap();
-        let mut s = s;
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
         f(s);
@@ -111,7 +112,10 @@ where
 }
 
 fn test_config() -> TlsConfig {
-    TlsConfig { verify_certificates: false, roots: Vec::new(), alpn: vec!["http/1.1".into()] }
+    TlsConfig {
+        verify_certificates: false, roots: Vec::new(), alpn: vec!["http/1.1".into()],
+        pins: Vec::new(), early_data: Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -140,7 +144,12 @@ fn assert_recorded_client_hello(ch: &[u8]) {
     let exts = client_extensions(ch);
     let types: Vec<u16> = exts.iter().map(|(t, _)| *t).collect();
     assert_eq!(&types[..7], &[10, 11, 51, 13, 43, 45, 16], "recorded extension order");
-    assert!(types.len() == 7 || (types.len() == 8 && types[7] == 41), "unexpected extensions");
+    assert!(
+        types.len() == 7
+            || (types.len() == 8 && types[7] == 41)
+            || (types.len() == 9 && types[7] == 41 && types[8] == 42),
+        "unexpected extensions: {types:?}",
+    );
     assert!(exts.iter().any(|(t, v)| *t == 43 && *v == [4, 3, 4, 3, 3]));
     assert!(exts.iter().any(|(t, v)| *t == 45 && *v == [1, 1]));
     assert!(exts.iter().any(|(t, v)| *t == 16 && v.windows(9).any(|w| w == b"\x08http/1.1")));
@@ -206,7 +215,7 @@ fn server_hello(suite: u16, server_public: &[u8; 32], session_id: &[u8], selecte
     sh
 }
 
-fn new_session_ticket_body(identity: &[u8], nonce: &[u8]) -> Vec<u8> {
+fn new_session_ticket_body(identity: &[u8], nonce: &[u8], max_early: Option<u32>) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&3600u32.to_be_bytes()); // lifetime
     body.extend_from_slice(&0u32.to_be_bytes()); // ticket_age_add
@@ -214,7 +223,22 @@ fn new_session_ticket_body(identity: &[u8], nonce: &[u8]) -> Vec<u8> {
     body.extend_from_slice(nonce);
     body.extend_from_slice(&(identity.len() as u16).to_be_bytes());
     body.extend_from_slice(identity);
-    body.extend_from_slice(&[0, 0]); // no ticket extensions
+    match max_early {
+        None => body.extend_from_slice(&[0, 0]),
+        Some(size) => {
+            let mut exts = ext(42, &size.to_be_bytes());
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.append(&mut exts);
+        }
+    }
+    body
+}
+
+fn resumed_ee_body(accept_early: bool) -> Vec<u8> {
+    if !accept_early { return vec![0, 0]; }
+    let mut exts = ext(42, &[]);
+    let mut body = (exts.len() as u16).to_be_bytes().to_vec();
+    body.append(&mut exts);
     body
 }
 
@@ -247,6 +271,7 @@ enum Cipher {
 
 #[derive(Clone)]
 struct TrafficKeys {
+    suite: u16,
     cipher: Cipher,
     iv: [u8; 12],
     seq: u64,
@@ -267,7 +292,12 @@ impl TrafficKeys {
             k.copy_from_slice(&key);
             Cipher::ChaCha(ChaCha20Poly1305::new(&k))
         };
-        Self { cipher, iv, seq: 0, secret: secret.to_vec() }
+        Self { suite, cipher, iv, seq: 0, secret: secret.to_vec() }
+    }
+
+    fn rotate(&mut self) {
+        let new = kdf::hkdf_expand_label(&self.secret, "traffic upd", &[], 32);
+        *self = TrafficKeys::new(self.suite, &new);
     }
 
     fn nonce(&self) -> [u8; 12] {
@@ -378,12 +408,29 @@ struct Opts {
     fragment_handshake: bool,
     nst: bool,
     bad_server_finished: bool,
+    alpn: Option<&'static str>,
+    early_ticket: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { suite: SUITE_AES, fragment_handshake: false, nst: false, bad_server_finished: false }
+        Self {
+            suite: SUITE_AES, fragment_handshake: false, nst: false,
+            bad_server_finished: false, alpn: None, early_ticket: false,
+        }
     }
+}
+
+fn encrypted_extensions_body(alpn: Option<&str>) -> Vec<u8> {
+    let Some(protocol) = alpn else { return vec![0, 0]; };
+    let mut names = vec![protocol.len() as u8];
+    names.extend_from_slice(protocol.as_bytes());
+    let mut list = (names.len() as u16).to_be_bytes().to_vec();
+    list.extend_from_slice(&names);
+    let mut exts = ext(16, &list);
+    let mut body = (exts.len() as u16).to_be_bytes().to_vec();
+    body.append(&mut exts);
+    body
 }
 
 struct Session {
@@ -467,17 +514,19 @@ fn server_handshake(s: &mut TcpStream, opts: &Opts) -> Session {
             s,
             &mut server_hs,
             4,
-            &new_session_ticket_body(TICKET_IDENTITY, TICKET_NONCE),
+            &new_session_ticket_body(TICKET_IDENTITY, TICKET_NONCE,
+                if opts.early_ticket { Some(0xffff_ffff) } else { None }),
             opts.fragment_handshake,
         );
     }
-    send_hs(s, &mut server_hs, 8, &[0, 0], opts.fragment_handshake);
+    let ee_body = encrypted_extensions_body(opts.alpn);
+    send_hs(s, &mut server_hs, 8, &ee_body, opts.fragment_handshake);
     let cert_body = certificate_body(&cert_der());
     send_hs(s, &mut server_hs, 11, &cert_body, opts.fragment_handshake);
     let sig = rsa_pkcs1_sha256_sign(&cv_signed_message(&tr.hash()));
     let cv_body = certificate_verify_body(0x0401, &sig);
     send_hs(s, &mut server_hs, 15, &cv_body, opts.fragment_handshake);
-    tr.add(8, &[0, 0]);
+    tr.add(8, &ee_body);
     tr.add(11, &cert_body);
     tr.add(15, &cv_body);
 
@@ -518,9 +567,17 @@ fn server_handshake(s: &mut TcpStream, opts: &Opts) -> Session {
 
 /// Certificate-free PSK handshake: binder from the cached ticket is checked
 /// against the truncated ClientHello, then selected with extension 41.
-fn resumed_handshake(s: &mut TcpStream, ticket_secret: &[u8; 32]) -> Session {
+fn resumed_handshake(
+    s: &mut TcpStream,
+    ticket_secret: &[u8; 32],
+    early_secret: Option<&[u8; 32]>,
+) -> Session {
     let ch = read_client_hello(s);
     assert_recorded_client_hello(&ch);
+    if early_secret.is_some() {
+        let (early, _) = client_ext_with_offset(&ch, 42);
+        assert!(early.is_empty(), "ClientHello early_data extension must be empty");
+    }
     let (psk, psk_start) = client_ext_with_offset(&ch, 41);
     let ids_len = u16be(&psk[..2]);
     assert!(ids_len >= 2 + TICKET_IDENTITY.len() + 4);
@@ -532,6 +589,17 @@ fn resumed_handshake(s: &mut TcpStream, ticket_secret: &[u8; 32]) -> Session {
     assert_eq!(psk[binder_at], 32);
     let binder = &psk[binder_at + 1..binder_at + 33];
     assert_eq!(binder, ferrum_tls::psk_binder(ticket_secret, &ch[..psk_start + binder_vec_at]));
+
+    if let Some(secret) = early_secret {
+        let early = kdf::hkdf_extract(&[0u8; 32], secret);
+        let c_e = kdf::derive_secret(&early, "c e traffic", &sha256(&ch));
+        let mut early_keys = TrafficKeys::new(SUITE_AES, &c_e);
+        let (typ, ct) = read_record(s);
+        assert_eq!(typ, 23, "expected 0-RTT application record");
+        let mut plain = early_keys.open(&ct).expect("0-RTT record");
+        assert_eq!(plain.pop(), Some(23));
+        assert_eq!(plain, b"early-payload");
+    }
 
     let client_public = client_key_share(&ch);
     let (server_public, server_private) = x25519::key_pair(&SERVER_SEED);
@@ -555,8 +623,9 @@ fn resumed_handshake(s: &mut TcpStream, ticket_secret: &[u8; 32]) -> Session {
     );
 
     // Resumed handshakes carry no Certificate or CertificateVerify.
-    send_hs(s, &mut server_hs, 8, &[0, 0], false);
-    tr.add(8, &[0, 0]);
+    let ee_body = resumed_ee_body(early_secret.is_some());
+    send_hs(s, &mut server_hs, 8, &ee_body, false);
+    tr.add(8, &ee_body);
     let verify = hmac_sha256(&server_hs.finished_key(), &tr.hash());
     send_hs(s, &mut server_hs, 20, &verify, false);
     tr.add(20, &verify);
@@ -732,7 +801,7 @@ fn psk_resumption_from_recorded_new_session_ticket() {
         let (mut second, _) = listener.accept().unwrap();
         second.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let ticket_secret = ferrum_tls::resumption_psk(&full.rms, TICKET_NONCE);
-        let mut resumed = resumed_handshake(&mut second, &ticket_secret);
+        let mut resumed = resumed_handshake(&mut second, &ticket_secret, None);
         send_app(&mut second, &mut resumed.write_app, b"resumed-ok", 64);
         assert_eq!(read_client_app(&mut second, &mut resumed.read_app), b"second");
     });
@@ -753,4 +822,152 @@ fn psk_resumption_from_recorded_new_session_ticket() {
     second.write_all(b"second").unwrap();
     second.flush().unwrap();
     handle.join().unwrap();
+}
+
+#[test]
+fn alpn_h3_is_negotiated() {
+    let (port, handle) = spawn_server(move |mut s| {
+        let mut session = server_handshake(&mut s, &Opts { alpn: Some("h3"), ..Opts::default() });
+        assert_eq!(read_client_app(&mut s, &mut session.read_app), b"h3-ping");
+        send_app(&mut s, &mut session.write_app, b"h3-ok", 64);
+    });
+    let cfg = TlsConfig {
+        alpn: vec!["h3".into(), "h2".into(), "http/1.1".into()],
+        ..test_config()
+    };
+    let mut tls = TlsStream::connect("127.0.0.1", port, &cfg).unwrap();
+    assert_eq!(tls.alpn(), Some("h3"));
+    tls.write_all(b"h3-ping").unwrap();
+    tls.flush().unwrap();
+    let mut buf = [0u8; 16];
+    let n = tls.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"h3-ok");
+    handle.join().unwrap();
+}
+
+#[test]
+fn key_update_rotates_both_directions() {
+    let (port, handle) = spawn_server(move |mut s| {
+        let mut session = server_handshake(&mut s, &Opts::default());
+        let (typ, ct) = read_record(&mut s);
+        assert_eq!(typ, 23, "expected encrypted KeyUpdate");
+        let mut plain = session.read_app.open(&ct).expect("client KeyUpdate");
+        assert_eq!(plain.pop(), Some(24));
+        assert_eq!(plain, [1], "client must request an update");
+        session.read_app.rotate();
+
+        let update = vec![0u8, 24]; // request_update = 0
+        let ct = session.write_app.seal(&update);
+        write_record(&mut s, 23, &ct);
+        session.write_app.rotate();
+
+        send_app(&mut s, &mut session.write_app, b"updated-ok", 64);
+        assert_eq!(read_client_app(&mut s, &mut session.read_app), b"client-updated");
+    });
+    let mut tls = TlsStream::connect("127.0.0.1", port, &test_config()).unwrap();
+    tls.key_update(true).unwrap();
+    let mut buf = [0u8; 32];
+    let n = tls.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"updated-ok");
+    tls.write_all(b"client-updated").unwrap();
+    tls.flush().unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn zero_rtt_psk_resumption() {
+    ferrum_tls::session_cache_clear();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        first.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let full = server_handshake(&mut first, &Opts { nst: true, early_ticket: true, ..Opts::default() });
+        let mut read = full.read_app.clone();
+        assert_eq!(read_client_app(&mut first, &mut read), b"first");
+        drop(first);
+
+        let (mut second, _) = listener.accept().unwrap();
+        second.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let ticket_secret = ferrum_tls::resumption_psk(&full.rms, TICKET_NONCE);
+        let mut resumed = resumed_handshake(&mut second, &ticket_secret, Some(&ticket_secret));
+        send_app(&mut second, &mut resumed.write_app, b"resumed-ok", 64);
+        assert_eq!(read_client_app(&mut second, &mut resumed.read_app), b"second");
+    });
+
+    let mut first = TlsStream::connect("127.0.0.1", port, &test_config()).unwrap();
+    first.write_all(b"first").unwrap();
+    first.flush().unwrap();
+    drop(first);
+
+    let cfg = TlsConfig {
+        early_data: b"early-payload".to_vec(),
+        ..test_config()
+    };
+    let mut second = TlsStream::connect("127.0.0.1", port, &cfg).unwrap();
+    assert!(second.resumed(), "0-RTT connection must resume from PSK");
+    assert!(second.early_data_accepted(), "server accepted 0-RTT");
+    let mut buf = [0u8; 32];
+    let n = second.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"resumed-ok");
+    second.write_all(b"second").unwrap();
+    second.flush().unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn quic_secrets_exported_from_live_handshake() {
+    let (port, handle) = spawn_server(move |mut s| {
+        let _ = server_handshake(&mut s, &Opts::default());
+    });
+    let tls = TlsStream::connect("127.0.0.1", port, &test_config()).unwrap();
+    let dcid = h("8394c8f03e515708");
+    let secrets = tls.export_quic_secrets(&dcid).unwrap();
+    assert_eq!(secrets.initial.client.as_ref().unwrap().key, h("1f369613dd76d5467730efcbe3b1a22d"));
+    assert!(secrets.handshake.client.is_some() && secrets.handshake.server.is_some());
+    assert!(secrets.one_rtt.client.is_some() && secrets.one_rtt.server.is_some());
+    assert!(secrets.early_data.client.is_none());
+    handle.join().unwrap();
+}
+
+/// Full-handshake latency budget: <80 ms in release on this workstation.
+/// Ignored by default; run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn handshake_latency_budget() {
+    let mut total = 0.0f64;
+    let rounds = 20;
+    for _ in 0..rounds {
+        let start = Instant::now();
+        let (port, handle) = spawn_server(move |mut s| {
+            let _ = server_handshake(&mut s, &Opts::default());
+        });
+        let _ = TlsStream::connect("127.0.0.1", port, &test_config()).unwrap();
+        handle.join().unwrap();
+        total += start.elapsed().as_secs_f64() * 1000.0;
+    }
+    let avg = total / rounds as f64;
+    eprintln!("full TLS handshake: {avg:.2} ms average over {rounds} rounds");
+    if !cfg!(debug_assertions) {
+        assert!(avg < 80.0, "TLS budget exceeded: {avg:.2} ms");
+    }
+}
+
+/// Real network smoke test; ignored by default so CI stays offline.
+#[test]
+#[ignore]
+fn live_handshake_example_com() {
+    let cfg = TlsConfig::default();
+    let mut tls = TlsStream::connect("example.com", 443, &cfg).unwrap();
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n").unwrap();
+    tls.flush().unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while out.len() < 64 {
+        let n = tls.read(&mut buf).unwrap();
+        assert!(n > 0, "empty response");
+        out.extend_from_slice(&buf[..n]);
+    }
+    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1"));
+    assert!(tls.alpn().is_none() || tls.alpn() == Some("http/1.1"));
 }

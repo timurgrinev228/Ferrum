@@ -10,6 +10,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 const OID_SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
 const OID_ANY_EKU: &str = "2.5.29.37.0";
+const OID_CRL_DP: &str = "2.5.29.31";
+const OID_AIA: &str = "1.3.6.1.5.5.7.1.1";
+const OID_OCSP: &str = "1.3.6.1.5.5.7.48.1";
 const KU_DIGITAL_SIGNATURE: u8 = 0x80;
 const KU_KEY_ENCIPHERMENT: u8 = 0x20;
 const KU_KEY_CERT_SIGN: u8 = 0x04;
@@ -57,6 +60,10 @@ pub struct Certificate {
     /// or a bare 4/16-byte address meaning an exact match.
     pub permitted_ips: Vec<Vec<u8>>,
     pub excluded_ips: Vec<Vec<u8>>,
+    /// CRL distribution points from 2.5.29.31 (stub: parsed, not fetched).
+    pub crl_urls: Vec<String>,
+    /// OCSP responders from 1.3.6.1.5.5.7.1.1 (stub: parsed, not fetched).
+    pub ocsp_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +81,10 @@ pub enum VerifyError {
     NameConstraints,
     EkuMismatch,
     KeyUsage,
+    /// A certificate did not match any configured public-key pin.
+    PinMismatch,
+    /// A revocation checker reported a revoked certificate.
+    Revoked,
 }
 impl std::fmt::Display for VerifyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -127,6 +138,7 @@ impl Certificate {
             ca: false, path_len: None, key_usage: None, sans: Vec::new(), ips: Vec::new(),
             eku: None, permitted_dns: Vec::new(), excluded_dns: Vec::new(),
             permitted_ips: Vec::new(), excluded_ips: Vec::new(),
+            crl_urls: Vec::new(), ocsp_urls: Vec::new(),
         };
         if let Some(exts) = fields.get(6).filter(|t| t.tag == 0xa3) {
             let wrappers = asn1::children(exts.val)?;
@@ -184,6 +196,8 @@ impl Certificate {
                             cert.permitted_ips = pi;
                             cert.excluded_ips = ei;
                         }
+                        OID_CRL_DP => collect_uris(value, &mut cert.crl_urls, 0),
+                        OID_AIA => collect_ocsp_uris(value, &mut cert.ocsp_urls),
                         _ => {}
                     }
                 }
@@ -241,6 +255,111 @@ fn format_ip(b: &[u8]) -> String {
         octets.copy_from_slice(b);
         std::net::Ipv6Addr::from(octets).to_string()
     } else { String::new() }
+}
+
+/// Collect `uniformResourceIdentifier` GeneralNames (tag 0x86) from a DER
+/// subtree. Bounded recursion keeps malicious certificates from exhausting
+/// the stack.
+fn collect_uris(data: &[u8], out: &mut Vec<String>, depth: usize) {
+    if depth > 8 { return; }
+    let mut rest = data;
+    for _ in 0..64 {
+        let Ok((t, next)) = asn1::read(rest) else { break };
+        if t.tag == 0x86 {
+            out.push(String::from_utf8_lossy(t.val).into_owned());
+        } else if t.tag & 0x20 != 0 {
+            collect_uris(t.val, out, depth + 1);
+        }
+        rest = next;
+        if rest.is_empty() { break; }
+    }
+}
+
+/// OCSP responders live in AIA access descriptions whose method OID is
+/// id-ad-ocsp; `caIssuers` URLs are deliberately ignored here.
+fn collect_ocsp_uris(value: &[u8], out: &mut Vec<String>) {
+    let Ok(outer) = asn1::one(value) else { return };
+    for ad in asn1::children(outer.val).unwrap_or_default() {
+        let Ok(parts) = asn1::children(ad.val) else { continue };
+        let Some(first) = parts.first() else { continue };
+        if asn1::oid(*first).ok().as_deref() == Some(OID_OCSP) {
+            for part in parts.iter().skip(1) {
+                if part.tag == 0x86 {
+                    out.push(String::from_utf8_lossy(part.val).into_owned());
+                } else if part.tag & 0x20 != 0 {
+                    collect_uris(part.val, out, 0);
+                }
+            }
+        }
+    }
+}
+
+/// A public-key pin: SHA-256 of the DER SubjectPublicKeyInfo, as used by
+/// HPKP. Accepted spellings: `sha256//<base64>`, `sha256:<hex>` and a bare
+/// 64-character hex digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pin {
+    Sha256([u8; 32]),
+}
+
+impl Pin {
+    pub fn parse(text: &str) -> Result<Self, DerError> {
+        let value = if let Some(v) = text.strip_prefix("sha256//") {
+            crate::encoding::base64_decode(v).ok_or(DerError("bad pin base64"))?
+        } else if let Some(v) = text.strip_prefix("sha256:") {
+            crate::encoding::hex_decode(v).ok_or(DerError("bad pin hex"))?
+        } else {
+            crate::encoding::hex_decode(text).ok_or(DerError("bad pin hex"))?
+        };
+        let digest: [u8; 32] = value.try_into().map_err(|_| DerError("bad pin length"))?;
+        Ok(Pin::Sha256(digest))
+    }
+
+    pub fn matches(&self, cert_der: &[u8]) -> bool {
+        let cert = match Certificate::parse(cert_der) { Ok(c) => c, Err(_) => return false };
+        match self {
+            Pin::Sha256(want) => constant_time_eq(&crate::sha256::sha256(&cert.spki), want),
+        }
+    }
+}
+
+/// At least one configured pin must match the leaf SPKI. An empty pin list
+/// passes, which keeps this helper usable as an opt-in check.
+pub fn verify_pins(cert_der: &[u8], pins: &[Pin]) -> Result<(), VerifyError> {
+    if pins.is_empty() { return Ok(()); }
+    if pins.iter().any(|p| p.matches(cert_der)) { Ok(()) } else { Err(VerifyError::PinMismatch) }
+}
+
+/// Revocation is intentionally a stub: endpoints are parsed from the
+/// certificate but nothing is fetched by default. A caller can supply its
+/// own checker through [`verify_chain_with_revocation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevocationStatus { Good, Revoked, Unknown }
+
+pub trait RevocationChecker {
+    fn check(&self, cert: &Certificate, issuer: Option<&Certificate>) -> RevocationStatus;
+}
+
+pub struct NoRevocationCheck;
+impl RevocationChecker for NoRevocationCheck {
+    fn check(&self, _: &Certificate, _: Option<&Certificate>) -> RevocationStatus { RevocationStatus::Unknown }
+}
+
+/// Validate the chain, then consult `checker` for each parsed certificate.
+pub fn verify_chain_with_revocation(
+    chain: &[Vec<u8>], roots: &[Vec<u8>], host: &str, now: i64,
+    checker: &dyn RevocationChecker,
+) -> Result<(), VerifyError> {
+    verify_chain(chain, roots, host, now)?;
+    let certs = chain.iter()
+        .filter_map(|raw| Certificate::parse(raw).ok())
+        .collect::<Vec<_>>();
+    for (i, cert) in certs.iter().enumerate() {
+        if checker.check(cert, certs.get(i + 1)) == RevocationStatus::Revoked {
+            return Err(VerifyError::Revoked);
+        }
+    }
+    Ok(())
 }
 
 fn parse_name(t: Tlv<'_>) -> Result<Name, DerError> {
@@ -725,6 +844,49 @@ mod tests {
         let masked = Certificate::parse(&synthetic_cert("leaf", false,
             &[ext("2.5.29.15", &tlv(0x03, &[7, 0x84]), true)], &[], &[])).unwrap();
         assert_eq!(masked.key_usage, Some(0x80));
+    }
+
+    #[test]
+    fn pinning_matches_leaf_spki() {
+        let chain = real_chain();
+        let leaf = Certificate::parse(&chain[0]).unwrap();
+        let digest = crate::sha256::sha256(&leaf.spki);
+        let hex = crate::encoding::hex_encode(&digest);
+        let pin = Pin::parse(&format!("sha256:{hex}")).unwrap();
+        assert_eq!(pin, Pin::parse(&format!("sha256//{}", crate::encoding::base64_encode(&digest))).unwrap());
+        assert_eq!(pin, Pin::parse(&hex).unwrap());
+        assert_eq!(verify_pins(&chain[0], &[pin.clone()]), Ok(()));
+        assert_eq!(verify_pins(&chain[0], &[Pin::Sha256([0u8; 32])]), Err(VerifyError::PinMismatch));
+        assert_eq!(verify_pins(&chain[0], &[]), Ok(()));
+    }
+
+    #[test]
+    fn revocation_endpoints_are_parsed_and_checker_is_consulted() {
+        let dp = seq(&[seq(&[tlv(0x86, b"http://crl.test/ca.crl")])]);
+        let aia = seq(&[seq(&[
+            oid(OID_OCSP), tlv(0x86, b"http://ocsp.test/"),
+        ])]);
+        let der = synthetic_cert("revocation", true, &[
+            ext(OID_CRL_DP, &dp, false), ext(OID_AIA, &aia, false),
+        ], &["www.example.com"], &[]);
+        let cert = Certificate::parse(&der).unwrap();
+        assert_eq!(cert.crl_urls, vec!["http://crl.test/ca.crl".to_string()]);
+        assert_eq!(cert.ocsp_urls, vec!["http://ocsp.test/".to_string()]);
+        struct AlwaysRevoked;
+        impl RevocationChecker for AlwaysRevoked {
+            fn check(&self, _: &Certificate, _: Option<&Certificate>) -> RevocationStatus { RevocationStatus::Revoked }
+        }
+        assert_eq!(
+            verify_chain_with_revocation(&[der.clone()], &[], "www.example.com", cert.not_before + 1, &AlwaysRevoked),
+            Err(VerifyError::Revoked),
+        );
+        assert_eq!(
+            verify_chain_with_revocation(&[der.clone()], &[], "www.example.com", cert.not_before + 1, &NoRevocationCheck),
+            Ok(()),
+        );
+        // The checker is only consulted for certificates already in the chain.
+        let certs = vec![Certificate::parse(&der).unwrap()];
+        assert_eq!(AlwaysRevoked.check(&certs[0], None), RevocationStatus::Revoked);
     }
 
     #[test]

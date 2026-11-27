@@ -18,13 +18,18 @@ fn b() -> Big { hex("5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D
 fn gx() -> Big { hex("6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296") }
 fn gy() -> Big { hex("4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5") }
 
-// Both operands are reduced, so one conditional subtraction replaces a division.
+// Both operands are reduced, so one masked subtraction replaces a division.
+// The mask comes from a constant-time comparison: scalar-dependent branches
+// must never appear in field arithmetic.
 fn addm(a: &Big, b: &Big, m: &Big) -> Big {
     let s = Big::add(a, b);
-    if s.cmp(m) != Ordering::Less { s.sub(m) } else { s }
+    let mask = 0u32.wrapping_sub(Big::ct_ge(&s, m) as u32);
+    Big::ct_sub_masked(&s, m, mask)
 }
 fn subm(a: &Big, b: &Big, m: &Big) -> Big {
-    if a.cmp(b) == Ordering::Less { Big::add(a, m).sub(b) } else { a.sub(b) }
+    // m - b with b < m, then addm(a, m - b, m) = (a - b) mod m.
+    let mb = Big::ct_sub_masked(m, b, u32::MAX);
+    addm(a, &mb, m)
 }
 
 fn shl_bits(v: &Big, s: usize) -> Big {
@@ -59,8 +64,7 @@ fn shr_bits(v: &Big, s: usize) -> Big {
 
 /// Fold a product modulo p using 2^256 = 2^224 - 2^192 - 2^96 + 1 (mod p).
 /// Replaces a 256-step bit-by-bit division with at most eight short folds.
-fn reduce_p(product: &Big) -> Big {
-    let mut v = product.clone();
+fn reduce_p(mut v: Big) -> Big {
     while v.bit_len() > 256 {
         let hi = shr_bits(&v, 256);
         let lo = v.sub(&shl_bits(&hi, 256));
@@ -72,8 +76,12 @@ fn reduce_p(product: &Big) -> Big {
 }
 
 fn mulm(a: &Big, b: &Big, m: &Big) -> Big {
-    let product = a.mul(b);
-    if m.cmp(prime()) == Ordering::Equal { reduce_p(&product) } else { product.div_rem2(m).1 }
+    // One allocation per field multiply: the scratch vector becomes the
+    // product, and reduce_p folds it in place instead of cloning it.
+    let mut scratch = Vec::with_capacity(16);
+    a.mul_into(b, &mut scratch);
+    let product = Big(scratch);
+    if m.cmp(prime()) == Ordering::Equal { reduce_p(product) } else { product.div_rem2(m).1 }
 }
 
 /// Extended binary GCD: O(bits) shifts/adds instead of a Fermat exponentiation.

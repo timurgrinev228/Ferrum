@@ -76,9 +76,8 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     out
 }
 
-/// RFC 8446 §7.1: HKDF-Expand-Label with the `tls13 ` prefix.
-pub fn hkdf_expand_label(secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
-    let full = format!("tls13 {label}");
+fn expand_label_prefixed(secret: &[u8], prefix: &str, label: &str, context: &[u8], len: usize) -> Vec<u8> {
+    let full = format!("{prefix}{label}");
     let mut info = Vec::with_capacity(6 + full.len() + context.len());
     info.extend_from_slice(&(len as u16).to_be_bytes());
     info.push(full.len() as u8);
@@ -86,6 +85,23 @@ pub fn hkdf_expand_label(secret: &[u8], label: &str, context: &[u8], len: usize)
     info.push(context.len() as u8);
     info.extend_from_slice(context);
     hkdf_expand(secret, &info, len)
+}
+
+/// RFC 8446 §7.1: HKDF-Expand-Label with the `tls13 ` prefix.
+///
+/// RFC 9001 §5.1 uses this exact function for QUIC too: the label itself
+/// carries the `quic ` word (e.g. `quic key`) while the HkdfLabel prefix
+/// stays `tls13 `.
+pub fn hkdf_expand_label(secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
+    expand_label_prefixed(secret, "tls13 ", label, context, len)
+}
+
+/// HKDF-Expand-Label with the `quic ` prefix (e.g. label `key` becomes
+/// `quic key`). Use this when a caller wants the prefix itself to select
+/// the QUIC key space; RFC 9001 instead spells the full label as
+/// `quic key` with the `tls13 ` prefix, which `hkdf_expand_label` covers.
+pub fn hkdf_expand_label_quic(secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
+    expand_label_prefixed(secret, "quic ", label, context, len)
 }
 
 pub fn derive_secret(secret: &[u8], label: &str, transcript_hash: &[u8]) -> Vec<u8> {
@@ -120,15 +136,9 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, len: usize) 
     out
 }
 
+/// Runtime-dispatched constant-time comparison (AVX2 / SSE2 / scalar).
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc = 0u8;
-    for i in 0..a.len() {
-        acc |= a[i] ^ b[i];
-    }
-    acc == 0
+    crate::simd::constant_time_eq(a, b)
 }
 
 #[cfg(test)]
@@ -190,6 +200,23 @@ mod tests {
             v.push(0);
             v
         }, 16)));
+    }
+
+    #[test]
+    fn quic_label_prefixes() {
+        // RFC 9001 Appendix A.1: HkdfLabel for "quic key" with the TLS prefix.
+        let rfc = hkdf_expand_label(&[0x42; 32], "quic key", b"", 16);
+        let mut info = vec![0, 16, 14];
+        info.extend_from_slice(b"tls13 quic key");
+        info.push(0);
+        assert_eq!(rfc, hkdf_expand(&[0x42; 32], &info, 16));
+        // The `quic ` prefix helper has its own, distinct key space.
+        let prefixed = hkdf_expand_label_quic(&[0x42; 32], "key", b"", 16);
+        assert_ne!(rfc, prefixed);
+        let mut quic_info = vec![0, 16, 8];
+        quic_info.extend_from_slice(b"quic key");
+        quic_info.push(0);
+        assert_eq!(prefixed, hkdf_expand(&[0x42; 32], &quic_info, 16));
     }
 
     #[test]

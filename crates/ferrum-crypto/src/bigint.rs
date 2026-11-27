@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::ops::{Add, Mul, Sub};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Big(Vec<u32>);
+pub struct Big(pub(crate) Vec<u32>);
 
 impl Big {
     pub fn zero() -> Self { Self(Vec::new()) }
@@ -109,9 +109,12 @@ impl Big {
         debug_assert_eq!(borrow, 0, "bigint subtraction underflow");
         Self(out).norm()
     }
-    pub fn mul(&self, other: &Self) -> Self {
-        if self.is_zero() || other.is_zero() { return Self::zero(); }
-        let mut out = vec![0u32; self.0.len() + other.0.len()];
+    /// Schoolbook multiply into caller-owned storage. Reusing the vector
+    /// avoids a fresh heap allocation for every field multiplication in ECDSA.
+    pub(crate) fn mul_into(&self, other: &Self, out: &mut Vec<u32>) {
+        out.clear();
+        if self.is_zero() || other.is_zero() { return; }
+        out.resize(self.0.len() + other.0.len(), 0);
         for (i, &a) in self.0.iter().enumerate() {
             let mut carry = 0u64;
             for (j, &b) in other.0.iter().enumerate() {
@@ -121,7 +124,13 @@ impl Big {
             }
             out[i + other.0.len()] = carry as u32;
         }
-        Self(out).norm()
+        while out.last() == Some(&0) { out.pop(); }
+    }
+
+    pub fn mul(&self, other: &Self) -> Self {
+        let mut out = Vec::new();
+        self.mul_into(other, &mut out);
+        Self(out)
     }
     pub fn div_rem2(&self, other: &Self) -> (Self, Self) {
         assert!(!other.is_zero());
@@ -155,6 +164,77 @@ impl Big {
         Some(self.modpow(&modulus.sub(&Self::from_u64(2)), modulus))
     }
     pub fn odd(&self) -> bool { self.0.first().map(|v| v & 1 != 0).unwrap_or(false) }
+
+    /// Constant-time equality over the longer of the two limb vectors.
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        ct_eq_limbs(&self.0, &other.0) != 0
+    }
+
+    /// Constant-time `self >= other` over the longer of the two vectors.
+    pub fn ct_ge(&self, other: &Self) -> bool {
+        ct_ge_limbs(&self.0, &other.0) != 0
+    }
+
+    /// `self - other`, applied only where every bit of `mask` is set.
+    pub fn ct_sub_masked(&self, other: &Self, mask: u32) -> Self {
+        Big(ct_sub_masked_limbs(&self.0, &other.0, mask)).norm()
+    }
+}
+
+/// Branchless unsigned comparison of two u32 values: 1 when `a < b`.
+#[inline(always)]
+fn u32_lt(a: u32, b: u32) -> u32 {
+    let diff = a.wrapping_sub(b);
+    (((!a & b) | (!(a ^ b) & diff)) >> 31) & 1
+}
+
+/// Branchless unsigned equality: 1 when `a == b`.
+#[inline(always)]
+fn u32_eq(a: u32, b: u32) -> u32 {
+    let ne = (a ^ b) | (a ^ b).wrapping_neg();
+    1u32.wrapping_sub((ne >> 31) & 1)
+}
+
+fn ct_eq_limbs(a: &[u32], b: &[u32]) -> u32 {
+    let n = a.len().max(b.len());
+    let mut eq = 1u32;
+    for i in 0..n {
+        let ai = a.get(i).copied().unwrap_or(0);
+        let bi = b.get(i).copied().unwrap_or(0);
+        eq &= u32_eq(ai, bi);
+    }
+    eq
+}
+
+/// Constant-time `a >= b`, returning a 0/1 mask. Shorter inputs are zero-extended.
+pub(crate) fn ct_ge_limbs(a: &[u32], b: &[u32]) -> u32 {
+    let n = a.len().max(b.len());
+    let mut lt = 0u32;
+    let mut eq = 1u32;
+    for i in (0..n).rev() {
+        let ai = a.get(i).copied().unwrap_or(0);
+        let bi = b.get(i).copied().unwrap_or(0);
+        lt |= eq & u32_lt(ai, bi);
+        eq &= u32_eq(ai, bi);
+    }
+    1u32.wrapping_sub(lt)
+}
+
+/// `a - b`, minus applied only where every bit of `mask` is set.
+/// Runs in time independent of the values of `a` and `b`.
+pub(crate) fn ct_sub_masked_limbs(a: &[u32], b: &[u32], mask: u32) -> Vec<u32> {
+    let n = a.len().max(b.len());
+    let mut out = vec![0u32; n];
+    let mut borrow = 0u64;
+    for i in 0..n {
+        let ai = a.get(i).copied().unwrap_or(0) as u64;
+        let bi = b.get(i).copied().unwrap_or(0) as u64;
+        let v = ai.wrapping_sub(bi.wrapping_add(borrow));
+        borrow = (v >> 63) & 1;
+        let original = a.get(i).copied().unwrap_or(0);
+        out[i] = (original & !mask) | ((v as u32) & mask);
+    }
+    out
 }
 
 // Reference path for even moduli (Montgomery needs an odd modulus).
@@ -176,17 +256,6 @@ fn mont_inverse(m0: u32) -> u32 {
     0u32.wrapping_sub(inv)
 }
 
-fn cmp_limbs(a: &[u32], b: &[u32]) -> Ordering {
-    debug_assert_eq!(a.len(), b.len());
-    for i in (0..a.len()).rev() {
-        match a[i].cmp(&b[i]) {
-            Ordering::Equal => {}
-            o => return o,
-        }
-    }
-    Ordering::Equal
-}
-
 // out = 2*x mod m; tmp has n+1 limbs and is reused, no allocation.
 fn double_mod(x: &[u32], m: &[u32], out: &mut [u32], tmp: &mut [u32]) {
     let n = m.len();
@@ -197,16 +266,11 @@ fn double_mod(x: &[u32], m: &[u32], out: &mut [u32], tmp: &mut [u32]) {
         carry = v >> 32;
     }
     tmp[n] = carry as u32;
-    if tmp[n] != 0 || cmp_limbs(&tmp[..n], m) != Ordering::Less {
-        let mut borrow = 0i64;
-        for i in 0..n {
-            let v = tmp[i] as i64 - m[i] as i64 - borrow;
-            tmp[i] = v as u32;
-            borrow = if v < 0 { 1 } else { 0 };
-        }
-        tmp[n] -= borrow as u32;
-    }
-    out.copy_from_slice(&tmp[..n]);
+    let ge = ct_ge_limbs(&tmp[..n], m) | (tmp[n] != 0) as u32;
+    let mask = 0u32.wrapping_sub(ge);
+    let reduced = ct_sub_masked_limbs(&tmp[..n], m, mask);
+    out.copy_from_slice(&reduced);
+    tmp[n] &= !mask;
 }
 
 // out = a*b*R^{-1} mod m. t is a reusable 2n+1 limb scratch buffer.
@@ -240,16 +304,11 @@ fn mont_mul(a: &[u32], b: &[u32], m: &[u32], mp: u32, t: &mut [u32], out: &mut [
         }
     }
     // Quotient is t[n..=2n]; it is < 2m, so one conditional subtraction suffices.
-    if t[2 * n] != 0 || cmp_limbs(&t[n..2 * n], m) != Ordering::Less {
-        let mut borrow = 0i64;
-        for j in 0..n {
-            let v = t[n + j] as i64 - m[j] as i64 - borrow;
-            t[n + j] = v as u32;
-            borrow = if v < 0 { 1 } else { 0 };
-        }
-        t[2 * n] -= borrow as u32;
-    }
-    out.copy_from_slice(&t[n..2 * n]);
+    let ge = ct_ge_limbs(&t[n..2 * n], m) | (t[2 * n] != 0) as u32;
+    let mask = 0u32.wrapping_sub(ge);
+    let reduced = ct_sub_masked_limbs(&t[n..2 * n], m, mask);
+    out.copy_from_slice(&reduced);
+    t[2 * n] &= !mask;
 }
 
 fn montgomery_modpow(base: &Big, exp: &Big, modulus: &Big) -> Big {
@@ -344,6 +403,30 @@ mod tests {
         let x = Big::from_u64(3).modinv(&m).unwrap();
         assert_eq!(Big::from_u64(3).mul(&x).div_rem2(&m).1, Big::one());
     }
+    #[test]
+    fn constant_time_helpers() {
+        let a = Big::from_bytes_be(&[0xff, 0x01, 0x02, 0x03]);
+        let b = Big::from_bytes_be(&[0xff, 0x01, 0x02, 0x04]);
+        assert!(a.ct_eq(&a));
+        assert!(!a.ct_eq(&b));
+        assert!(b.ct_ge(&a));
+        assert!(!a.ct_ge(&b));
+        assert!(Big::from_u64(0).ct_eq(&Big::zero()));
+        assert!(Big::from_u64(7).ct_ge(&Big::from_u64(7)));
+        // Masked subtraction: applied or skipped without branching on values.
+        let m = Big::from_bytes_be(&[0xff; 32]);
+        let sub = Big::from_u64(3);
+        let x = Big::from_bytes_be(&[0xab; 32]);
+        assert_eq!(x.ct_sub_masked(&sub, u32::MAX), x.sub(&sub));
+        assert_eq!(x.ct_sub_masked(&sub, 0), x);
+        assert_eq!(addm_consttime(&x, &x, &m), x.add(&x).div_rem2(&m).1);
+    }
+
+    fn addm_consttime(a: &Big, b: &Big, m: &Big) -> Big {
+        let s = a.add(b);
+        Big::ct_sub_masked(&s, m, 0u32.wrapping_sub(Big::ct_ge(&s, m) as u32))
+    }
+
     #[test]
     fn bytes() {
         let v = Big::from_bytes_be(&[0x01, 0x02, 0x03]);

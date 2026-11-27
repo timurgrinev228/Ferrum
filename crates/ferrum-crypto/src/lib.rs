@@ -15,6 +15,7 @@ pub mod p256;
 pub mod p384;
 pub mod random;
 pub mod rsa;
+pub mod simd;
 pub mod sha256;
 pub mod sha512;
 pub mod x25519;

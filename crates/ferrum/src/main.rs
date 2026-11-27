@@ -276,7 +276,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     })
 }
 
-fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing: bool, selected: bool, loading: bool) {
+fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing: bool, selected: bool, loading: bool, suggestions: &[String]) {
     let w = width as i32;
     // Tab strip
     r.rect(0, 0, w, TAB_H, 0xff202124);
@@ -334,12 +334,22 @@ fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing
     r.text(w - 82, TAB_H + 13, "*", 0xffe8eaed, 16.0, false);
     for x in [w - 42, w - 32, w - 22] { r.draw_circle(x, TAB_H + 22, 2, 0xffe8eaed); }
     if loading { r.rect(0, CHROME_H - 2, (w as f32 * 0.35) as i32, 2, 0xff8ab4f8); }
+    if editing && !suggestions.is_empty() {
+        let sy = CHROME_H;
+        let sh = (suggestions.len() * 26).min(200) as i32;
+        r.rect(field_x, sy, field_w, sh, 0xff292a2d);
+        r.border(field_x, sy, field_w, sh, 0xff5f6368, 1);
+        for (i, item) in suggestions.iter().take(sh as usize / 26).enumerate() {
+            r.rect(field_x + 2, sy + i as i32 * 26 + 2, field_w - 4, 24, if i == 0 { 0xff3c4043 } else { 0xff292a2d });
+            r.text(field_x + 12, sy + i as i32 * 26 + 7, item, 0xffe8eaed, 12.0, false);
+        }
+    }
 }
 
-fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool, selected: bool, loading: bool) -> Raster {
+fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool, selected: bool, loading: bool, suggestions: &[String]) -> Raster {
     let bg = if page.url.scheme == "ferrum" { 0xff202124 } else { 0xfff5f5f5 };
     let mut r = Raster::new(width, height, bg);
-    if browser { draw_chrome(&mut r, page, width, address, editing, selected, loading); }
+    if browser { draw_chrome(&mut r, page, width, address, editing, selected, loading, suggestions); }
     let oy = if browser { CHROME_H } else { 0 };
     for b in &page.layout.boxes {
         draw_box(&mut r, page, b, oy);
@@ -471,7 +481,7 @@ fn main() {
                 println!();
             }
             if opts.headless || opts.screenshot.is_some() {
-                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false, false, false);
+                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false, false, false, &[]);
                 if let Some(path) = &opts.screenshot {
                     if let Err(e) = raster.save_png(path) { eprintln!("screenshot error: {e}"); }
                 }
@@ -531,6 +541,11 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         pending: bool,
     }
     impl<'a> App<'a> {
+        fn suggestions(&self) -> Vec<String> {
+            if !self.editing || self.address.is_empty() { return Vec::new(); }
+            let q = self.address.to_ascii_lowercase();
+            self.history.iter().filter(|u| u.to_ascii_lowercase().contains(&q)).take(5).cloned().collect()
+        }
         fn submit_address(&mut self) {
             let mut target = self.address.trim().to_string();
             if !target.is_empty() && !target.contains("://") { target = format!("http://{target}"); }
@@ -681,13 +696,13 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 WindowEvent::CursorMoved { position, .. } => { self.cursor = (position.x as f32, position.y as f32); }
                 WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                     let (mx, my) = self.cursor;
+                    let win_w = self.window.as_ref().map(|w| w.inner_size().width as f32).unwrap_or(self.opts.width as f32);
                     if my < TAB_H as f32 {
                         if (mx > 224.0 && mx < 245.0) || (mx > 246.0 && mx < 274.0) {
                             self.navigate("ferrum://home".into(), true);
                         }
                     } else if my < CHROME_H as f32 {
                         self.focused_input = None;
-                        let win_w = self.window.as_ref().map(|w| w.inner_size().width as f32).unwrap_or(self.opts.width as f32);
                         if mx > win_w - 140.0 && mx < win_w - 98.0 {
                             self.submit_address();
                         } else if mx < 38.0 {
@@ -711,6 +726,10 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                             self.selection = true;
                             self.dirty = true;
                         }
+                    } else if self.editing && my < CHROME_H as f32 + 200.0 && mx > 110.0 && mx < win_w - 160.0 {
+                        let items = self.suggestions();
+                        let idx = ((my - CHROME_H as f32) / 26.0) as usize;
+                        if let Some(target) = items.get(idx) { self.navigate(target.clone(), true); }
                     } else {
                         let px = mx;
                         let py = my - CHROME_H as f32;
@@ -783,11 +802,12 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
             }
             if !self.dirty { return; }
             self.dirty = false;
+            let suggestions = self.suggestions();
             if let (Some(win), Some(surface)) = (&self.window, &mut self.surface) {
                 let size = win.inner_size();
                 let _ = surface.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap());
                 if let Ok(mut buf) = surface.buffer_mut() {
-                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true, self.editing, self.selection, self.pending);
+                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true, self.editing, self.selection, self.pending, &suggestions);
                     for (dst, src) in buf.iter_mut().zip(raster.pixels.chunks_exact(4)) {
                         *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16 | (src[1] as u32) << 8 | src[2] as u32;
                     }

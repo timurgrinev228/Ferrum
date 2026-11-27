@@ -10,7 +10,9 @@ use ferrum_layout::{Box as LayoutBox, Layout, layout};
 use ferrum_render::Raster;
 use ferrum_url::Url;
 
+const TAB_H: i32 = 36;
 const TOOLBAR_H: i32 = 48;
+const CHROME_H: i32 = TAB_H + TOOLBAR_H;
 
 struct Options {
     url: String,
@@ -61,9 +63,9 @@ struct Page {
 }
 
 const HOME_HTML: &str = "<html><head><title>Ferrum</title><style>
-body{font-size:16px;background:#f5f6f8}h1{font-size:34px;color:#1b2430}
-#card{width:620px;background:#ffffff;padding:24px;border-radius:12px;box-shadow:0 2px 12px #c9ced6;border:1px solid #e2e6ec}
-a{color:#2a5db0;text-decoration:underline}
+body{font-size:16px;background:#202124;color:#e8eaed}h1{font-size:34px;color:#f1f3f4}
+#card{width:620px;background:#292a2d;padding:24px;border-radius:12px;box-shadow:0 2px 16px #171717;border:1px solid #3c4043}
+a{color:#8ab4f8;text-decoration:underline}
 .tag{display:inline-block;background:#e8f0fe;color:#244c8a;padding:2px 8px;border-radius:6px;font-size:12px}
 </style></head><body><div id='card'><h1>Ferrum</h1><p><span class='tag'>Rust</span> <span class='tag'>from scratch</span></p>
 <p>Браузер, написанный с нуля на Rust: свой TLS, HTML, CSS, JavaScript и рендер.</p>
@@ -74,7 +76,9 @@ a{color:#2a5db0;text-decoration:underline}
 fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     let dom = ferrum_html::parse(html);
     let title = dom.title();
-    let layout = layout(&dom, &[], width);
+    let sheets: Vec<ferrum_css::Stylesheet> = dom.query_selector_all("style")
+        .into_iter().map(|id| ferrum_css::parse(&dom.text_content(id))).collect();
+    let layout = layout(&dom, &sheets, width);
     Page {
         url: Url::parse(url).unwrap_or_else(|_| Url::parse("about:blank").unwrap()),
         title, dom, layout,
@@ -272,38 +276,65 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     })
 }
 
-fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool, selected: bool, loading: bool) -> Raster {
-    let mut r = Raster::new(width, height, 0xfff5f5f5);
-    if browser {
-        r.rect(0, 0, width as i32, TOOLBAR_H, 0xffe8e8e8);
-        r.line(0, TOOLBAR_H, width as i32, TOOLBAR_H, 0xffb0b0b0);
-        r.rect(8, 10, 22, 28, 0xffdcdcdc);
-        r.text(15, 16, "<", 0xff222222, 12.0, true);
-        r.rect(36, 10, 22, 28, 0xffdcdcdc);
-        r.text(42, 16, ">", 0xff222222, 12.0, true);
-        r.rect(64, 10, 22, 28, 0xffdcdcdc);
-        r.text(69, 16, "R", 0xff222222, 12.0, false);
-        let field_w = (width as i32 - 144).max(20);
-        r.rect(94, 10, field_w, 28, 0xffffffff);
-        r.border(94, 10, field_w, 28, 0xff999999, 1);
-        r.rect(width as i32 - 42, 10, 34, 28, 0xffdcdcdc);
-        r.border(width as i32 - 42, 10, 34, 28, 0xff999999, 1);
-        r.text(width as i32 - 34, 16, "GO", 0xff222222, 12.0, true);
-        let shown = if address.is_empty() && editing && !selected { "Type a URL and press Enter" } else { address };
-        if selected && !address.is_empty() {
-            let w = r.text_width(shown, 14.0);
-            r.rect(98, 12, w + 4, 24, 0xff2a5fcc);
-            r.text(100, 16, shown, 0xffffffff, 14.0, false);
-        } else {
-            r.text(100, 16, shown, if address.is_empty() { 0xff777777 } else { 0xff222222 }, 14.0, false);
-        }
-        if editing && !selected {
-            let caret = 100 + r.text_width(address, 14.0);
-            r.rect(caret, 14, 2, 20, 0xff222222);
-        }
-        if loading { r.text(width as i32 - 24, 16, "…", 0xff336699, 14.0, false); }
+fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing: bool, selected: bool, loading: bool) {
+    let w = width as i32;
+    // Tab strip
+    r.rect(0, 0, w, TAB_H, 0xff202124);
+    r.rect(8, 2, 236, 33, 0xff35363a);
+    r.border(8, 2, 236, 33, 0xff202124, 1);
+    r.rect(16, 12, 11, 11, 0xff8ab4f8);
+    let mut title = page.title.clone();
+    if title.chars().count() > 28 { title = title.chars().take(27).collect::<String>() + "…"; }
+    r.text(33, 11, &title, 0xffe8eaed, 12.0, false);
+    r.line(228, 14, 236, 22, 0xff9aa0a6);
+    r.line(236, 14, 228, 22, 0xff9aa0a6);
+    r.text(254, 9, "+", 0xffe8eaed, 16.0, false);
+    r.line(0, TAB_H, w, TAB_H, 0xff202124);
+    // Toolbar
+    r.rect(0, TAB_H, w, TOOLBAR_H, 0xff35363a);
+    // Back / forward / reload icons
+    r.line(26, 58, 14, 58, 0xffe8eaed);
+    r.line(14, 58, 20, 52, 0xffe8eaed);
+    r.line(14, 58, 20, 64, 0xffe8eaed);
+    r.line(42, 58, 54, 58, 0xffe8eaed);
+    r.line(54, 58, 48, 52, 0xffe8eaed);
+    r.line(54, 58, 48, 64, 0xffe8eaed);
+    r.draw_circle(84, 58, 9, 0xffe8eaed);
+    r.draw_circle(84, 58, 6, 0xff35363a);
+    r.rect(88, 50, 5, 4, 0xffe8eaed);
+    // Address bar
+    let field_x = 110;
+    let field_w = (w - 260).max(40);
+    r.rect(field_x, TAB_H + 8, field_w, 30, 0xff202124);
+    r.border(field_x, TAB_H + 8, field_w, 30, 0xff5f6368, 1);
+    r.draw_circle(field_x + 16, TAB_H + 23, 5, 0xff81c995);
+    let text_x = field_x + 30;
+    let shown = if address.is_empty() && editing && !selected { "Search or enter address" } else { address };
+    if selected && !address.is_empty() {
+        let tw = r.text_width(shown, 13.0);
+        r.rect(text_x - 2, TAB_H + 11, tw + 6, 24, 0xff2a5fcc);
+        r.text(text_x, TAB_H + 14, shown, 0xffffffff, 13.0, false);
+    } else {
+        r.text(text_x, TAB_H + 14, shown, if address.is_empty() { 0xff9aa0a6 } else { 0xffe8eaed }, 13.0, false);
     }
-    let oy = if browser { TOOLBAR_H } else { 0 };
+    if editing && !selected {
+        let caret = text_x + r.text_width(address, 13.0);
+        r.rect(caret, TAB_H + 12, 2, 22, 0xff8ab4f8);
+    }
+    // Go / star / menu
+    let go_x = w - 140;
+    r.rect(go_x, TAB_H + 8, 42, 30, 0xff8ab4f8);
+    r.text(go_x + 11, TAB_H + 14, "GO", 0xff202124, 12.0, true);
+    r.text(w - 82, TAB_H + 13, "*", 0xffe8eaed, 16.0, false);
+    for x in [w - 42, w - 32, w - 22] { r.draw_circle(x, TAB_H + 22, 2, 0xffe8eaed); }
+    if loading { r.rect(0, CHROME_H - 2, (w as f32 * 0.35) as i32, 2, 0xff8ab4f8); }
+}
+
+fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool, selected: bool, loading: bool) -> Raster {
+    let bg = if page.url.scheme == "ferrum" { 0xff202124 } else { 0xfff5f5f5 };
+    let mut r = Raster::new(width, height, bg);
+    if browser { draw_chrome(&mut r, page, width, address, editing, selected, loading); }
+    let oy = if browser { CHROME_H } else { 0 };
     for b in &page.layout.boxes {
         draw_box(&mut r, page, b, oy);
     }
@@ -644,27 +675,29 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 WindowEvent::CursorMoved { position, .. } => { self.cursor = (position.x as f32, position.y as f32); }
                 WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                     let (mx, my) = self.cursor;
-                    if my < TOOLBAR_H as f32 {
+                    if my < TAB_H as f32 {
+                        if mx > 246.0 && mx < 274.0 { self.navigate("ferrum://home".into(), true); }
+                    } else if my < CHROME_H as f32 {
                         self.focused_input = None;
                         let win_w = self.window.as_ref().map(|w| w.inner_size().width as f32).unwrap_or(self.opts.width as f32);
-                        if mx > win_w - 42.0 {
+                        if mx > win_w - 140.0 && mx < win_w - 98.0 {
                             self.submit_address();
-                        } else if mx < 30.0 {
+                        } else if mx < 38.0 {
                             if self.hist_idx > 0 {
                                 self.hist_idx -= 1;
                                 let target = self.history[self.hist_idx].clone();
                                 self.navigate(target, false);
                             }
-                        } else if mx < 58.0 {
+                        } else if mx < 74.0 {
                             if self.hist_idx + 1 < self.history.len() {
                                 self.hist_idx += 1;
                                 let target = self.history[self.hist_idx].clone();
                                 self.navigate(target, false);
                             }
-                        } else if mx < 86.0 {
+                        } else if mx < 110.0 {
                             let target = self.address.clone();
                             self.navigate(target, false);
-                        } else if mx > 94.0 {
+                        } else if mx > 110.0 && mx < win_w - 160.0 {
                             if let Some(win) = &self.window { win.focus_window(); }
                             self.editing = true;
                             self.selection = true;
@@ -672,7 +705,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                         }
                     } else {
                         let px = mx;
-                        let py = my - TOOLBAR_H as f32;
+                        let py = my - CHROME_H as f32;
                         let mut clicked_input = None;
                         for b in &self.page.layout.boxes {
                             if let Some(id) = b.node {

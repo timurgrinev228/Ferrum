@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Smoke tests exercise inline JS explicitly; normal first paint defers scripts.
+export FERRUM_FULL_JS=1
+
 export CARGO_TARGET_DIR=/tmp/target-agent-L
 BIN=${SMOKE_BIN:-}
 if [[ -z "$BIN" ]]; then

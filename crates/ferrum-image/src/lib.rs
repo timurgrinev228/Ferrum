@@ -2,6 +2,9 @@
 
 use ferrum_compress as compress;
 
+mod gif;
+mod jpeg;
+
 #[derive(Clone, Debug)]
 pub struct Image { pub width: usize, pub height: usize, pub data: Vec<u8> }
 impl Image {
@@ -54,82 +57,12 @@ pub fn decode(data: &[u8]) -> Result<Image, ImageError> {
     Err(ImageError::Unsupported("unknown image format".into()))
 }
 
-pub fn decode_jpeg(data: &[u8]) -> Result<Image, ImageError> {
-    use std::io::Cursor;
-    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(data));
-    decoder.read_info().map_err(|e| ImageError::Parse(format!("JPEG header: {e}")))?;
-    let info = decoder.info().ok_or_else(|| ImageError::Parse("JPEG info missing".into()))?;
-    let raw = decoder.decode().map_err(|e| ImageError::Parse(format!("JPEG decode: {e}")))?;
-    if info.width as usize * info.height as usize > 4_000_000 { return Err(ImageError::Parse("JPEG too large".into())); }
-    let mut img = Image::new(info.width as usize, info.height as usize);
-    match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => {
-            for i in 0..info.width as usize * info.height as usize {
-                let p = i * 3;
-                img.data[i * 4..i * 4 + 4].copy_from_slice(&[raw[p], raw[p + 1], raw[p + 2], 255]);
-            }
-        }
-        jpeg_decoder::PixelFormat::L8 => {
-            for i in 0..info.width as usize * info.height as usize {
-                let g = raw[i];
-                img.data[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 255]);
-            }
-        }
-        jpeg_decoder::PixelFormat::L16 => {
-            for i in 0..info.width as usize * info.height as usize {
-                let g = raw[i * 2 + 1];
-                img.data[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 255]);
-            }
-        }
-        jpeg_decoder::PixelFormat::CMYK32 => {
-            for i in 0..info.width as usize * info.height as usize {
-                let p = i * 4;
-                let r = (255u16.saturating_sub(raw[p] as u16) * 255u16.saturating_sub(raw[p + 3] as u16) / 255) as u8;
-                let g = (255u16.saturating_sub(raw[p + 1] as u16) * 255u16.saturating_sub(raw[p + 3] as u16) / 255) as u8;
-                let b = (255u16.saturating_sub(raw[p + 2] as u16) * 255u16.saturating_sub(raw[p + 3] as u16) / 255) as u8;
-                img.data[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
-            }
-        }
-    }
-    Ok(img)
-}
+pub fn decode_jpeg(data: &[u8]) -> Result<Image, ImageError> { jpeg::decode(data) }
 
-pub fn decode_gif(data: &[u8]) -> Result<Image, ImageError> {
-    use std::io::Cursor;
-    let mut opts = gif::DecodeOptions::new();
-    opts.set_color_output(gif::ColorOutput::RGBA);
-    let mut decoder = opts.read_info(Cursor::new(data)).map_err(|e| ImageError::Parse(format!("GIF info: {e}")))?;
-    if decoder.width() as usize * decoder.height() as usize > 4_000_000 { return Err(ImageError::Parse("GIF too large".into())); }
-    let mut img = Image::new(decoder.width() as usize, decoder.height() as usize);
-    while let Some(frame) = decoder.read_next_frame().map_err(|e| ImageError::Parse(format!("GIF frame: {e}")))? {
-        for y in 0..frame.height as usize {
-            for x in 0..frame.width as usize {
-                let src = (y * frame.width as usize + x) * 4;
-                let px = [frame.buffer[src], frame.buffer[src + 1], frame.buffer[src + 2], frame.buffer[src + 3]];
-                if px[3] != 0 {
-                    img.blend(frame.left as usize + x, frame.top as usize + y, px);
-                }
-            }
-        }
-    }
-    Ok(img)
-}
+pub fn decode_gif(data: &[u8]) -> Result<Image, ImageError> { gif::decode(data) }
 
-pub fn decode_webp(data: &[u8]) -> Result<Image, ImageError> {
-    let decoder = webp::Decoder::new(data);
-    let decoded = decoder.decode().ok_or_else(|| ImageError::Parse("WebP decode failed".into()))?;
-    let has_alpha = webp::BitstreamFeatures::new(data).map(|f| f.has_alpha()).unwrap_or(false);
-    let bytes: &[u8] = &decoded;
-    if decoded.width() as usize * decoded.height() as usize > 4_000_000 { return Err(ImageError::Parse("WebP too large".into())); }
-    let mut img = Image::new(decoded.width() as usize, decoded.height() as usize);
-    if has_alpha {
-        img.data.copy_from_slice(bytes);
-    } else {
-        for (i, px) in bytes.chunks_exact(3).enumerate() {
-            img.data[i * 4..i * 4 + 4].copy_from_slice(&[px[0], px[1], px[2], 255]);
-        }
-    }
-    Ok(img)
+pub fn decode_webp(_data: &[u8]) -> Result<Image, ImageError> {
+    Err(ImageError::Unsupported("WebP decoding is not implemented (no external codecs)".into()))
 }
 
 fn be32(b: &[u8]) -> usize { u32::from_be_bytes(b.try_into().unwrap()) as usize }
@@ -281,6 +214,64 @@ mod tests {
         assert_eq!(back.get(0, 0), [255, 0, 0, 255]);
         assert_eq!(back.get(2, 1), [0, 0, 255, 128]);
     }
+    #[test]
+    fn jpeg_baseline_fixture() {
+        let data = include_bytes!("../tests/data/test.jpg");
+        let img = decode(data).unwrap();
+        assert_eq!((img.width, img.height), (4, 4));
+        let mut distinct = img.data.chunks_exact(4)
+            .map(|p| [p[0], p[1], p[2]])
+            .collect::<Vec<_>>();
+        distinct.sort();
+        distinct.dedup();
+        assert!(!distinct.is_empty());
+        assert!(distinct.iter().any(|p| p.iter().any(|c| *c != 0)),
+            "JPEG fixture decoded to all black");
+    }
+
+    #[test]
+    fn jpeg_subsampled_fixture() {
+        let data = include_bytes!("../tests/data/big.jpg");
+        let img = decode(data).unwrap();
+        assert_eq!((img.width, img.height), (32, 24));
+        let mut colors = std::collections::HashSet::new();
+        for y in 0..img.height {
+            for x in 0..img.width {
+                colors.insert(img.get(x, y));
+            }
+        }
+        assert!(colors.len() > 32, "JPEG detail lost: {} colors", colors.len());
+        assert!(img.get(0, 0)[0] < 80 && img.get(31, 23)[0] > 100,
+            "unexpected JPEG gradient endpoints");
+    }
+
+    #[test]
+    fn gif_fixture() {
+        let data = include_bytes!("../tests/data/test.gif");
+        let img = decode(data).unwrap();
+        assert_eq!((img.width, img.height), (4, 4));
+        let opaque = img.data.chunks_exact(4).filter(|p| p[3] != 0).count();
+        assert!(opaque > 0, "GIF fixture produced no opaque pixels");
+    }
+
+    #[test]
+    fn gif_interlaced_multi_frame_fixture() {
+        let data = include_bytes!("../tests/data/anim.gif");
+        let img = decode(data).unwrap();
+        assert_eq!((img.width, img.height), (24, 16));
+        let colors = img.data.chunks_exact(4)
+            .filter(|p| p[3] != 0)
+            .map(|p| [p[0], p[1], p[2]])
+            .collect::<std::collections::HashSet<_>>();
+        assert!(colors.len() >= 2, "interlaced GIF lost palette variety");
+    }
+
+    #[test]
+    fn webp_is_unsupported_without_deps() {
+        let data = include_bytes!("../tests/data/test.webp");
+        assert!(matches!(decode(data), Err(ImageError::Unsupported(_))));
+    }
+
     #[test]
     fn png_filters() {
         let mut img = Image::new(8, 4);

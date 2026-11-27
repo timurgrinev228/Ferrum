@@ -11,8 +11,6 @@ fn jpeg_gif_webp() {
     assert_eq!((gif.width, gif.height), (4, 4));
     assert!(gif.get(2, 2)[2] > 200);
 
-    let webp = decode(include_bytes!("data/test.webp")).unwrap();
-    assert_eq!((webp.width, webp.height), (4, 4));
-    eprintln!("webp px={:?}", webp.get(2, 2));
-    assert!(webp.get(2, 2)[1] > 120);
+    let webp = decode(include_bytes!("data/test.webp"));
+    assert!(webp.is_err(), "WebP needs a dedicated decoder; no external codecs allowed");
 }

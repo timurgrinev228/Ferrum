@@ -309,7 +309,13 @@ fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing
     r.border(field_x, TAB_H + 8, field_w, 30, 0xff5f6368, 1);
     r.draw_circle(field_x + 16, TAB_H + 23, 5, 0xff81c995);
     let text_x = field_x + 30;
-    let shown = if address.is_empty() && editing && !selected { "Search or enter address" } else { address };
+    let raw_shown = if address.is_empty() && editing && !selected { "Search or enter address" } else { address };
+    let max_chars = ((field_w - 42) / 8).max(8) as usize;
+    let owned;
+    let shown = if raw_shown.chars().count() > max_chars {
+        owned = raw_shown.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…";
+        owned.as_str()
+    } else { raw_shown };
     if selected && !address.is_empty() {
         let tw = r.text_width(shown, 13.0);
         r.rect(text_x - 2, TAB_H + 11, tw + 6, 24, 0xff2a5fcc);
@@ -318,7 +324,7 @@ fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing
         r.text(text_x, TAB_H + 14, shown, if address.is_empty() { 0xff9aa0a6 } else { 0xffe8eaed }, 13.0, false);
     }
     if editing && !selected {
-        let caret = text_x + r.text_width(address, 13.0);
+        let caret = text_x + r.text_width(shown, 13.0).min(field_w - 36);
         r.rect(caret, TAB_H + 12, 2, 22, 0xff8ab4f8);
     }
     // Go / star / menu
@@ -676,7 +682,9 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                     let (mx, my) = self.cursor;
                     if my < TAB_H as f32 {
-                        if mx > 246.0 && mx < 274.0 { self.navigate("ferrum://home".into(), true); }
+                        if (mx > 224.0 && mx < 245.0) || (mx > 246.0 && mx < 274.0) {
+                            self.navigate("ferrum://home".into(), true);
+                        }
                     } else if my < CHROME_H as f32 {
                         self.focused_input = None;
                         let win_w = self.window.as_ref().map(|w| w.inner_size().width as f32).unwrap_or(self.opts.width as f32);

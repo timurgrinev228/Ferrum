@@ -372,6 +372,37 @@ pub fn matches_selector(dom: &Dom, id: NodeId, selector: &str) -> bool {
     false
 }
 
+/// Conservative prefilter for rule lists; advanced selectors always pass.
+pub fn quick_possible(
+    selector: &str, tag: Option<&str>, classes: Option<&str>, id: Option<&str>,
+) -> bool {
+    if selector.contains(":is(") || selector.contains(":where(") || selector.contains(":not(")
+        || selector.contains(":nth") || selector.contains("first-of-type")
+        || selector.contains("last-of-type") || selector.contains("only-child") {
+        return true;
+    }
+    let last = selector.rsplit(|c: char| c.is_whitespace() || c == '>' || c == '+' || c == ',')
+        .find(|s| !s.is_empty()).unwrap_or("");
+    let head = last.split([':', '[']).next().unwrap_or("");
+    if let Some(pos) = head.find('#') {
+        let rest = &head[pos + 1..];
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).unwrap_or(rest.len());
+        if id != Some(&rest[..end]) { return false; }
+    }
+    let mut rest = head;
+    while let Some(pos) = rest.find('.') {
+        rest = &rest[pos + 1..];
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).unwrap_or(rest.len());
+        let class = &rest[..end];
+        if !classes.map_or(false, |all| all.split_whitespace().any(|c| c == class)) { return false; }
+        rest = &rest[end..];
+    }
+    let tag_end = head.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).unwrap_or(head.len());
+    let tag_token = &head[..tag_end];
+    if !tag_token.is_empty() && tag_token != "*" && tag != Some(tag_token) { return false; }
+    true
+}
+
 fn is_important(value: &str) -> bool {
     value.trim_end().to_ascii_lowercase().ends_with("!important")
 }

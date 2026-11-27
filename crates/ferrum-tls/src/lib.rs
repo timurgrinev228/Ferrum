@@ -152,9 +152,20 @@ pub struct TlsStream {
     offset: usize,
 }
 
+static DNS_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, u16), Vec<SocketAddr>>>> = std::sync::OnceLock::new();
+static VERIFIED_CERTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+
+fn cached_dns(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let cache = DNS_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(addrs) = cache.lock().unwrap().get(&(host.to_string(), port)) { return Ok(addrs.clone()); }
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    cache.lock().unwrap().insert((host.to_string(), port), addrs.clone());
+    Ok(addrs)
+}
+
 impl TlsStream {
     pub fn connect(host: &str, port: u16, cfg: &TlsConfig) -> Result<Self, TlsError> {
-        let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(TlsError::Io)?.collect();
+        let addrs = cached_dns(host, port).map_err(TlsError::Io)?;
         let mut connected = None;
         let mut last_err = None;
         for addr in addrs {
@@ -340,8 +351,13 @@ impl TlsStream {
 
                         if cfg.verify_certificates {
                             if cfg.roots.is_empty() { return Err(TlsError::Verify(x509::VerifyError::UnknownIssuer)); }
-                            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-                            x509::verify_chain(&certs, &cfg.roots, host, now)?;
+                            let cert_key = format!("{}|{}", host, ferrum_crypto::encoding::hex_encode(&sha256(&certs[0])));
+                            let cache = VERIFIED_CERTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                            if !cache.lock().unwrap().contains(&cert_key) {
+                                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                                x509::verify_chain(&certs, &cfg.roots, host, now)?;
+                                cache.lock().unwrap().insert(cert_key);
+                            }
                         }
 
                         // Middlebox compatibility: a dummy ChangeCipherSpec.

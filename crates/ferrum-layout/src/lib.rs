@@ -384,9 +384,33 @@ pub fn measure(text: &str, font_size: f32) -> f32 {
     ferrum_render::measure_text(text, font_size, false)
 }
 
+thread_local! {
+    static WIDTH_CACHE: RefCell<HashMap<(u64, u16, bool), f32>> =
+        RefCell::new(HashMap::new());
+}
+
+fn layout_text_hash(text: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Styled variant of [`measure`], used for bold runs and wrapping.
 pub fn measure_styled(text: &str, font_size: f32, bold: bool) -> f32 {
-    ferrum_render::measure_text(text, font_size, bold)
+    let profile_start = std::time::Instant::now();
+    PROFILE_MEASURE_CALLS.with(|c| c.set(c.get() + 1));
+    let key = (layout_text_hash(text), (font_size * 4.0).round() as u16, bold);
+    if let Some(w) = WIDTH_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        PROFILE_MEASURE_NS.with(|c| c.set(c.get() + profile_start.elapsed().as_nanos() as u64));
+        return w;
+    }
+    PROFILE_MEASURE_MISSES.with(|c| c.set(c.get() + 1));
+    let width = ferrum_render::measure_text(text, font_size, bold);
+    WIDTH_CACHE.with(|c| { c.borrow_mut().insert(key, width); });
+    PROFILE_MEASURE_NS.with(|c| c.set(c.get() + profile_start.elapsed().as_nanos() as u64));
+    width
 }
 
 /// `ferrum-css` clones the parent style wholesale. Real CSS only inherits
@@ -625,6 +649,11 @@ fn selector_matches(dom: &Dom, id: NodeId, selector: &str) -> bool {
 }
 
 thread_local! {
+    static PROFILE_WRAP_NS: Cell<u64> = const { Cell::new(0) };
+    static PROFILE_STYLE_NS: Cell<u64> = const { Cell::new(0) };
+    static PROFILE_MEASURE_NS: Cell<u64> = const { Cell::new(0) };
+    static PROFILE_MEASURE_CALLS: Cell<u64> = const { Cell::new(0) };
+    static PROFILE_MEASURE_MISSES: Cell<u64> = const { Cell::new(0) };
     static ACTIVE_CONTAINER_WIDTH: Cell<f32> = const { Cell::new(800.0) };
     static SUBGRID_COLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
@@ -658,7 +687,61 @@ fn advanced_selector(selector: &str) -> bool {
         || selector.contains("^=") || selector.contains("$=") || selector.contains("*=")
 }
 
+fn style_fingerprint(style: &ComputedStyle) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    style.font_size.to_bits().hash(&mut hasher);
+    style.font_weight.hash(&mut hasher);
+    style.line_height.to_bits().hash(&mut hasher);
+    style.color.hash(&mut hasher);
+    style.background.hash(&mut hasher);
+    style.border_color.hash(&mut hasher);
+    style.border_radius.to_bits().hash(&mut hasher);
+    style.opacity.to_bits().hash(&mut hasher);
+    style.width.map(|v| v.to_bits()).hash(&mut hasher);
+    style.height.map(|v| v.to_bits()).hash(&mut hasher);
+    style.max_width.map(|v| v.to_bits()).hash(&mut hasher);
+    style.min_width.map(|v| v.to_bits()).hash(&mut hasher);
+    style.margin.top.to_bits().hash(&mut hasher);
+    style.margin.right.to_bits().hash(&mut hasher);
+    style.margin.bottom.to_bits().hash(&mut hasher);
+    style.margin.left.to_bits().hash(&mut hasher);
+    style.padding.top.to_bits().hash(&mut hasher);
+    style.padding.right.to_bits().hash(&mut hasher);
+    style.padding.bottom.to_bits().hash(&mut hasher);
+    style.padding.left.to_bits().hash(&mut hasher);
+    style.border_width.top.to_bits().hash(&mut hasher);
+    style.border_width.right.to_bits().hash(&mut hasher);
+    style.border_width.bottom.to_bits().hash(&mut hasher);
+    style.border_width.left.to_bits().hash(&mut hasher);
+    match style.display {
+        Display::Inline => 0u8, Display::Block => 1, Display::None => 2,
+        Display::InlineBlock => 3, Display::Flex => 4,
+    }.hash(&mut hasher);
+    style.text_align.hash(&mut hasher);
+    style.text_decoration.hash(&mut hasher);
+    style.font_family.hash(&mut hasher);
+    style.font_style.hash(&mut hasher);
+    style.position.hash(&mut hasher);
+    style.overflow.hash(&mut hasher);
+    style.background_image.hash(&mut hasher);
+    style.text_decoration_style.hash(&mut hasher);
+    style.text_emphasis.hash(&mut hasher);
+    hasher.finish()
+}
+
+thread_local! {
+    static STYLE_CACHE: RefCell<HashMap<(NodeId, u64), ComputedStyle>> =
+        RefCell::new(HashMap::new());
+}
+
 fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &ComputedStyle) -> ComputedStyle {
+    let profile_start = std::time::Instant::now();
+    let cache_key = (node, style_fingerprint(parent));
+    if let Some(cached) = STYLE_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
+        return cached;
+    }
     let tag_selector = dom.tag(node).unwrap_or("*").to_string();
     let matching: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
         rules: sheet.rules.iter()
@@ -666,6 +749,8 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
                 container_matches(c, ACTIVE_CONTAINER_WIDTH.get())))
             .filter(|r| r.supports.as_deref().map_or(true, ferrum_css::supports_ok))
             .filter(|r| {
+                if !ferrum_css::quick_possible(&r.selector, dom.tag(node),
+                    dom.attr(node, "class"), dom.attr(node, "id")) { return false; }
                 if advanced_selector(&r.selector) { selector_matches(dom, node, &r.selector) }
                 else { dom.matches(node, &r.selector) }
             })
@@ -710,6 +795,8 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
         style.background = scale_alpha(style.background, k);
         style.border_color = scale_alpha(style.border_color, k);
     }
+    STYLE_CACHE.with(|c| { c.borrow_mut().insert(cache_key, style.clone()); });
+    PROFILE_STYLE_NS.with(|c| c.set(c.get() + profile_start.elapsed().as_nanos() as u64));
     style
 }
 
@@ -726,6 +813,8 @@ fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, 
         for rule in &sheet.rules {
             if rule.container.as_deref().map_or(true, |c| container_matches(c, ACTIVE_CONTAINER_WIDTH.get()))
                 && rule.supports.as_deref().map_or(true, ferrum_css::supports_ok)
+                && ferrum_css::quick_possible(&rule.selector, dom.tag(node),
+                    dom.attr(node, "class"), dom.attr(node, "id"))
                 && (if advanced_selector(&rule.selector) { selector_matches(dom, node, &rule.selector) }
                     else { dom.matches(node, &rule.selector) }) {
                 out.extend(rule.declarations.iter().cloned());
@@ -2260,6 +2349,8 @@ fn media_matches(condition: &str, width: f32) -> bool {
 
 pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
     DECL_CACHE.with(|c| c.borrow_mut().clear());
+    STYLE_CACHE.with(|c| c.borrow_mut().clear());
+    WIDTH_CACHE.with(|c| c.borrow_mut().clear());
     ACTIVE_CONTAINER_WIDTH.set(viewport_width);
     let sheets: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
         rules: sheet.rules.iter()
@@ -2288,11 +2379,15 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
     };
     let root = dom.document_element().unwrap_or(dom.root);
     let mut counters = HashMap::new();
+    let t_phase = std::time::Instant::now();
     collect_counter_values(dom, &sheets, root, &mut counters, &mut l.counter_values);
+    eprintln!("PHASE counters {:?}", t_phase.elapsed());
     let style = compute(dom, root, &sheets, None);
     let idx = l.push_box(Box { node: Some(root), x: 0.0, y: 0.0, width: viewport_width, height: 0.0, style, children: Vec::new(), runs: Vec::new(), z_index: 0 });
     let avail = viewport_width - l.boxes[idx].style.margin.horizontal() - l.boxes[idx].style.padding.horizontal();
+    let t_children = std::time::Instant::now();
     let (children_h, _) = layout_children(&mut l, dom, &sheets, root, 8.0, 8.0, avail, idx, None, 0);
+    eprintln!("PHASE children {:?}", t_children.elapsed());
     let root_box_h = children_h + l.boxes[idx].style.padding.vertical() + l.boxes[idx].style.border_width.vertical();
     l.boxes[idx].height = root_box_h;
     l.height = root_box_h + 16.0;
@@ -2301,9 +2396,16 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         elapsed: 0.0, easing: a.easing.clone(),
         start: a.start.clone(), end: a.end.clone(),
     }).collect();
+    let t_phase = std::time::Instant::now();
     apply_anchors(&mut l, dom, &sheets);
     apply_transforms(&mut l, dom, &sheets);
     apply_clipping(&mut l, dom, &sheets);
+    eprintln!("PHASE post {:?} wrap={}ms style={}ms measure={}ms calls={} misses={}", t_phase.elapsed(),
+        PROFILE_WRAP_NS.with(|c| c.get()) / 1_000_000,
+        PROFILE_STYLE_NS.with(|c| c.get()) / 1_000_000,
+        PROFILE_MEASURE_NS.with(|c| c.get()) / 1_000_000,
+        PROFILE_MEASURE_CALLS.with(|c| c.get()),
+        PROFILE_MEASURE_MISSES.with(|c| c.get()));
     l.boxes.sort_by_key(|b| b.z_index);
     l
 }
@@ -2339,7 +2441,8 @@ enum InlineItem {
 
 #[derive(Clone, Debug)]
 struct LineItem {
-    item: InlineItem,
+    item_idx: usize,
+    text: Option<String>,
     x_offset: f32,
     advance: f32,
 }
@@ -2888,20 +2991,19 @@ fn layout_children(
             let mut items = Vec::new();
             let mut total = 0.0f32;
             let mut height = 0.0f32;
-            for item in buf.iter() {
+            for (item_idx, item) in buf.iter().enumerate() {
                 match item {
-                    InlineItem::Text { node, text, style } => {
+                    InlineItem::Text { text, style, .. } => {
                         let w = measure_styled(text, style.font_size, style.font_weight >= 600);
                         total += w;
                         height = height.max(line_height(style));
-                        items.push(LineItem { item: item.clone(), x_offset: 0.0, advance: w });
-                        let _ = node;
+                        items.push(LineItem { item_idx, text: None, x_offset: 0.0, advance: w });
                     }
                     InlineItem::Block { style, width, height: h, .. } => {
                         let advance = width + style.margin.horizontal();
                         total += advance;
                         height = height.max(*h + style.margin.vertical());
-                        items.push(LineItem { item: item.clone(), x_offset: style.margin.left, advance });
+                        items.push(LineItem { item_idx, text: None, x_offset: style.margin.left, advance });
                     }
                     InlineItem::Break => {}
                 }
@@ -2933,8 +3035,11 @@ fn layout_children(
             };
             let mut cursor = inline_x + offset + if line_index == 0 { indent } else { 0.0 };
             for li in line.items {
-                match li.item {
-                    InlineItem::Text { node, text, style } => {
+                let original = &buf[li.item_idx];
+                match original {
+                    InlineItem::Text { node, text: source, style } => {
+                        let owned = li.text.clone().unwrap_or_else(|| source.clone());
+                        let text = owned.as_str();
                         let spacing = declared_string(dom, sheets, parent, "letter-spacing")
                             .and_then(|v| len_str(&v, style.font_size)).unwrap_or(0.0).max(0.0);
                         let w = measure_styled(&text, style.font_size, style.font_weight >= 600)
@@ -2948,21 +3053,23 @@ fn layout_children(
                             let sy = ry + dy;
                             let si = l.runs.len();
                             l.runs.push(Run {
-                                text: text.clone(), x: sx, y: sy, width: w, height: th,
+                                text: text.to_string(), x: sx, y: sy, width: w, height: th,
                                 style: ComputedStyle { color: scale_alpha(shadow_color, 0.45), ..style.clone() },
-                                node,
+                                node: *node,
                             });
                             l.boxes[parent_idx].runs.push(si);
                         }
                         let idx = l.runs.len();
                         l.runs.push(Run {
-                            text: text.clone(), x: cursor + li.x_offset, y: ry,
-                            width: w, height: th, style: style.clone(), node,
+                            text: text.to_string(), x: cursor + li.x_offset, y: ry,
+                            width: w, height: th, style: style.clone(), node: *node,
                         });
                         l.boxes[parent_idx].runs.push(idx);
                         emit_text_decoration(l, &style, cursor + li.x_offset, ry, w, &text);
                     }
-                    InlineItem::Block { box_idx, style, width, height, x: ox, y: oy, off_y, boxes, runs, shapes, texts } => {
+                    InlineItem::Block { .. } => {
+                        let InlineItem::Block { box_idx, style, width, height,
+                            x: ox, y: oy, off_y, boxes, runs, shapes, texts } = original.clone() else { unreachable!() };
                         let bx = cursor + li.x_offset;
                         let valign = l.boxes[box_idx].node
                             .and_then(|n| declared_string(dom, sheets, n, "vertical-align"))
@@ -3834,6 +3941,7 @@ fn atomic_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedS
 }
 
 fn wrap_inline(items: &[InlineItem], max_width: f32, break_all: bool, hyphens: bool, balance: bool) -> Vec<Line> {
+    let profile_start = std::time::Instant::now();
     let mut lines: Vec<Line> = Vec::new();
     let mut current: Vec<LineItem> = Vec::new();
     let mut width: f32 = 0.0;
@@ -3846,75 +3954,84 @@ fn wrap_inline(items: &[InlineItem], max_width: f32, break_all: bool, hyphens: b
         *height = 0.0;
     }
 
-    for item in items {
+    fn push_token(
+        lines: &mut Vec<Line>, current: &mut Vec<LineItem>, width: &mut f32, height: &mut f32,
+        tok: &str, item_idx: usize, fs: f32, bold: bool, lh: f32, max_width: f32, hyphens: bool,
+    ) {
+        let w = measure_styled(tok, fs, bold);
+        let space = tok.trim().is_empty();
+        if space && current.is_empty() { return; }
+        if *width + w > max_width && !current.is_empty() {
+            finish(lines, current, width, height);
+            if space { return; }
+        }
+        if w <= max_width {
+            *width += w;
+            *height = (*height).max(lh);
+            current.push(LineItem { item_idx, text: Some(tok.to_string()), x_offset: 0.0, advance: w });
+            return;
+        }
+        let mut chunk = String::new();
+        for ch in tok.chars() {
+            chunk.push(ch);
+            let cw = measure_styled(&chunk, fs, bold);
+            if *width + cw <= max_width || chunk.len() <= 1 { continue; }
+            let available_here = (max_width - *width).max(1.0);
+            let natural = chunk.char_indices().rev()
+                .filter(|(i, c)| *i > 0 && matches!(c, '/' | '-' | '.' | '_' | '?' | '=' | '&'))
+                .map(|(i, c)| i + c.len_utf8())
+                .find(|&at| measure_styled(&chunk[..at], fs, bold) <= available_here);
+            let split_at = natural.or_else(|| {
+                let mut boundary = None;
+                for (i, _) in chunk.char_indices().skip(1) {
+                    if measure_styled(&chunk[..i], fs, bold) <= available_here {
+                        boundary = Some(i);
+                    } else { break; }
+                }
+                boundary
+            }).unwrap_or(chunk.len());
+            if split_at >= chunk.len() { continue; }
+            let mut first = chunk[..split_at].to_string();
+            if natural.is_none() && hyphens && !first.ends_with('-') { first.push('-'); }
+            let rest = chunk[split_at..].to_string();
+            let pw = measure_styled(&first, fs, bold);
+            current.push(LineItem { item_idx, text: Some(first), x_offset: 0.0, advance: pw });
+            *height = (*height).max(lh);
+            finish(lines, current, width, height);
+            chunk = rest;
+        }
+        if !chunk.is_empty() {
+            let cw = measure_styled(&chunk, fs, bold);
+            *width += cw;
+            *height = (*height).max(lh);
+            current.push(LineItem { item_idx, text: Some(chunk), x_offset: 0.0, advance: cw });
+        }
+    }
+
+    for (item_idx, item) in items.iter().enumerate() {
         match item {
             InlineItem::Break => finish(&mut lines, &mut current, &mut width, &mut height),
-            InlineItem::Text { node, text, style } => {
+            InlineItem::Text { text, style, .. } => {
+                let fs = style.font_size;
                 let bold = style.font_weight >= 600;
                 let lh = line_height(style);
-                for token in split_words(text) {
-                    let tokens: Vec<String> = if break_all {
-                        token.chars().map(|c| c.to_string()).collect()
-                    } else { vec![token] };
-                    for tok in tokens {
-                        let w = measure_styled(&tok, style.font_size, bold);
-                        let space = tok.trim().is_empty();
-                        if space && current.is_empty() { continue; }
-                        if width + w > max_width && !current.is_empty() {
-                            finish(&mut lines, &mut current, &mut width, &mut height);
-                            if space { continue; }
-                        }
-                        if w <= max_width {
-                            width += w;
-                            height = height.max(lh);
-                            current.push(LineItem {
-                                item: InlineItem::Text { node: *node, text: tok, style: style.clone() },
-                                x_offset: 0.0, advance: w,
-                            });
-                            continue;
-                        }
-                        let mut chunk = String::new();
-                        for ch in tok.chars() {
-                            chunk.push(ch);
-                            let cw = measure_styled(&chunk, style.font_size, bold);
-                            if width + cw <= max_width || chunk.len() <= 1 { continue; }
-                            let available_here = (max_width - width).max(1.0);
-                            let natural = chunk.char_indices().rev()
-                                .filter(|(i, c)| *i > 0 && matches!(c, '/' | '-' | '.' | '_' | '?' | '=' | '&'))
-                                .map(|(i, c)| i + c.len_utf8())
-                                .find(|&at| measure_styled(&chunk[..at], style.font_size, bold) <= available_here);
-                            let split_at = natural.or_else(|| {
-                                let mut boundary = None;
-                                for (i, _) in chunk.char_indices().skip(1) {
-                                    if measure_styled(&chunk[..i], style.font_size, bold) <= available_here {
-                                        boundary = Some(i);
-                                    } else { break; }
-                                }
-                                boundary
-                            }).unwrap_or(chunk.len());
-                            if split_at >= chunk.len() { continue; }
-                            let mut first = chunk[..split_at].to_string();
-                            if natural.is_none() && hyphens && !first.ends_with('-') { first.push('-'); }
-                            let rest = chunk[split_at..].to_string();
-                            let pw = measure_styled(&first, style.font_size, bold);
-                            current.push(LineItem {
-                                item: InlineItem::Text { node: *node, text: first, style: style.clone() },
-                                x_offset: 0.0, advance: pw,
-                            });
-                            height = height.max(lh);
-                            finish(&mut lines, &mut current, &mut width, &mut height);
-                            chunk = rest;
-                        }
-                        if !chunk.is_empty() {
-                            let cw = measure_styled(&chunk, style.font_size, bold);
-                            width += cw;
-                            height = height.max(lh);
-                            current.push(LineItem {
-                                item: InlineItem::Text { node: *node, text: chunk, style: style.clone() },
-                                x_offset: 0.0, advance: cw,
-                            });
+                let bytes = text.as_bytes();
+                let mut word_start = 0usize;
+                for pos in 0..=bytes.len() {
+                    if pos != bytes.len() && bytes[pos] != b' ' { continue; }
+                    let word = &text[word_start..pos];
+                    if !word.is_empty() {
+                        if break_all {
+                            for (i, _) in word.char_indices() {
+                                let end = word[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(word.len());
+                                push_token(&mut lines, &mut current, &mut width, &mut height, &word[i..end], item_idx, fs, bold, lh, max_width, hyphens);
+                            }
+                        } else {
+                            push_token(&mut lines, &mut current, &mut width, &mut height, word, item_idx, fs, bold, lh, max_width, hyphens);
                         }
                     }
+                    if pos < bytes.len() { push_token(&mut lines, &mut current, &mut width, &mut height, " ", item_idx, fs, bold, lh, max_width, hyphens); }
+                    word_start = pos + 1;
                 }
             }
             InlineItem::Block { style, width: w, height: h, .. } => {
@@ -3924,9 +4041,7 @@ fn wrap_inline(items: &[InlineItem], max_width: f32, break_all: bool, hyphens: b
                 }
                 width += advance;
                 height = height.max(*h + style.margin.vertical());
-                current.push(LineItem {
-                    item: item.clone(), x_offset: style.margin.left, advance,
-                });
+                current.push(LineItem { item_idx, text: None, x_offset: style.margin.left, advance });
             }
         }
     }
@@ -3949,6 +4064,7 @@ fn wrap_inline(items: &[InlineItem], max_width: f32, break_all: bool, hyphens: b
             lines[shortest].width += lines[shortest].items[0].advance;
         }
     }
+    PROFILE_WRAP_NS.with(|c| c.set(c.get() + profile_start.elapsed().as_nanos() as u64));
     lines
 }
 
@@ -3985,6 +4101,26 @@ mod tests {
     use super::*;
 
     fn run_texts(l: &Layout) -> Vec<&str> { l.runs.iter().map(|r| r.text.as_str()).collect() }
+
+    #[test]
+    fn large_dom_layout_is_fast() {
+        let mut html = String::from("<html><head><style>.row{padding:4px;color:#333}.row b{font-weight:700}</style></head><body>");
+        for i in 0..1200 {
+            html.push_str(&format!(
+                "<div class='row'><b>item {i}</b><span> some text {i} with words</span></div>"
+            ));
+        }
+        html.push_str("</body></html>");
+        let dom = ferrum_html::parse(&html);
+        let start = std::time::Instant::now();
+        let l = layout(&dom, &[], 1200.0);
+        let elapsed = start.elapsed();
+        eprintln!("LAYOUT1200 {elapsed:?}");
+        assert!(l.boxes.len() >= 1200, "large DOM lost boxes");
+        if !cfg!(debug_assertions) {
+            assert!(elapsed.as_secs_f64() < 1.0, "layout too slow: {elapsed:?}");
+        }
+    }
 
     #[test]
     fn boxes_and_text() {
@@ -5758,5 +5894,34 @@ mod debug_tests {
     fn debug_columns_img() {
         let dom = ferrum_html::parse("<html><body><div style='column-count:2;column-gap:10px;width:240px;background:white'><img width='40' height='30' src='a'><img width='40' height='30' src='b'><img width='40' height='30' src='c'></div></body></html>");
         let l = layout(&dom, &[], 300.0);
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    #[test]
+    fn wiki_layout_time() {
+        let html = std::fs::read_to_string("/tmp/ferrumsite/wiki-en.html").unwrap();
+        let dom = ferrum_html::parse(&html);
+        let start = std::time::Instant::now();
+        let l = layout(&dom, &[], 1008.0);
+        eprintln!("WIKI_LAYOUT {:?} boxes={} runs={}", start.elapsed(), l.boxes.len(), l.runs.len());
+    }
+}
+
+#[cfg(test)]
+mod perf_tests2 {
+    use super::*;
+    #[test]
+    fn measure_hit_loop() {
+        let start = std::time::Instant::now();
+        let mut sum = 0.0f32;
+        for _ in 0..50000 { sum += measure_styled("Привет", 16.0, false); }
+        eprintln!("MEASURE_LOOP {:?} {}", start.elapsed(), sum);
+        let start = std::time::Instant::now();
+        let mut ticks = 0u64;
+        for _ in 0..50000 { ticks += std::time::Instant::now().elapsed().as_nanos() as u64; }
+        eprintln!("CLOCK_LOOP {:?} {}", start.elapsed(), ticks);
     }
 }

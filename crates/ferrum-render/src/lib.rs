@@ -244,6 +244,25 @@ struct TextShape {
 
 /// Shape text with real font metrics. When `raster` is false only widths are
 /// computed (used for measuring and wrapping); the pen logic is identical.
+thread_local! {
+    static ADVANCE_CACHE: RefCell<HashMap<(char, u16, bool), f32>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_advance(set: &mut FontSet, ch: char, px: f32, bold: bool) -> f32 {
+    let key = (ch, size_key(px), bold);
+    if let Some(advance) = ADVANCE_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return advance;
+    }
+    let advance = resolve(set, ch, px, bold).advance;
+    ADVANCE_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 8192 { cache.clear(); }
+        cache.insert(key, advance);
+    });
+    advance
+}
+
 fn shape_text(text: &str, size: f32, bold: bool, raster: bool) -> TextShape {
     let px = quantize(size);
     FONTS.with(|cell| {
@@ -279,6 +298,12 @@ fn shape_text(text: &str, size: f32, bold: bool, raster: bool) -> TextShape {
                     }
                     _ => {}
                 }
+                if !raster {
+                    pen += cached_advance(set, ch, px, bold);
+                    line_w = line_w.max(pen);
+                    prev = Some((ch, u8::MAX));
+                    continue;
+                }
                 let r = resolve(set, ch, px, bold);
                 if let Some((left, left_slot)) = prev {
                     if left_slot == r.slot {
@@ -303,8 +328,32 @@ fn shape_text(text: &str, size: f32, bold: bool, raster: bool) -> TextShape {
 }
 
 /// Width of a text run in pixels using real font metrics, including kerning.
+thread_local! {
+    static TEXT_WIDTH_CACHE: RefCell<HashMap<(u64, u16, bool), f32>> =
+        RefCell::new(HashMap::new());
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 pub fn measure_text(text: &str, size: f32, bold: bool) -> f32 {
-    shape_text(text, size, bold, false).width
+    let key_size = (size * 4.0).round() as u16;
+    let key = (text_hash(text), key_size, bold);
+    if let Some(width) = TEXT_WIDTH_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return width;
+    }
+    let width = shape_text(text, size, bold, false).width;
+    TEXT_WIDTH_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 8192 { cache.clear(); }
+        cache.insert(key, width);
+    });
+    width
 }
 
 /// Ascent of the currently selected font at `size` (pixels above baseline).

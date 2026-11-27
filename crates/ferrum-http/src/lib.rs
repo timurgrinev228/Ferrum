@@ -86,6 +86,7 @@ pub struct Client {
     pub cookies: HashMap<String, String>,
     pub max_redirects: usize,
     pub user_agent: String,
+    pool: std::sync::Arc<std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::Mutex<Stream>>>>>,
 }
 
 impl Default for Client {
@@ -95,6 +96,7 @@ impl Default for Client {
             cookies: HashMap::new(),
             max_redirects: 10,
             user_agent: format!("Ferrum/0.1 (rust-browser)"),
+            pool: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 }
@@ -166,11 +168,12 @@ impl Client {
         Some(Response { status, reason: String::new(), headers, body, url: url.clone() })
     }
 
-    fn request_once_inner(&mut self, req: &Request) -> Result<Response, HttpError> {
-        let url = &req.url;
+    fn get_stream(&self, url: &Url) -> Result<std::sync::Arc<std::sync::Mutex<Stream>>, HttpError> {
+        let key = url.origin();
+        if let Some(s) = self.pool.lock().unwrap().get(&key) { return Ok(s.clone()); }
         let host = url.host_str();
         let port = url.port_or_default().ok_or_else(|| HttpError::UnsupportedScheme(url.scheme.clone()))?;
-        let mut stream = if url.is_secure() {
+        let stream = if url.is_secure() {
             Stream::Tls(TlsStream::connect(&host, port, &self.tls)?)
         } else if url.scheme == "http" || url.scheme == "ws" {
             let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs()?.collect();
@@ -191,12 +194,23 @@ impl Client {
         } else {
             return Err(HttpError::UnsupportedScheme(url.scheme.clone()));
         };
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(stream));
+        self.pool.lock().unwrap().insert(key, shared.clone());
+        Ok(shared)
+    }
+
+    fn request_once_inner(&mut self, req: &Request) -> Result<Response, HttpError> {
+        let url = &req.url;
+        let host = url.host_str();
+        let stream_arc = self.get_stream(url)?;
+        let mut guard = stream_arc.lock().unwrap();
+        let stream: &mut Stream = &mut guard;
 
         let mut path = url.path.clone();
         if path.is_empty() { path = "/".into(); }
         if let Some(q) = &url.query { path.push('?'); path.push_str(q); }
         let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n",
             req.method, path, host, self.user_agent
         );
         for (k, v) in &req.headers.0 { head.push_str(&format!("{k}: {v}\r\n")); }
@@ -208,7 +222,7 @@ impl Client {
         stream.write_all(head.as_bytes())?;
         stream.write_all(&req.body)?;
 
-        let raw = read_response(&mut stream)?;
+        let raw = read_response(stream)?;
         let response = parse_response(raw, url.clone())?;
         self.store_cookies(&response);
         Ok(response)

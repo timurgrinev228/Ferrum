@@ -495,6 +495,26 @@ fn shape_text_with(text: &str, size: f32, bold: bool, raster: bool, subpixel: bo
     })
 }
 
+/// Drop the large CJK face after the first frame. Glyph bitmaps stay cached,
+/// so an already-rendered page keeps its text while RSS returns to a low level.
+pub fn release_transient_fonts() {
+    FONTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(set) = slot.as_mut() else { return; };
+        if set.cjk_slot.take().is_none() { return; }
+        set.fallback_paths.pop();
+        set.fallback_loaded.pop();
+        set.fallback_tried.pop();
+        set.cjk_loaded = false;
+        font_set_changed(set);
+    });
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        unsafe extern "C" { fn malloc_trim(pad: usize) -> i32; }
+        let _ = malloc_trim(0);
+    }
+}
+
 // Width of a text run in pixels using real font metrics, including kerning.
 thread_local! {
     static TEXT_WIDTH_CACHE: RefCell<HashMap<(u64, u16, bool, u32), f32>> =

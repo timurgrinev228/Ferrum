@@ -566,6 +566,7 @@ fn main() {
             }
             if opts.headless || opts.screenshot.is_some() {
                 let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false, false, false, &[], false);
+                ferrum_render::release_transient_fonts();
                 if let Some(path) = &opts.screenshot {
                     if let Err(e) = raster.save_png(path) { eprintln!("screenshot error: {e}"); }
                 }
@@ -927,6 +928,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                         *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16 | (src[1] as u32) << 8 | src[2] as u32;
                     }
                     let _ = buf.present();
+                    ferrum_render::release_transient_fonts();
                 }
             }
         }

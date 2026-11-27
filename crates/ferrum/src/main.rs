@@ -264,6 +264,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
     use winit::application::ApplicationHandler;
     use winit::dpi::PhysicalSize;
     use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+    use winit::keyboard::ModifiersState;
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
     use winit::keyboard::{Key, NamedKey};
     use winit::window::{Window, WindowId};
@@ -280,6 +281,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         selection: bool,
         dirty: bool,
         cursor: (f32, f32),
+        mods: ModifiersState,
         history: Vec<String>,
         hist_idx: usize,
         tx: std::sync::mpsc::Sender<Result<Page, String>>,
@@ -335,7 +337,36 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                     if let Some(s) = &mut self.surface { let _ = s.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap()); }
                     self.dirty = true;
                 }
+                WindowEvent::ModifiersChanged(m) => { self.mods = m.state(); }
                 WindowEvent::KeyboardInput { event: KeyEvent { state: ElementState::Pressed, logical_key, text, .. }, .. } => {
+                    if self.mods.contains(ModifiersState::CONTROL) {
+                        match &logical_key {
+                            Key::Character(c) if c.eq_ignore_ascii_case("l") => {
+                                self.editing = true; self.selection = true; self.dirty = true;
+                                if let Some(win) = &self.window { win.focus_window(); }
+                                return;
+                            }
+                            Key::Character(c) if c.eq_ignore_ascii_case("r") => {
+                                let target = self.address.clone();
+                                self.navigate(target, false);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if self.mods.contains(ModifiersState::ALT) {
+                        match logical_key {
+                            Key::Named(NamedKey::ArrowLeft) => {
+                                if self.hist_idx > 0 { self.hist_idx -= 1; let t = self.history[self.hist_idx].clone(); self.navigate(t, false); }
+                                return;
+                            }
+                            Key::Named(NamedKey::ArrowRight) => {
+                                if self.hist_idx + 1 < self.history.len() { self.hist_idx += 1; let t = self.history[self.hist_idx].clone(); self.navigate(t, false); }
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     let mut consumed = false;
                     if self.editing {
                         if let Some(t) = text {
@@ -456,7 +487,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut app = App {
         client, page, opts, window: None, surface: None, context: None,
-        address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0),
+        address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0), mods: ModifiersState::empty(),
         history, hist_idx: 0, tx, rx, pending: false,
     };
     event_loop.run_app(&mut app).unwrap();

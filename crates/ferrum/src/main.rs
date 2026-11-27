@@ -457,6 +457,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                     match result {
                         Ok(p) => {
                             self.address = p.url.to_string();
+                            if let Some(win) = &self.window { win.set_title(format!("Ferrum — {}", p.title)); }
                             *self.page = p;
                         }
                         Err(e) => {

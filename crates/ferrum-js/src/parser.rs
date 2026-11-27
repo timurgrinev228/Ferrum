@@ -215,11 +215,35 @@ impl Parser {
             return Ok(Expr::Update { op, expr: Box::new(self.unary()?), prefix: true });
         }
         if self.eat("new") {
-            let callee = self.postfix()?;
+            let callee = self.new_target()?;
             let args = if self.is("(") { self.args()? } else { Vec::new() };
-            return Ok(Expr::New { callee: Box::new(callee), args });
+            let mut e = Expr::New { callee: Box::new(callee), args };
+            loop {
+                if self.eat(".") {
+                    e = Expr::Member { obj: Box::new(e), prop: self.ident()?, computed: false };
+                } else if self.eat("[") {
+                    let p = self.expr(0)?; self.expect("]")?;
+                    e = Expr::Member { obj: Box::new(e), prop: String::new(), computed: true }.with_computed(p)?;
+                } else if self.is("(") {
+                    e = Expr::Call { callee: Box::new(e), args: self.args()? };
+                } else { break; }
+            }
+            return Ok(e);
         }
         self.postfix()
+    }
+
+    fn new_target(&mut self) -> PResult<Expr> {
+        let mut e = self.primary()?;
+        loop {
+            if self.eat(".") {
+                e = Expr::Member { obj: Box::new(e), prop: self.ident()?, computed: false };
+            } else if self.eat("[") {
+                let p = self.expr(0)?; self.expect("]")?;
+                e = Expr::Member { obj: Box::new(e), prop: String::new(), computed: true }.with_computed(p)?;
+            } else { break; }
+        }
+        Ok(e)
     }
 
     fn postfix(&mut self) -> PResult<Expr> {
@@ -272,7 +296,7 @@ impl Parser {
                 self.pos += 1;
                 if self.is("=>") {
                     self.pos += 1;
-                    let body = if self.is("{") { ArrowBody::Block(self.block()?) } else { ArrowBody::Expr(Box::new(self.expr(0)?)) };
+                    let body = if self.is("{") { ArrowBody::Block(self.block()?) } else { ArrowBody::Expr(Box::new(self.expr(1)?)) };
                     return Ok(Expr::Arrow { params: vec![t.text], body });
                 }
                 Ok(Expr::Ident(t.text))
@@ -293,7 +317,7 @@ impl Parser {
                             Expr::Ident(s) => s.clone(),
                             _ => "_".into(),
                         }).collect();
-                        let body = if self.is("{") { ArrowBody::Block(self.block()?) } else { ArrowBody::Expr(Box::new(self.expr(0)?)) };
+                        let body = if self.is("{") { ArrowBody::Block(self.block()?) } else { ArrowBody::Expr(Box::new(self.expr(1)?)) };
                         return Ok(Expr::Arrow { params, body });
                     }
                     if items.len() == 1 { Ok(items.remove(0)) } else { Ok(Expr::Sequence(items)) }

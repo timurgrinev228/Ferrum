@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferrum_css::{ComputedStyle, Stylesheet, compute as compute_style, parse_declarations_public};
 use ferrum_html::{Dom, NodeId, parse_fragment};
@@ -65,11 +66,46 @@ impl Env {
 
 enum Flow { Normal, Return(Value), Break, Continue, Throw(Value) }
 
+#[derive(Clone, Default)]
+struct MutationOptions { child_list: bool, attributes: bool, character_data: bool, subtree: bool }
+#[derive(Clone)]
+struct MutationRecord {
+    kind: String,
+    target: NodeId,
+    attribute_name: String,
+    old_value: String,
+    new_value: String,
+    added: Vec<NodeId>,
+    removed: Vec<NodeId>,
+}
+struct MutationWatcher { id: u64, target: NodeId, options: MutationOptions, callback: Value }
+struct ResizeWatcher { id: u64, target: NodeId, callback: Value, last: (f64, f64) }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CanvasCommand {
+    FillRect(f64, f64, f64, f64),
+    ClearRect(f64, f64, f64, f64),
+    StrokeRect(f64, f64, f64, f64),
+    BeginPath,
+    MoveTo(f64, f64),
+    LineTo(f64, f64),
+    Stroke,
+    FillText(String, f64, f64),
+}
+
 pub struct Interp {
     pub dom: Dom,
     pub sheets: Vec<Stylesheet>,
     pub global: EnvRef,
     pub listeners: Vec<(NodeId, String, Value)>,
+    pub capture_listeners: Vec<(NodeId, String, Value)>,
+    pub frames: Vec<(u64, Value)>,
+    pub next_frame_id: u64,
+    pub canvas_commands: Vec<CanvasCommand>,
+    watchers: Vec<MutationWatcher>,
+    mutation_records: Vec<MutationRecord>,
+    next_watcher_id: u64,
+    resize_watchers: Vec<ResizeWatcher>,
     pub pending_navigation: Option<String>,
     pub logs: Vec<String>,
     pub location: String,
@@ -87,7 +123,7 @@ impl Interp {
         let title = dom.title();
         let global = Env::new(None);
         let mut it = Self {
-            dom, sheets, global: global.clone(), listeners: Vec::new(), pending_navigation: None,
+            dom, sheets, global: global.clone(), listeners: Vec::new(), capture_listeners: Vec::new(), frames: Vec::new(), next_frame_id: 1, canvas_commands: Vec::new(), watchers: Vec::new(), mutation_records: Vec::new(), next_watcher_id: 1, resize_watchers: Vec::new(), pending_navigation: None,
             logs: Vec::new(), title, location, cookies: String::new(), storage: HashMap::new(), session: HashMap::new(), seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), depth: 0,
         };
         it.install_globals();
@@ -166,6 +202,68 @@ impl Interp {
                 Ok(json_parse(&a.first().map(to_string).unwrap_or_default()).unwrap_or(Value::Null))
             })));
             g.define("JSON", Value::Object(json));
+            let object = JsObject::new(ObjKind::Plain);
+            for (name, mode) in [("keys", "keys"), ("values", "values"), ("entries", "entries")] {
+                let m = mode.to_string();
+                object.borrow_mut().props.insert(name.into(), Value::Native(Rc::new(move |it, a, _| object_entries(it, a, &m))));
+            }
+            object.borrow_mut().props.insert("assign".into(), Value::Native(Rc::new(|_, a, _| {
+                let Some(Value::Object(target)) = a.first() else { return Ok(Value::Undefined) };
+                for source in &a[1..] {
+                    if let Value::Object(o) = source {
+                        let props: Vec<(String, Value)> = o.borrow().props.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                        for (k, v) in props { target.borrow_mut().props.insert(k, v); }
+                    }
+                }
+                Ok(Value::Object(target.clone()))
+            })));
+            object.borrow_mut().props.insert("fromEntries".into(), Value::Native(Rc::new(|_, a, _| {
+                let out = JsObject::new(ObjKind::Plain);
+                if let Some(Value::Object(list)) = a.first() {
+                    let n = to_num(list.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                    for i in 0..n {
+                        if let Some(Value::Object(entry)) = list.borrow().props.get(&i.to_string()) {
+                            let key = entry.borrow().props.get("0").map(to_string).unwrap_or_default();
+                            let value = entry.borrow().props.get("1").cloned().unwrap_or(Value::Undefined);
+                            out.borrow_mut().props.insert(key, value);
+                        }
+                    }
+                }
+                Ok(Value::Object(out))
+            })));
+            g.define("Object", Value::Object(object));
+            for name in ["Event", "CustomEvent"] {
+                let n = name.to_string();
+                g.define(name, Value::Native(Rc::new(move |_, a, _| {
+                    let o = JsObject::new(ObjKind::Plain);
+                    let mut b = o.borrow_mut();
+                    let init = if n == "CustomEvent" { a.get(1) } else { a.get(1) };
+                    if n == "CustomEvent" {
+                        let detail = init.and_then(|v| match v { Value::Object(o) => o.borrow().props.get("detail").cloned(), _ => None });
+                        b.props.insert("detail".into(), detail.unwrap_or(Value::Undefined));
+                    }
+                    b.props.insert("type".into(), a.first().map(to_string).map(Value::Str).unwrap_or(Value::Undefined));
+                    let bubbles = matches!(init, Some(Value::Object(o)) if matches!(o.borrow().props.get("bubbles"), Some(Value::Bool(true))));
+                    b.props.insert("bubbles".into(), Value::Bool(bubbles));
+                    drop(b);
+                    Ok(Value::Object(o))
+                })));
+            }
+            let promise = JsObject::new(ObjKind::Plain);
+            promise.borrow_mut().props.insert("resolve".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(promise_of(a.first().cloned().unwrap_or(Value::Undefined)))
+            })));
+            promise.borrow_mut().props.insert("reject".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(promise_of(a.first().cloned().unwrap_or(Value::Undefined)))
+            })));
+            promise.borrow_mut().props.insert("all".into(), Value::Native(Rc::new(|_, a, _| {
+                let values = if let Some(Value::Object(o)) = a.first() {
+                    let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                    (0..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect()
+                } else { Vec::new() };
+                Ok(promise_of(Value::Object(array_of(values))))
+            })));
+            g.define("Promise", Value::Object(promise));
             g.define("fetch", Value::Native(Rc::new(|it, a, _| {
                 let raw_url = a.first().map(to_string).unwrap_or_default();
                 let url = match ferrum_url::Url::parse(&it.location).and_then(|u| u.join(&raw_url)) {
@@ -203,6 +301,128 @@ impl Interp {
             g.define("alert", Value::Native(Rc::new(|_, a, _| {
                 Ok(Value::Str(a.first().map(to_string).unwrap_or_default()))
             })));
+            g.define("ResizeObserver", Value::Native(Rc::new(|_, a, _| {
+                let callback = a.first().cloned().unwrap_or(Value::Undefined);
+                let o = JsObject::new(ObjKind::Plain);
+                o.borrow_mut().props.insert("__callback".into(), callback);
+                o.borrow_mut().props.insert("observe".into(), Value::Native(Rc::new(|it, a, this| {
+                    let target = match a.first() { Some(Value::Object(o)) => match o.borrow().kind { ObjKind::Dom(n) => n, _ => return Ok(Value::Undefined) }, _ => return Ok(Value::Undefined) };
+                    let (id, callback) = match &this {
+                        Value::Object(o) => {
+                            let cb = o.borrow().props.get("__callback").cloned().unwrap_or(Value::Undefined);
+                            let id = o.borrow().props.get("__id").map(to_num).unwrap_or(0.0) as u64;
+                            (id, cb)
+                        }
+                        _ => (0, Value::Undefined),
+                    };
+                    let id = if id == 0 { let id = it.next_watcher_id; it.next_watcher_id += 1; id } else { id };
+                    if let Value::Object(o) = &this { o.borrow_mut().props.insert("__id".into(), Value::Num(id as f64)); }
+                    it.resize_watchers.retain(|w| w.target != target);
+                    it.resize_watchers.push(ResizeWatcher { id, target, callback, last: (f64::NAN, f64::NAN) });
+                    Ok(Value::Undefined)
+                })));
+                o.borrow_mut().props.insert("unobserve".into(), Value::Native(Rc::new(|it, a, this| {
+                    let target = match a.first() { Some(Value::Object(o)) => match o.borrow().kind { ObjKind::Dom(n) => n, _ => return Ok(Value::Undefined) }, _ => return Ok(Value::Undefined) };
+                    let id = if let Value::Object(o) = this { o.borrow().props.get("__id").map(to_num).unwrap_or(0.0) as u64 } else { 0 };
+                    it.resize_watchers.retain(|w| w.id != id || w.target != target);
+                    Ok(Value::Undefined)
+                })));
+                o.borrow_mut().props.insert("disconnect".into(), Value::Native(Rc::new(|it, _, this| {
+                    let id = if let Value::Object(o) = this { o.borrow().props.get("__id").map(to_num).unwrap_or(0.0) as u64 } else { 0 };
+                    it.resize_watchers.retain(|w| w.id != id);
+                    Ok(Value::Undefined)
+                })));
+                Ok(Value::Object(o))
+            })));
+            g.define("MutationObserver", Value::Native(Rc::new(|_, a, _| {
+                let callback = a.first().cloned().unwrap_or(Value::Undefined);
+                let o = JsObject::new(ObjKind::Plain);
+                o.borrow_mut().props.insert("__callback".into(), callback);
+                o.borrow_mut().props.insert("observe".into(), Value::Native(Rc::new(|it, a, this| {
+                    let target = match a.first() { Some(Value::Object(o)) => match o.borrow().kind { ObjKind::Dom(n) => n, _ => return Ok(Value::Undefined) }, _ => return Ok(Value::Undefined) };
+                    let opts = match a.get(1) { Some(Value::Object(o)) => {
+                        let b = o.borrow();
+                        MutationOptions {
+                            child_list: matches!(b.props.get("childList"), Some(Value::Bool(true))),
+                            attributes: matches!(b.props.get("attributes"), Some(Value::Bool(true))),
+                            character_data: matches!(b.props.get("characterData"), Some(Value::Bool(true))),
+                            subtree: matches!(b.props.get("subtree"), Some(Value::Bool(true))),
+                        }
+                    }, _ => MutationOptions::default() };
+                    let (id, callback) = match &this {
+                        Value::Object(o) => {
+                            let cb = o.borrow().props.get("__callback").cloned().unwrap_or(Value::Undefined);
+                            let id = o.borrow().props.get("__id").map(to_num).unwrap_or(0.0) as u64;
+                            (id, cb)
+                        }
+                        _ => (0, Value::Undefined),
+                    };
+                    let id = if id == 0 { let id = it.next_watcher_id; it.next_watcher_id += 1; id } else { id };
+                    if let Value::Object(o) = &this { o.borrow_mut().props.insert("__id".into(), Value::Num(id as f64)); }
+                    it.watchers.push(MutationWatcher { id, target, options: opts, callback });
+                    Ok(Value::Undefined)
+                })));
+                o.borrow_mut().props.insert("disconnect".into(), Value::Native(Rc::new(|it, _, this| {
+                    let id = if let Value::Object(o) = this { o.borrow().props.get("__id").map(to_num).unwrap_or(0.0) as u64 } else { 0 };
+                    it.watchers.retain(|w| w.id != id);
+                    Ok(Value::Undefined)
+                })));
+                o.borrow_mut().props.insert("takeRecords".into(), Value::Native(Rc::new(|it, _, this| {
+                    let id = if let Value::Object(o) = this { o.borrow().props.get("__id").map(to_num).unwrap_or(0.0) as u64 } else { 0 };
+                    let matching: Vec<usize> = if let Some(w) = it.watchers.iter().find(|w| w.id == id) {
+                        it.mutation_records.iter().enumerate().filter(|(_, r)| it.record_matches(w, r)).map(|(i, _)| i).collect()
+                    } else { Vec::new() };
+                    let records = matching.iter().filter_map(|&i| it.mutation_records.get(i)).cloned().collect::<Vec<_>>();
+                    let values = records.iter().map(|r| {
+                        let o = JsObject::new(ObjKind::Plain);
+                        o.borrow_mut().props.insert("type".into(), Value::Str(r.kind.clone()));
+                        o.borrow_mut().props.insert("target".into(), it.dom_value(r.target));
+                        o.borrow_mut().props.insert("attributeName".into(), Value::Str(r.attribute_name.clone()));
+                        o.borrow_mut().props.insert("oldValue".into(), Value::Str(r.old_value.clone()));
+                        o.borrow_mut().props.insert("newValue".into(), Value::Str(r.new_value.clone()));
+                        Value::Object(o)
+                    }).collect();
+                    let mut index = 0;
+                    it.mutation_records.retain(|_| { let keep = !matching.contains(&index); index += 1; keep });
+                    Ok(Value::Object(array_of(values)))
+                })));
+                Ok(Value::Object(o))
+            })));
+            g.define("getComputedStyle", Value::Native(Rc::new(|it, a, _| {
+                let Some(Value::Object(o)) = a.first() else { return Ok(Value::Null) };
+                let ObjKind::Dom(id) = o.borrow().kind else { return Ok(Value::Null) };
+                Ok(it.computed_style_object(id))
+            })));
+            g.define("matchMedia", Value::Native(Rc::new(|_, a, _| {
+                let query = a.first().map(to_string).unwrap_or_default();
+                let width = 1024.0f64;
+                let mut matches = true;
+                if let Some(rest) = query.split("min-width").nth(1) {
+                    let value = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().parse::<f64>().unwrap_or(0.0);
+                    matches &= width >= value;
+                }
+                if let Some(rest) = query.split("max-width").nth(1) {
+                    let value = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().parse::<f64>().unwrap_or(f64::MAX);
+                    matches &= width <= value;
+                }
+                let o = JsObject::new(ObjKind::Plain);
+                o.borrow_mut().props.insert("media".into(), Value::Str(query));
+                o.borrow_mut().props.insert("matches".into(), Value::Bool(matches));
+                Ok(Value::Object(o))
+            })));
+            g.define("requestAnimationFrame", Value::Native(Rc::new(|it, a, _| {
+                if let Some(Value::Func(f)) = a.first() {
+                    let id = it.next_frame_id;
+                    it.next_frame_id += 1;
+                    it.frames.push((id, Value::Func(f.clone())));
+                    Ok(Value::Num(id as f64))
+                } else { Ok(Value::Num(0.0)) }
+            })));
+            g.define("cancelAnimationFrame", Value::Native(Rc::new(|it, a, _| {
+                let id = a.first().map(to_num).unwrap_or(0.0) as u64;
+                it.frames.retain(|(fid, _)| *fid != id);
+                Ok(Value::Undefined)
+            })));
             let storage_obj = |session: bool| {
                 let o = JsObject::new(ObjKind::Plain);
                 let get = Rc::new(move |it: &mut Interp, a: &[Value], _: Value| {
@@ -213,14 +433,18 @@ impl Interp {
                 let set = Rc::new(move |it: &mut Interp, a: &[Value], _: Value| {
                     let key = a.first().map(to_string).unwrap_or_default();
                     let val = a.get(1).map(to_string).unwrap_or_default();
+                    let old = if session { it.session.get(&key) } else { it.storage.get(&key) }.cloned().unwrap_or_default();
                     let map = if session { &mut it.session } else { &mut it.storage };
-                    map.insert(key, val);
+                    map.insert(key.clone(), val.clone());
+                    it.fire_storage_event(&key, &old, &val, if session { "sessionStorage" } else { "localStorage" });
                     Ok(Value::Undefined)
                 });
                 let remove = Rc::new(move |it: &mut Interp, a: &[Value], _: Value| {
                     let key = a.first().map(to_string).unwrap_or_default();
+                    let old = if session { it.session.get(&key) } else { it.storage.get(&key) }.cloned().unwrap_or_default();
                     let map = if session { &mut it.session } else { &mut it.storage };
                     map.remove(&key);
+                    it.fire_storage_event(&key, &old, "", if session { "sessionStorage" } else { "localStorage" });
                     Ok(Value::Undefined)
                 });
                 o.borrow_mut().props.insert("getItem".into(), Value::Native(get));
@@ -257,6 +481,8 @@ impl Interp {
         self.run_scripts(&scripts)
     }
 
+    pub fn global_value(&self, name: &str) -> Option<Value> { self.global.borrow().get(name) }
+
     pub fn computed_style(&mut self, id: NodeId) -> ComputedStyle {
         let parents: Vec<NodeId> = {
             let mut v = Vec::new();
@@ -269,30 +495,264 @@ impl Interp {
         compute_style(&self.dom, id, &self.sheets, style.as_ref())
     }
 
-    pub fn dispatch(&mut self, id: NodeId, event_type: &str) -> Result<(), String> {
-        let handlers: Vec<Value> = self.listeners.iter()
-            .filter(|(n, t, _)| *n == id && t == event_type)
-            .map(|(_, _, f)| f.clone()).collect();
+    pub fn computed_style_object(&mut self, id: NodeId) -> Value {
+        use ferrum_css::Display;
+        let style = self.computed_style(id);
+        let color = |value: u32| -> String {
+            format!("rgb({}, {}, {})", (value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff)
+        };
+        let px = |v: Option<f32>| -> String { v.map(|x| format!("{x}px")).unwrap_or_else(|| "auto".into()) };
+        let display = match style.display {
+            Display::Inline => "inline", Display::Block => "block", Display::None => "none",
+            Display::InlineBlock => "inline-block", Display::Flex => "flex",
+        };
+        let o = JsObject::new(ObjKind::Plain);
+        let mut b = o.borrow_mut();
+        b.props.insert("color".into(), Value::Str(color(style.color)));
+        b.props.insert("backgroundColor".into(), Value::Str(color(style.background)));
+        b.props.insert("borderColor".into(), Value::Str(color(style.border_color)));
+        b.props.insert("fontSize".into(), Value::Str(format!("{}px", style.font_size)));
+        b.props.insert("fontFamily".into(), Value::Str(style.font_family));
+        b.props.insert("fontWeight".into(), Value::Str(style.font_weight.to_string()));
+        b.props.insert("fontStyle".into(), Value::Str(style.font_style));
+        b.props.insert("display".into(), Value::Str(display.into()));
+        b.props.insert("width".into(), Value::Str(px(style.width)));
+        b.props.insert("height".into(), Value::Str(px(style.height)));
+        b.props.insert("maxWidth".into(), Value::Str(px(style.max_width)));
+        b.props.insert("minWidth".into(), Value::Str(px(style.min_width)));
+        b.props.insert("marginTop".into(), Value::Str(format!("{}px", style.margin.top)));
+        b.props.insert("marginRight".into(), Value::Str(format!("{}px", style.margin.right)));
+        b.props.insert("marginBottom".into(), Value::Str(format!("{}px", style.margin.bottom)));
+        b.props.insert("marginLeft".into(), Value::Str(format!("{}px", style.margin.left)));
+        b.props.insert("paddingTop".into(), Value::Str(format!("{}px", style.padding.top)));
+        b.props.insert("paddingRight".into(), Value::Str(format!("{}px", style.padding.right)));
+        b.props.insert("paddingBottom".into(), Value::Str(format!("{}px", style.padding.bottom)));
+        b.props.insert("paddingLeft".into(), Value::Str(format!("{}px", style.padding.left)));
+        b.props.insert("lineHeight".into(), Value::Str(format!("{}px", style.line_height)));
+        b.props.insert("opacity".into(), Value::Str(style.opacity.to_string()));
+        b.props.insert("position".into(), Value::Str(style.position));
+        b.props.insert("textAlign".into(), Value::Str(style.text_align));
+        b.props.insert("textDecoration".into(), Value::Str(style.text_decoration));
+        b.props.insert("borderRadius".into(), Value::Str(format!("{}px", style.border_radius)));
+        drop(b);
+        Value::Object(o)
+    }
+
+    pub fn make_event(&self, event_type: &str, target: NodeId, bubbles: bool, detail: Value) -> Rc<RefCell<JsObject>> {
         let event = JsObject::new(ObjKind::Event);
-        event.borrow_mut().props.insert("type".into(), Value::Str(event_type.into()));
-        event.borrow_mut().props.insert("target".into(), self.dom_value(id));
+        {
+            let mut e = event.borrow_mut();
+            e.props.insert("type".into(), Value::Str(event_type.into()));
+            e.props.insert("target".into(), self.dom_value(target));
+            e.props.insert("currentTarget".into(), self.dom_value(target));
+            e.props.insert("bubbles".into(), Value::Bool(bubbles));
+            e.props.insert("cancelable".into(), Value::Bool(true));
+            e.props.insert("defaultPrevented".into(), Value::Bool(false));
+            e.props.insert("detail".into(), detail);
+            e.props.insert("__stop".into(), Value::Bool(false));
+            e.props.insert("__stopImmediate".into(), Value::Bool(false));
+            e.props.insert("stopPropagation".into(), Value::Native(Rc::new(|_, _, this| {
+                if let Value::Object(o) = &this { o.borrow_mut().props.insert("__stop".into(), Value::Bool(true)); }
+                Ok(Value::Undefined)
+            })));
+            e.props.insert("stopImmediatePropagation".into(), Value::Native(Rc::new(|_, _, this| {
+                if let Value::Object(o) = &this {
+                    let mut b = o.borrow_mut();
+                    b.props.insert("__stop".into(), Value::Bool(true));
+                    b.props.insert("__stopImmediate".into(), Value::Bool(true));
+                }
+                Ok(Value::Undefined)
+            })));
+            e.props.insert("preventDefault".into(), Value::Native(Rc::new(|_, _, this| {
+                if let Value::Object(o) = &this { o.borrow_mut().props.insert("defaultPrevented".into(), Value::Bool(true)); }
+                Ok(Value::Undefined)
+            })));
+        }
+        event
+    }
+
+    fn fire(&mut self, id: NodeId, event: &Rc<RefCell<JsObject>>, capture: bool) -> Result<(), String> {
+        let event_type = match event.borrow().props.get("type") { Some(Value::Str(s)) => s.clone(), _ => return Ok(()) };
+        let handlers: Vec<Value> = if capture {
+            self.capture_listeners.iter().filter(|(n, t, _)| *n == id && t == &event_type).map(|(_, _, f)| f.clone()).collect()
+        } else {
+            self.listeners.iter().filter(|(n, t, _)| *n == id && t == &event_type).map(|(_, _, f)| f.clone()).collect()
+        };
+        if handlers.is_empty() { return Ok(()); }
+        event.borrow_mut().props.insert("currentTarget".into(), self.dom_value(id));
+        let this = self.dom_value(id);
         for f in handlers {
-            if let Err(v) = self.call_value(&f, Value::Object(event.clone()), &[Value::Object(event.clone())]) {
+            let stopped = matches!(event.borrow().props.get("__stopImmediate"), Some(Value::Bool(true)));
+            if stopped { break; }
+            if let Err(v) = self.call_value(&f, this.clone(), &[Value::Object(event.clone())]) {
                 return Err(format!("event handler: {}", to_string(&v)));
             }
-        }
-        let prop = format!("on{event_type}");
-        if let Some(f) = self.get_prop(self.dom_value(id), &prop) {
-            let _ = self.call_value(&f, Value::Object(event.clone()), &[Value::Object(event.clone())]);
         }
         Ok(())
     }
 
+    fn dispatch_with_event(&mut self, id: NodeId, event: &Rc<RefCell<JsObject>>) -> Result<(), String> {
+        let mut chain = Vec::new();
+        let mut current = Some(id);
+        while let Some(node) = current {
+            chain.push(node);
+            current = self.dom.nodes[node].parent;
+        }
+        if self.dom.root != 0 && !chain.contains(&self.dom.root) { chain.push(self.dom.root); }
+        chain.reverse();
+        if chain.last() != Some(&id) { chain.push(id); }
+        let bubbles = matches!(event.borrow().props.get("bubbles"), Some(Value::Bool(true)));
+        let target_index = chain.len().saturating_sub(1);
+        for &node in &chain[..target_index] {
+            self.fire(node, event, true)?;
+            if matches!(event.borrow().props.get("__stop"), Some(Value::Bool(true))) { return Ok(()); }
+        }
+        self.fire(id, event, true)?;
+        if !matches!(event.borrow().props.get("__stop"), Some(Value::Bool(true))) {
+            self.fire(id, event, false)?;
+        }
+        if bubbles && !matches!(event.borrow().props.get("__stop"), Some(Value::Bool(true))) {
+            for &node in chain[..target_index].iter().rev() {
+                self.fire(node, event, false)?;
+                if matches!(event.borrow().props.get("__stop"), Some(Value::Bool(true))) { return Ok(()); }
+            }
+        }
+        let event_type = match event.borrow().props.get("type") { Some(Value::Str(s)) => s.clone(), _ => return Ok(()) };
+        let prop = format!("on{event_type}");
+        if let Some(f) = self.get_prop(self.dom_value(id), &prop) {
+            let _ = self.call_value(&f, self.dom_value(id), &[Value::Object(event.clone())]);
+        }
+        Ok(())
+    }
+
+    pub fn dispatch(&mut self, id: NodeId, event_type: &str) -> Result<(), String> {
+        let event = self.make_event(event_type, id, true, Value::Undefined);
+        self.dispatch_with_event(id, &event)
+    }
+
+    pub fn dispatch_event(&mut self, id: NodeId, event: Value) -> Result<Value, String> {
+        let Value::Object(source) = event else { return Ok(Value::Bool(true)) };
+        let (event_type, bubbles, detail) = {
+            let b = source.borrow();
+            let event_type = b.props.get("type").map(to_string).unwrap_or_default();
+            let bubbles = matches!(b.props.get("bubbles"), Some(Value::Bool(true)));
+            let detail = b.props.get("detail").cloned().unwrap_or(Value::Undefined);
+            (event_type, bubbles, detail)
+        };
+        let event = self.make_event(&event_type, id, bubbles, detail);
+        self.dispatch_with_event(id, &event)?;
+        let prevented = matches!(event.borrow().props.get("defaultPrevented"), Some(Value::Bool(true)));
+        Ok(Value::Bool(!prevented))
+    }
+
+    pub fn fire_storage_event(&mut self, key: &str, old: &str, new: &str, area: &str) {
+        let event = self.make_event("storage", self.dom.root, false, Value::Undefined);
+        {
+            let mut b = event.borrow_mut();
+            b.props.insert("key".into(), Value::Str(key.into()));
+            b.props.insert("oldValue".into(), Value::Str(old.into()));
+            b.props.insert("newValue".into(), Value::Str(new.into()));
+            b.props.insert("storageArea".into(), Value::Str(area.into()));
+        }
+        let _ = self.fire(self.dom.root, &event, false);
+    }
+
+    fn deliver_resizes(&mut self) {
+        if self.resize_watchers.is_empty() { return; }
+        let watchers: Vec<_> = self.resize_watchers.iter().map(|w| (w.id, w.target, w.callback.clone(), w.last)).collect();
+        for (id, target, callback, last) in watchers {
+            let style = self.computed_style(target);
+            let size = (style.width.unwrap_or(0.0) as f64, style.height.unwrap_or(0.0) as f64);
+            let available = (self.dom.attr(target, "width").and_then(|v| v.parse::<f64>().ok()).unwrap_or(size.0),
+                self.dom.attr(target, "height").and_then(|v| v.parse::<f64>().ok()).unwrap_or(size.1));
+            let current = if available.0 > 0.0 || available.1 > 0.0 { available } else { size };
+            if current == last { continue; }
+            if let Some(w) = self.resize_watchers.iter_mut().find(|w| w.id == id) { w.last = current; }
+            let rect = JsObject::new(ObjKind::Plain);
+            {
+                let mut b = rect.borrow_mut();
+                b.props.insert("width".into(), Value::Num(current.0));
+                b.props.insert("height".into(), Value::Num(current.1));
+                b.props.insert("top".into(), Value::Num(0.0));
+                b.props.insert("left".into(), Value::Num(0.0));
+                b.props.insert("right".into(), Value::Num(current.0));
+                b.props.insert("bottom".into(), Value::Num(current.1));
+            }
+            let entry = JsObject::new(ObjKind::Plain);
+            entry.borrow_mut().props.insert("target".into(), self.dom_value(target));
+            entry.borrow_mut().props.insert("contentRect".into(), Value::Object(rect));
+            let observer = JsObject::new(ObjKind::Plain);
+            observer.borrow_mut().props.insert("__id".into(), Value::Num(id as f64));
+            let _ = self.call_value(&callback, Value::Object(observer), &[Value::Object(array_of(vec![Value::Object(entry)])), Value::Object(JsObject::new(ObjKind::Plain))]);
+        }
+    }
+
     pub fn run_timers(&mut self) {
+        self.run_frames();
+        self.deliver_mutations();
+        self.deliver_resizes();
         let timers: Vec<Value> = self.listeners.iter().filter(|(_, t, _)| t == "timer").map(|(_, _, f)| f.clone()).collect();
         self.listeners.retain(|(_, t, _)| t != "timer");
         for f in timers { let _ = self.call_value(&f, Value::Undefined, &[]); }
     }
+
+    pub fn run_frames(&mut self) {
+        let frames = std::mem::take(&mut self.frames);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+        for (_, f) in frames { let _ = self.call_value(&f, Value::Undefined, &[Value::Num(now)]); }
+    }
+
+    pub fn take_canvas_commands(&mut self) -> Vec<CanvasCommand> {
+        std::mem::take(&mut self.canvas_commands)
+    }
+
+    pub fn record_mutation(&mut self, target: NodeId, kind: &str, attr: &str, old: String, new: String, added: Vec<NodeId>, removed: Vec<NodeId>) {
+        if self.watchers.is_empty() { return; }
+        self.mutation_records.push(MutationRecord {
+            kind: kind.into(), target, attribute_name: attr.into(), old_value: old, new_value: new, added, removed,
+        });
+    }
+
+    fn mutation_records_for(&self, watcher: &MutationWatcher) -> Vec<Value> {
+        self.mutation_records.iter().filter(|r| self.record_matches(watcher, r)).map(|r| {
+            let o = JsObject::new(ObjKind::Plain);
+            let mut b = o.borrow_mut();
+            b.props.insert("type".into(), Value::Str(r.kind.clone()));
+            b.props.insert("target".into(), self.dom_value(r.target));
+            b.props.insert("attributeName".into(), Value::Str(r.attribute_name.clone()));
+            b.props.insert("oldValue".into(), Value::Str(r.old_value.clone()));
+            b.props.insert("newValue".into(), Value::Str(r.new_value.clone()));
+            b.props.insert("addedNodes".into(), Value::Object(array_of(r.added.iter().map(|&n| self.dom_value(n)).collect())));
+            b.props.insert("removedNodes".into(), Value::Object(array_of(r.removed.iter().map(|&n| self.dom_value(n)).collect())));
+            drop(b);
+            Value::Object(o)
+        }).collect()
+    }
+
+    fn record_matches(&self, watcher: &MutationWatcher, r: &MutationRecord) -> bool {
+        let relevant = r.target == watcher.target || (watcher.options.subtree && is_descendant(&self.dom, watcher.target, r.target));
+        if !relevant { return false; }
+        match r.kind.as_str() {
+            "childList" => watcher.options.child_list,
+            "attributes" => watcher.options.attributes,
+            "characterData" => watcher.options.character_data,
+            _ => false,
+        }
+    }
+
+    pub fn deliver_mutations(&mut self) {
+        if self.mutation_records.is_empty() || self.watchers.is_empty() { return; }
+        let watchers: Vec<_> = self.watchers.iter().map(|w| (w.id, w.callback.clone())).collect();
+        for (id, callback) in watchers {
+            let records = self.mutation_records_for(self.watchers.iter().find(|w| w.id == id).unwrap());
+            if !records.is_empty() {
+                let arr = Value::Object(array_of(records));
+                let _ = self.call_value(&callback, Value::Undefined, &[arr]);
+            }
+        }
+        self.mutation_records.clear();
+    }
+
 
     pub fn dom_value(&self, id: NodeId) -> Value {
         let kind = match self.dom.tag(id) {
@@ -643,7 +1103,17 @@ impl Interp {
     fn get_prop(&mut self, v: Value, key: &str) -> Option<Value> {
         match &v {
             Value::Str(s) => return string_prop(s, key),
-            Value::Num(_) | Value::Bool(_) => return None,
+            Value::Num(n) => {
+                if key == "toFixed" {
+                    let value = *n;
+                    return Some(Value::Native(Rc::new(move |_, a, _| {
+                        let digits = a.first().map(to_num).unwrap_or(0.0).clamp(0.0, 100.0) as usize;
+                        Ok(Value::Str(format!("{value:.digits$}")))
+                    })));
+                }
+                return None;
+            }
+            Value::Bool(_) => return None,
             Value::Object(o) => {
                 let b = o.borrow();
                 match b.kind {
@@ -652,6 +1122,40 @@ impl Interp {
                     ObjKind::ClassList(id) => return self.classlist_prop(id, key),
                     ObjKind::Document => return self.document_prop(key),
                     ObjKind::Window => {
+                        if key == "getComputedStyle" {
+                            return Some(Value::Native(Rc::new(|it, a, _| {
+                                let Some(Value::Object(o)) = a.first() else { return Ok(Value::Null) };
+                                let ObjKind::Dom(id) = o.borrow().kind else { return Ok(Value::Null) };
+                                Ok(it.computed_style_object(id))
+                            })));
+                        }
+                        if key == "matchMedia" {
+                            return Some(Value::Native(Rc::new(|_, a, _| {
+                                let query = a.first().map(to_string).unwrap_or_default();
+                                let width = 1024.0f64;
+                                let mut matches = true;
+                                if let Some(rest) = query.split("min-width").nth(1) {
+                                    let value = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().parse::<f64>().unwrap_or(0.0);
+                                    matches &= width >= value;
+                                }
+                                if let Some(rest) = query.split("max-width").nth(1) {
+                                    let value = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().parse::<f64>().unwrap_or(f64::MAX);
+                                    matches &= width <= value;
+                                }
+                                let o = JsObject::new(ObjKind::Plain);
+                                o.borrow_mut().props.insert("media".into(), Value::Str(query));
+                                o.borrow_mut().props.insert("matches".into(), Value::Bool(matches));
+                                Ok(Value::Object(o))
+                            })));
+                        }
+                        if key == "addEventListener" {
+                            return Some(Value::Native(Rc::new(|it, a, _| {
+                                if let (Some(t), Some(Value::Func(f))) = (a.first(), a.get(1)) {
+                                    it.listeners.push((0, to_string(t), Value::Func(f.clone())));
+                                }
+                                Ok(Value::Undefined)
+                            })));
+                        }
                         if key == "innerWidth" { return Some(Value::Num(1024.0)); }
                         if key == "innerHeight" { return Some(Value::Num(768.0)); }
                         if key == "devicePixelRatio" { return Some(Value::Num(1.0)); }
@@ -686,6 +1190,16 @@ impl Interp {
                 }
             }
             Value::Native(_) => {
+                if key == "isFinite" {
+                    return Some(Value::Native(Rc::new(|_, a, _| {
+                        Ok(Value::Bool(a.first().map(to_num).map(|n| n.is_finite()).unwrap_or(false)))
+                    })));
+                }
+                if key == "isInteger" {
+                    return Some(Value::Native(Rc::new(|_, a, _| {
+                        Ok(Value::Bool(a.first().map(to_num).map(|n| n.is_finite() && n.fract() == 0.0).unwrap_or(false)))
+                    })));
+                }
                 if key == "isArray" {
                     return Some(Value::Native(Rc::new(|_, a, _| {
                         Ok(Value::Bool(matches!(a.first(), Some(Value::Object(o)) if o.borrow().kind == ObjKind::Array)))
@@ -766,6 +1280,8 @@ impl Interp {
             "location" => Some(self.location_value()),
             "referrer" => Some(Value::Str(String::new())),
             "readyState" => Some(Value::Str("complete".into())),
+            "hidden" => Some(Value::Bool(false)),
+            "visibilityState" => Some(Value::Str("visible".into())),
             "getElementById" => Some(Value::Native(Rc::new(|it, a, _| {
                 let id = a.first().map(to_string).unwrap_or_default();
                 Ok(it.dom.by_id(&id).map(|n| it.dom_value(n)).unwrap_or(Value::Null))
@@ -784,19 +1300,32 @@ impl Interp {
             }))),
             "createElement" => Some(Value::Native(Rc::new(|it, a, _| {
                 let tag = a.first().map(to_string).unwrap_or_else(|| "div".into());
-                let parent = it.dom.document_element().unwrap_or(0);
-                let id = it.dom.add(ferrum_html::NodeKind::Element { tag, attrs: Vec::new() }, parent);
+                let id = it.dom.create(ferrum_html::NodeKind::Element { tag, attrs: Vec::new() });
+                Ok(it.dom_value(id))
+            }))),
+            "evaluate" => Some(Value::Native(Rc::new(|it, a, _| {
+                let expr = a.first().map(to_string).unwrap_or_default();
+                let context = match a.get(1) { Some(Value::Object(o)) => match o.borrow().kind { ObjKind::Dom(n) => n, _ => it.dom.root }, _ => it.dom.root };
+                Ok(xpath_evaluate(it, context, &expr))
+            }))),
+            "createDocumentFragment" => Some(Value::Native(Rc::new(|it, _, _| {
+                let id = it.dom.create(ferrum_html::NodeKind::Element {
+                    tag: "#document-fragment".into(),
+                    attrs: vec![ferrum_html::Attr("style".into(), "display:none".into())],
+                });
                 Ok(it.dom_value(id))
             }))),
             "createTextNode" => Some(Value::Native(Rc::new(|it, a, _| {
                 let text = a.first().map(to_string).unwrap_or_default();
-                let parent = it.dom.document_element().unwrap_or(0);
-                let id = it.dom.add(ferrum_html::NodeKind::Text(text), parent);
+                let id = it.dom.create(ferrum_html::NodeKind::Text(text));
                 Ok(it.dom_value(id))
             }))),
             "addEventListener" => Some(Value::Native(Rc::new(|it, a, _| {
                 if let (Some(t), Some(Value::Func(f))) = (a.first(), a.get(1)) {
-                    it.listeners.push((usize::MAX, to_string(t), Value::Func(f.clone())));
+                    let capture = matches!(a.get(2), Some(Value::Bool(true)))
+                        || matches!(a.get(2), Some(Value::Object(o)) if matches!(o.borrow().props.get("capture"), Some(Value::Bool(true))));
+                    if capture { it.capture_listeners.push((0, to_string(t), Value::Func(f.clone()))); }
+                    else { it.listeners.push((0, to_string(t), Value::Func(f.clone()))); }
                 }
                 Ok(Value::Undefined)
             }))),
@@ -816,7 +1345,7 @@ impl Interp {
             "className" => Some(Value::Str(self.dom.attr(id, "class").unwrap_or("").to_string())),
             "id" => Some(Value::Str(self.dom.attr(id, "id").unwrap_or("").to_string())),
             "tagName" => Some(Value::Str(self.dom.tag(id).unwrap_or("").to_ascii_uppercase())),
-            "nodeName" => Some(Value::Str(self.dom.tag(id).unwrap_or("#text").to_ascii_uppercase())),
+            "nodeName" => Some(Value::Str(if id == self.dom.root { "#document".into() } else { self.dom.tag(id).unwrap_or("#text").to_ascii_uppercase() })),
             "href" => Some(Value::Str(self.dom.attr(id, "href").unwrap_or("").to_string())),
             "src" => Some(Value::Str(self.dom.attr(id, "src").unwrap_or("").to_string())),
             "value" => Some(Value::Str(self.dom.attr(id, "value").unwrap_or("").to_string())),
@@ -828,21 +1357,98 @@ impl Interp {
                 if let Some(Value::Object(child)) = a.first() {
                     let cid = match child.borrow().kind { ObjKind::Dom(c) => c, _ => return Ok(Value::Null) };
                     it.dom.append_child(id, cid);
+                    it.record_mutation(id, "childList", "", String::new(), String::new(), vec![cid], Vec::new());
                     return Ok(Value::Object(child.clone()));
                 }
                 Ok(Value::Undefined)
             }))),
             "removeChild" => Some(Value::Native(Rc::new(move |it, a, _| {
                 if let Some(Value::Object(child)) = a.first() {
-                    if let ObjKind::Dom(c) = child.borrow().kind { it.dom.remove(c); }
+                    if let ObjKind::Dom(c) = child.borrow().kind {
+                        it.dom.remove(c);
+                        it.record_mutation(id, "childList", "", String::new(), String::new(), Vec::new(), vec![c]);
+                    }
                 }
                 Ok(Value::Undefined)
             }))),
-            "remove" => Some(Value::Native(Rc::new(move |it, _, _| { it.dom.remove(id); Ok(Value::Undefined) }))),
+            "remove" => Some(Value::Native(Rc::new(move |it, _, _| {
+                let parent = it.dom.nodes[id].parent;
+                it.dom.remove(id);
+                if let Some(p) = parent { it.record_mutation(p, "childList", "", String::new(), String::new(), Vec::new(), vec![id]); }
+                Ok(Value::Undefined)
+            }))),
             "setAttribute" => Some(Value::Native(Rc::new(move |it, a, _| {
                 let k = a.first().map(to_string).unwrap_or_default();
                 let v = a.get(1).map(to_string).unwrap_or_default();
+                let old = it.dom.attr(id, &k).unwrap_or("").to_string();
                 it.dom.set_attr(id, &k, &v);
+                it.record_mutation(id, "attributes", &k, old, v, Vec::new(), Vec::new());
+                Ok(Value::Undefined)
+            }))),
+            "outerHTML" => Some(Value::Str(self.dom.serialize(id))),
+            "hasAttribute" | "removeAttribute" | "toggleAttribute" => {
+                let mode = key.to_string();
+                Some(Value::Native(Rc::new(move |it, a, _| {
+                    let name = a.first().map(to_string).unwrap_or_default();
+                    let exists = it.dom.attr(id, &name).is_some();
+                    match mode.as_str() {
+                        "hasAttribute" => return Ok(Value::Bool(exists)),
+                        "removeAttribute" => {
+                            if exists {
+                                let old = it.dom.attr(id, &name).unwrap_or("").to_string();
+                                if let ferrum_html::NodeKind::Element { attrs, .. } = &mut it.dom.nodes[id].kind {
+                                    attrs.retain(|attr| attr.0 != name);
+                                }
+                                it.record_mutation(id, "attributes", &name, old, String::new(), Vec::new(), Vec::new());
+                            }
+                        }
+                        _ => {
+                            let force = a.get(1).map(truthy);
+                            let add = force.unwrap_or(!exists);
+                            if add && !exists {
+                                it.dom.set_attr(id, &name, "");
+                                it.record_mutation(id, "attributes", &name, String::new(), String::new(), Vec::new(), Vec::new());
+                            } else if !add && exists {
+                                if let ferrum_html::NodeKind::Element { attrs, .. } = &mut it.dom.nodes[id].kind {
+                                    attrs.retain(|attr| attr.0 != name);
+                                }
+                                it.record_mutation(id, "attributes", &name, String::new(), String::new(), Vec::new(), Vec::new());
+                            }
+                            return Ok(Value::Bool(add));
+                        }
+                    }
+                    Ok(Value::Undefined)
+                })))
+            }
+            "getAttributeNS" => Some(Value::Native(Rc::new(move |it, a, _| {
+                let ns = a.first().map(to_string).unwrap_or_default();
+                let name = a.get(1).map(to_string).unwrap_or_default();
+                let qualified = if ns.is_empty() { name } else { format!("{ns}:{name}") };
+                Ok(it.dom.attr(id, &qualified).map(|v| Value::Str(v.to_string())).unwrap_or(Value::Null))
+            }))),
+            "insertAdjacentHTML" => Some(Value::Native(Rc::new(move |it, a, _| {
+                let position = a.first().map(to_string).unwrap_or_default();
+                let html = a.get(1).map(to_string).unwrap_or_default();
+                let parent = if matches!(position.as_str(), "beforebegin" | "afterend") {
+                    it.dom.nodes[id].parent.unwrap_or(it.dom.root)
+                } else { id };
+                let before = it.dom.nodes[parent].children.len();
+                parse_fragment(&html, &mut it.dom, parent);
+                let added: Vec<NodeId> = it.dom.nodes[parent].children[before..].to_vec();
+                match position.as_str() {
+                    "beforebegin" => {
+                        for node in added.iter().copied() { it.dom.insert_before(parent, node, Some(id)); }
+                    }
+                    "afterend" => {
+                        let after = it.dom.next_element_sibling(id);
+                        for node in added.iter().copied() { it.dom.insert_before(parent, node, after); }
+                    }
+                    "afterbegin" => {
+                        for node in added.iter().rev().copied() { it.dom.insert_before(id, node, it.dom.child_nodes(id).first().copied()); }
+                    }
+                    _ => {}
+                }
+                it.record_mutation(parent, "childList", "", String::new(), String::new(), added.clone(), Vec::new());
                 Ok(Value::Undefined)
             }))),
             "getAttribute" => Some(Value::Native(Rc::new(move |it, a, _| {
@@ -851,7 +1457,10 @@ impl Interp {
             }))),
             "addEventListener" => Some(Value::Native(Rc::new(move |it, a, _| {
                 if let (Some(t), Some(Value::Func(f))) = (a.first(), a.get(1)) {
-                    it.listeners.push((id, to_string(t), Value::Func(f.clone())));
+                    let capture = matches!(a.get(2), Some(Value::Bool(true)))
+                        || matches!(a.get(2), Some(Value::Object(o)) if matches!(o.borrow().props.get("capture"), Some(Value::Bool(true))));
+                    if capture { it.capture_listeners.push((id, to_string(t), Value::Func(f.clone()))); }
+                    else { it.listeners.push((id, to_string(t), Value::Func(f.clone()))); }
                 }
                 Ok(Value::Undefined)
             }))),
@@ -869,6 +1478,115 @@ impl Interp {
                 Ok(Value::Bool(false))
             }))),
             "click" => Some(Value::Native(Rc::new(move |it, _, _| { it.dispatch(id, "click").map_err(Value::Str)?; Ok(Value::Undefined) }))),
+            "children" | "childNodes" => {
+                let elements_only = key == "children";
+                let ids: Vec<NodeId> = if elements_only { self.dom.element_children(id) } else { self.dom.child_nodes(id) };
+                let values = ids.iter().map(|&n| self.dom_value(n)).collect();
+                Some(Value::Object(array_of(values)))
+            }
+            "firstElementChild" => Some(self.dom.first_element_child(id).map(|n| self.dom_value(n)).unwrap_or(Value::Null)),
+            "lastElementChild" => Some(self.dom.last_element_child(id).map(|n| self.dom_value(n)).unwrap_or(Value::Null)),
+            "firstChild" => Some(self.dom.child_nodes(id).first().map(|&n| self.dom_value(n)).unwrap_or(Value::Null)),
+            "lastChild" => Some(self.dom.child_nodes(id).last().map(|&n| self.dom_value(n)).unwrap_or(Value::Null)),
+            "parentElement" => Some(self.dom.parent_element(id).map(|n| self.dom_value(n)).unwrap_or(Value::Null)),
+            "parentNode" => Some(self.dom.nodes[id].parent.map(|n| self.dom_value(n)).unwrap_or(Value::Null)),
+            "nextElementSibling" => Some(self.dom.next_element_sibling(id).map(|n| self.dom_value(n)).unwrap_or(Value::Null)),
+            "previousElementSibling" => Some(self.dom.previous_element_sibling(id).map(|n| self.dom_value(n)).unwrap_or(Value::Null)),
+            "insertBefore" => Some(Value::Native(Rc::new(move |it, a, _| {
+                if let Some(Value::Object(child)) = a.first() {
+                    if let ObjKind::Dom(cid) = child.borrow().kind {
+                        let before = match a.get(1) { Some(Value::Object(o)) => match o.borrow().kind { ObjKind::Dom(n) => Some(n), _ => None }, _ => None };
+                        it.dom.insert_before(id, cid, before);
+                        it.record_mutation(id, "childList", "", String::new(), String::new(), vec![cid], Vec::new());
+                        return Ok(Value::Object(child.clone()));
+                    }
+                }
+                Ok(Value::Undefined)
+            }))),
+            "replaceChild" => Some(Value::Native(Rc::new(move |it, a, _| {
+                if let (Some(Value::Object(new)), Some(Value::Object(old))) = (a.first(), a.get(1)) {
+                    let (nid, oid) = (new.borrow().kind, old.borrow().kind);
+                    if let (ObjKind::Dom(n), ObjKind::Dom(o)) = (nid, oid) {
+                        it.dom.replace_child(id, n, o);
+                        it.record_mutation(id, "childList", "", String::new(), String::new(), vec![n], vec![o]);
+                        return Ok(Value::Object(old.clone()));
+                    }
+                }
+                Ok(Value::Undefined)
+            }))),
+            "cloneNode" => Some(Value::Native(Rc::new(move |it, a, _| {
+                let deep = a.first().map(truthy).unwrap_or(false);
+                let parent = it.dom.nodes[id].parent.unwrap_or(0);
+                let copy = it.dom.clone_node(id, parent, deep);
+                it.dom.detach(copy);
+                Ok(it.dom_value(copy))
+            }))),
+            "getElementsByTagName" | "getElementsByClassName" => {
+                let by_class = key == "getElementsByClassName";
+                let tag = key.to_string();
+                Some(Value::Native(Rc::new(move |it, a, _| {
+                    let needle = a.first().map(to_string).unwrap_or_default();
+                    let ids = if by_class { it.dom.get_elements_by_class_name(&needle) } else { it.dom.get_elements_by_tag_name(&needle) };
+                    let values = ids.into_iter().filter(|&n| is_descendant(&it.dom, id, n)).map(|n| it.dom_value(n)).collect();
+                    let _ = tag;
+                    Ok(Value::Object(array_of(values)))
+                })))
+            }
+            "closest" | "matches" => {
+                let matches_only = key == "matches";
+                Some(Value::Native(Rc::new(move |it, a, _| {
+                    let selector = a.first().map(to_string).unwrap_or_default();
+                    if matches_only { return Ok(Value::Bool(it.dom.matches(id, &selector))); }
+                    Ok(it.dom.closest(id, &selector).map(|n| it.dom_value(n)).unwrap_or(Value::Null))
+                })))
+            }
+            "getContext" => Some(Value::Native(Rc::new(move |it, a, _| {
+                let context = a.first().map(to_string).unwrap_or_default();
+                if context != "2d" { return Ok(Value::Null); }
+                let c = JsObject::new(ObjKind::Plain);
+                let push = |name: &str| {
+                    let n = name.to_string();
+                    Value::Native(Rc::new(move |it, a, _| {
+                        let num = |i: usize| a.get(i).map(to_num).unwrap_or(0.0);
+                        let cmd = match n.as_str() {
+                            "fillRect" => CanvasCommand::FillRect(num(0), num(1), num(2), num(3)),
+                            "clearRect" => CanvasCommand::ClearRect(num(0), num(1), num(2), num(3)),
+                            "strokeRect" => CanvasCommand::StrokeRect(num(0), num(1), num(2), num(3)),
+                            "beginPath" => CanvasCommand::BeginPath,
+                            "moveTo" => CanvasCommand::MoveTo(num(0), num(1)),
+                            "lineTo" => CanvasCommand::LineTo(num(0), num(1)),
+                            "stroke" => CanvasCommand::Stroke,
+                            "fillText" => CanvasCommand::FillText(a.first().map(to_string).unwrap_or_default(), num(1), num(2)),
+                            _ => CanvasCommand::BeginPath,
+                        };
+                        it.canvas_commands.push(cmd);
+                        Ok(Value::Undefined)
+                    }))
+                };
+                for name in ["fillRect", "clearRect", "strokeRect", "beginPath", "moveTo", "lineTo", "stroke", "fillText"] {
+                    c.borrow_mut().props.insert(name.into(), push(name));
+                }
+                c.borrow_mut().props.insert("canvas".into(), it.dom_value(id));
+                Ok(Value::Object(c))
+            }))),
+            "dataset" => {
+                let data = self.dom.dataset(id);
+                let o = JsObject::new(ObjKind::Plain);
+                for (k, v) in data { o.borrow_mut().props.insert(k, Value::Str(v)); }
+                Some(Value::Object(o))
+            }
+            "setAttributeNS" => Some(Value::Native(Rc::new(move |it, a, _| {
+                let ns = a.first().map(to_string).unwrap_or_default();
+                let name = a.get(1).map(to_string).unwrap_or_default();
+                let value = a.get(2).map(to_string).unwrap_or_default();
+                it.dom.set_attribute_ns(id, &ns, &name, &value);
+                Ok(Value::Undefined)
+            }))),
+            "dispatchEvent" => Some(Value::Native(Rc::new(move |it, a, _| {
+                let event = a.first().cloned().unwrap_or(Value::Undefined);
+                it.dispatch_event(id, event).map_err(Value::Str)
+            }))),
+            "content" => self.dom.template_content(id).map(|n| self.dom_value(n)),
             _ => {
                 if let Some(tag) = self.dom.tag(id) {
                     if tag == "input" && key == "value" { return Some(Value::Str(String::new())); }
@@ -880,6 +1598,10 @@ impl Interp {
 
     fn set_dom_prop(&mut self, id: NodeId, key: &str, value: Value) {
         let v = to_string(&value);
+        let old = if matches!(key, "textContent" | "innerText") { self.dom.text_content(id) }
+            else { self.dom.attr(id, key).unwrap_or("").to_string() };
+        let kind = if matches!(key, "textContent" | "innerText" | "value") { "characterData" } else { "attributes" };
+        self.record_mutation(id, kind, key, old, v.clone(), Vec::new(), Vec::new());
         match key {
             "textContent" | "innerText" => self.dom.set_text_content(id, &v),
             "innerHTML" => {
@@ -912,7 +1634,12 @@ impl Interp {
                     match k.as_str() {
                         "add" if !exists => cls.push(name.clone()),
                         "remove" => cls.retain(|c| c != &name),
-                        "toggle" => if exists { cls.retain(|c| c != &name) } else { cls.push(name.clone()) },
+                        "toggle" => {
+                            let force = a.get(1).map(truthy);
+                            let add = force.unwrap_or(!exists);
+                            if add && !exists { cls.push(name.clone()); }
+                            if !add { cls.retain(|c| c != &name); }
+                        },
                         _ => {}
                     }
                     it.dom.set_attr(id, "class", &cls.join(" "));
@@ -1119,6 +1846,98 @@ impl<'a> JsonParser<'a> {
         }
     }
 }
+fn xpath_evaluate(it: &mut Interp, context: NodeId, expr: &str) -> Value {
+    let expression = expr.trim().trim_start_matches('.').trim_start_matches('/');
+    let steps: Vec<&str> = expression.split('/').filter(|s| !s.is_empty()).collect();
+    let mut current: Vec<NodeId> = vec![context];
+    for step in steps {
+        let (selector, attribute) = if let Some(open) = step.find('[') {
+            let close = step.find(']').unwrap_or(step.len());
+            (&step[..open], Some(&step[open + 1..close]))
+        } else { (step, None) };
+        let tag = if selector.is_empty() || selector == "*" { "*" } else { selector };
+        let mut css = tag.to_string();
+        if let Some(predicate) = attribute {
+            let predicate = predicate.trim().trim_start_matches('@');
+            if let Some((name, value)) = predicate.split_once('=') {
+                css.push_str(&format!("[{}='{}']", name.trim(), value.trim().trim_matches(|c| c == '"' || c == '\'')));
+            }
+        }
+        let mut found = Vec::new();
+        for node in current {
+            if node == context || node == it.dom.root {
+                for id in it.dom.query_selector_all(&css) { if !found.contains(&id) { found.push(id); } }
+            } else {
+                let descendants = it.dom.query_selector_all(&css);
+                for id in descendants { if is_descendant(&it.dom, node, id) && !found.contains(&id) { found.push(id); } }
+            }
+        }
+        current = found;
+    }
+    let values: Vec<Value> = current.into_iter().map(|id| it.dom_value(id)).collect();
+    let o = JsObject::new(ObjKind::Plain);
+    let shared = Rc::new(RefCell::new(0usize));
+    o.borrow_mut().props.insert("snapshotLength".into(), Value::Num(values.len() as f64));
+    let snapshot = values.clone();
+    o.borrow_mut().props.insert("snapshotItem".into(), Value::Native(Rc::new(move |_, a, _| {
+        let i = a.first().map(to_num).unwrap_or(0.0) as usize;
+        Ok(snapshot.get(i).cloned().unwrap_or(Value::Null))
+    })));
+    let cursor = shared.clone();
+    let iterator = values.clone();
+    o.borrow_mut().props.insert("iterateNext".into(), Value::Native(Rc::new(move |_, _, _| {
+        let mut i = cursor.borrow_mut();
+        let value = iterator.get(*i).cloned().unwrap_or(Value::Null);
+        *i += 1;
+        Ok(value)
+    })));
+    Value::Object(o)
+}
+
+fn promise_of(value: Value) -> Value {
+    let o = JsObject::new(ObjKind::Plain);
+    o.borrow_mut().props.insert("__value".into(), value);
+    o.borrow_mut().props.insert("then".into(), Value::Native(Rc::new(|it, a, this| {
+        let value = if let Value::Object(o) = &this {
+            o.borrow().props.get("__value").cloned().unwrap_or(Value::Undefined)
+        } else { Value::Undefined };
+        let result = if let Some(f) = a.first() {
+            it.call_value(f, Value::Undefined, &[value])?
+        } else { value };
+        Ok(promise_of(result))
+    })));
+    Value::Object(o)
+}
+
+fn object_entries(it: &mut Interp, args: &[Value], mode: &str) -> Result<Value, Value> {
+    let source = args.first().cloned().unwrap_or(Value::Undefined);
+    let entries: Vec<(String, Value)> = match &source {
+        Value::Object(o) => {
+            let b = o.borrow();
+            if b.kind == ObjKind::Array {
+                let n = to_num(b.props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                (0..n).map(|i| (i.to_string(), b.props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined))).collect()
+            } else {
+                b.props.iter().filter(|(k, _)| !k.starts_with("__"))
+                    .map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+        Value::Str(s) => s.chars().enumerate().map(|(i, c)| (i.to_string(), Value::Str(c.to_string()))).collect(),
+        _ => Vec::new(),
+    };
+    let make = |k: String, v: Value| -> Value {
+        match mode {
+            "keys" => Value::Str(k),
+            "values" => v,
+            _ => Value::Object(array_of(vec![Value::Str(k), v])),
+        }
+    };
+    let mut sorted = entries;
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let _ = it;
+    Ok(Value::Object(array_of(sorted.into_iter().map(|(k, v)| make(k, v)).collect())))
+}
+
 fn array_of(vals: Vec<Value>) -> Rc<RefCell<JsObject>> {
     let o = JsObject::new(ObjKind::Array);
     for (i, v) in vals.iter().enumerate() { o.borrow_mut().props.insert(i.to_string(), v.clone()); }
@@ -1157,21 +1976,68 @@ fn string_prop(s: &str, key: &str) -> Option<Value> {
             let end = a.get(1).map(to_num).map(|n| n as usize).unwrap_or(chars.len());
             Ok(Value::Str(chars[start.min(chars.len())..end.min(chars.len()).max(start)].iter().collect()))
         }))),
-        "split" => Some(Value::Native(Rc::new(move |_, a, this| {
-            let sep = a.first().map(to_string).unwrap_or_default();
-            let o = JsObject::new(ObjKind::Array);
+        "split" => Some(Value::Native(Rc::new(move |it, a, this| {
             let text = to_string(&this);
-            let owned: Vec<String> = if sep.is_empty() { text.chars().map(|c| c.to_string()).collect() } else { text.split(&sep).map(str::to_string).collect() };
+            let o = JsObject::new(ObjKind::Array);
+            let owned: Vec<String> = if let Some(Value::Func(_) | Value::Native(_)) = a.get(1) {
+                let sep = a.first().map(to_string).unwrap_or_default();
+                let callback = a.get(1).cloned().unwrap_or(Value::Undefined);
+                let segments: Vec<&str> = if sep.is_empty() { vec![&text] } else { text.split(&sep).collect() };
+                let mut parts = Vec::new();
+                let mut at = 0usize;
+                for (i, segment) in segments.iter().enumerate() {
+                    parts.push((*segment).to_string());
+                    if i + 1 == segments.len() { break; }
+                    let offset = text[at..].find(&sep).map(|p| at + p).unwrap_or(at);
+                    let replacement = to_string(&it.call_value(&callback, Value::Undefined,
+                        &[Value::Str(sep.clone()), Value::Num(offset as f64), Value::Str(text.clone())])?);
+                    parts.push(replacement);
+                    at = offset + sep.len().max(1);
+                }
+                parts
+            } else {
+                let sep = a.first().map(to_string).unwrap_or_default();
+                if sep.is_empty() { text.chars().map(|c| c.to_string()).collect() }
+                else { text.split(&sep).map(str::to_string).collect() }
+            };
             for (i, p) in owned.iter().enumerate() { o.borrow_mut().props.insert(i.to_string(), Value::Str(p.clone())); }
             o.borrow_mut().props.insert("length".into(), Value::Num(owned.len() as f64));
             Ok(Value::Object(o))
         }))),
         "startsWith" => Some(Value::Native(Rc::new(move |_, a, this| Ok(Value::Bool(to_string(&this).starts_with(&a.first().map(to_string).unwrap_or_default())))))),
         "endsWith" => Some(Value::Native(Rc::new(move |_, a, this| Ok(Value::Bool(to_string(&this).ends_with(&a.first().map(to_string).unwrap_or_default())))))),
-        "replace" => Some(Value::Native(Rc::new(move |_, a, this| {
+        "at" => Some(Value::Native(Rc::new(move |_, a, this| {
+            let chars: Vec<char> = to_string(&this).chars().collect();
+            let index = a.first().map(to_num).unwrap_or(0.0) as isize;
+            let resolved = if index < 0 { chars.len() as isize + index } else { index };
+            Ok(chars.get(resolved.max(0) as usize).map(|c| Value::Str(c.to_string())).unwrap_or(Value::Undefined))
+        }))),
+        "padStart" | "padEnd" => {
+            let start = key == "padStart";
+            Some(Value::Native(Rc::new(move |_, a, this| {
+            let target = a.first().map(to_num).unwrap_or(0.0) as usize;
+            let fill = a.get(1).map(to_string).unwrap_or_else(|| " ".into());
+            let mut text = to_string(&this);
+            while text.chars().count() < target {
+                if start { text.insert_str(0, &fill); } else { text.push_str(&fill); }
+            }
+            Ok(Value::Str(text))
+        })))
+        }
+        "repeat" => Some(Value::Native(Rc::new(move |_, a, this| {
+            let count = a.first().map(to_num).unwrap_or(0.0).clamp(0.0, 10000.0) as usize;
+            Ok(Value::Str(to_string(&this).repeat(count)))
+        }))),
+        "replace" => Some(Value::Native(Rc::new(move |it, a, this| {
+            let text = to_string(&this);
             let from = a.first().map(to_string).unwrap_or_default();
-            let to = a.get(1).map(to_string).unwrap_or_default();
-            Ok(Value::Str(to_string(&this).replacen(&from, &to, 1)))
+            let to = if let Some(Value::Func(_) | Value::Native(_)) = a.get(1) {
+                let callback = a.get(1).cloned().unwrap_or(Value::Undefined);
+                let offset = text.find(&from).unwrap_or(0);
+                to_string(&it.call_value(&callback, Value::Undefined,
+                    &[Value::Str(from.clone()), Value::Num(offset as f64), Value::Str(text.clone())])?)
+            } else { a.get(1).map(to_string).unwrap_or_default() };
+            Ok(Value::Str(text.replacen(&from, &to, 1)))
         }))),
         _ => None,
     }
@@ -1192,12 +2058,18 @@ fn math_prop(key: &str) -> Option<NativeFn> {
             Ok(Value::Num((it.seed as f64) / (u64::MAX as f64)))
         }),
         "sign" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).signum()))),
+        "trunc" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).trunc()))),
+        "cbrt" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).cbrt()))),
+        "log2" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).log2()))),
+        "log10" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).log10()))),
+        "hypot" => Rc::new(|_, a, _| Ok(Value::Num(a.iter().map(to_num).map(|x| x * x).sum::<f64>().sqrt()))),
         _ => return None,
     })
 }
 
 fn array_prop(key: &str) -> Option<NativeFn> {
-    Some(match key {
+    let key = key.to_string();
+    Some(match key.as_str() {
         "push" => Rc::new(|_, a, this| {
             if let Value::Object(o) = this {
                 let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
@@ -1256,14 +2128,106 @@ fn array_prop(key: &str) -> Option<NativeFn> {
             }
             Ok(Value::Undefined)
         }),
-        "forEach" | "map" => Rc::new(|_, a, this| {
-            let map = if let Value::Object(o) = this {
+        "forEach" | "map" | "filter" | "some" | "every" | "find" => Rc::new(move |it, a, this| {
+            let Value::Object(o) = &this else { return Ok(Value::Undefined) };
+            let (n, f) = {
+                let b = o.borrow();
+                let n = to_num(b.props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                (n, a.first().cloned().unwrap_or(Value::Undefined))
+            };
+            let vals: Vec<Value> = (0..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect();
+            let mut mapped = Vec::new();
+            for (i, value) in vals.iter().cloned().enumerate() {
+                let result = it.call_value(&f, Value::Undefined,
+                    &[value.clone(), Value::Num(i as f64), Value::Object(o.clone())])?;
+                match key.as_str() {
+                    "map" => mapped.push(result),
+                    "filter" => { if truthy(&result) { mapped.push(value); } }
+                    "some" => { if truthy(&result) { return Ok(Value::Bool(true)); } }
+                    "every" => { if !truthy(&result) { return Ok(Value::Bool(false)); } }
+                    "find" => { if truthy(&result) { return Ok(value); } }
+                    _ => {}
+                }
+            }
+            Ok(match key.as_str() {
+                "map" | "filter" => Value::Object(array_of(mapped)),
+                "some" => Value::Bool(false),
+                "every" => Value::Bool(true),
+                _ => Value::Undefined,
+            })
+        }),
+        "reduce" => Rc::new(|it, a, this| {
+            let Value::Object(o) = &this else { return Ok(Value::Undefined) };
+            let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+            let f = a.first().cloned().unwrap_or(Value::Undefined);
+            let (mut acc, start) = if a.len() > 1 {
+                (a.get(1).cloned().unwrap_or(Value::Undefined), 0usize)
+            } else if n > 0 {
+                (o.borrow().props.get("0").cloned().unwrap_or(Value::Undefined), 1usize)
+            } else { return Err(Value::Str("reduce of empty array".into())) };
+            for i in start..n {
+                let value = o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined);
+                acc = it.call_value(&f, Value::Undefined,
+                    &[acc, value, Value::Num(i as f64), Value::Object(o.clone())])?;
+            }
+            Ok(acc)
+        }),
+        "includes" => Rc::new(|_, a, this| {
+            let want = a.first().cloned().unwrap_or(Value::Undefined);
+            if let Value::Object(o) = this {
                 let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
-                let f = a.first().cloned().unwrap_or(Value::Undefined);
-                Some((n, f))
-            } else { None };
-            let _ = map;
+                let start = a.get(1).map(to_num).unwrap_or(0.0).max(0.0) as usize;
+                for i in start..n {
+                    let value = o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined);
+                    if strict_eq(&value, &want) { return Ok(Value::Bool(true)); }
+                }
+            }
+            Ok(Value::Bool(false))
+        }),
+        "at" => Rc::new(|_, a, this| {
+            if let Value::Object(o) = this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                let index = a.first().map(to_num).unwrap_or(0.0) as isize;
+                let resolved = if index < 0 { n as isize + index } else { index };
+                if resolved >= 0 && (resolved as usize) < n {
+                    return Ok(o.borrow().props.get(&(resolved as usize).to_string()).cloned().unwrap_or(Value::Undefined));
+                }
+            }
             Ok(Value::Undefined)
+        }),
+        "flat" => Rc::new(|_, a, this| {
+            let depth = a.first().map(to_num).unwrap_or(1.0).clamp(0.0, 32.0) as usize;
+            fn flatten(value: Value, depth: usize, out: &mut Vec<Value>) {
+                if depth > 0 {
+                    if let Value::Object(o) = &value {
+                        if o.borrow().kind == ObjKind::Array {
+                            let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                            for i in 0..n {
+                                let child = o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined);
+                                flatten(child, depth - 1, out);
+                            }
+                            return;
+                        }
+                    }
+                }
+                out.push(value);
+            }
+            let mut out = Vec::new();
+            if let Value::Object(o) = this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                for i in 0..n {
+                    let value = o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined);
+                    flatten(value, depth, &mut out);
+                }
+            }
+            Ok(Value::Object(array_of(out)))
+        }),
+        "keys" => Rc::new(|_, _, this| {
+            if let Value::Object(o) = this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                return Ok(Value::Object(array_of((0..n).map(|i| Value::Num(i as f64)).collect())));
+            }
+            Ok(Value::Object(array_of(Vec::new())))
         }),
         _ => return None,
     })

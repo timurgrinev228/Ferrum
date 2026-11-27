@@ -38,13 +38,25 @@ impl Dom {
         }
     }
     pub fn add(&mut self, kind: NodeKind, parent: NodeId) -> NodeId {
-        let id = self.nodes.len();
-        self.nodes.push(Node { kind, parent: Some(parent), children: Vec::new() });
+        let id = self.create(kind);
+        self.nodes[id].parent = Some(parent);
         self.nodes[parent].children.push(id);
+        id
+    }
+    /// Create a detached node. JS `createElement` must not attach it to the tree.
+    pub fn create(&mut self, kind: NodeKind) -> NodeId {
+        let id = self.nodes.len();
+        self.nodes.push(Node { kind, parent: None, children: Vec::new() });
         if let NodeKind::Element { attrs, .. } = &self.nodes[id].kind {
             if let Some(v) = attrs.iter().find(|a| a.0 == "id") { self.ids.insert(v.1.clone(), id); }
         }
         id
+    }
+    pub fn detach(&mut self, id: NodeId) {
+        if let Some(parent) = self.nodes[id].parent {
+            self.nodes[parent].children.retain(|&c| c != id);
+        }
+        self.nodes[id].parent = None;
     }
     pub fn document_element(&self) -> Option<NodeId> {
         self.nodes[self.root].children.iter().copied().find(|&id| matches!(self.nodes[id].kind, NodeKind::Element { .. }))
@@ -87,12 +99,148 @@ impl Dom {
             if let Some(v) = attrs.iter().find(|a| a.0 == "id") { self.ids.remove(&v.1); }
         }
     }
+    pub fn is_fragment(&self, id: NodeId) -> bool {
+        self.tag(id) == Some("#document-fragment")
+    }
+    pub fn create_fragment(&mut self, parent: NodeId) -> NodeId {
+        self.add(NodeKind::Element {
+            tag: "#document-fragment".into(),
+            attrs: vec![Attr("style".into(), "display:none".into())],
+        }, parent)
+    }
+    pub fn template_content(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id].children.iter().copied().find(|&c| self.is_fragment(c))
+    }
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        if self.is_fragment(child) {
+            let children = std::mem::take(&mut self.nodes[child].children);
+            for node in children { self.append_child(parent, node); }
+            return;
+        }
+        if child == parent || self.is_ancestor(child, parent) { return; }
         if let Some(old) = self.nodes[child].parent {
             self.nodes[old].children.retain(|&c| c != child);
         }
         self.nodes[child].parent = Some(parent);
         self.nodes[parent].children.push(child);
+    }
+    pub fn children(&self, id: NodeId) -> Vec<NodeId> { self.nodes[id].children.clone() }
+    pub fn child_nodes(&self, id: NodeId) -> Vec<NodeId> { self.children(id) }
+    pub fn element_children(&self, id: NodeId) -> Vec<NodeId> {
+        self.children(id).into_iter().filter(|&c| self.is_element(c)).collect()
+    }
+    pub fn first_element_child(&self, id: NodeId) -> Option<NodeId> { self.element_children(id).into_iter().next() }
+    pub fn last_element_child(&self, id: NodeId) -> Option<NodeId> { self.element_children(id).into_iter().last() }
+    pub fn parent_element(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id].parent.filter(|&p| self.is_element(p))
+    }
+    pub fn next_element_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let parent = self.nodes[id].parent?;
+        let children = self.nodes[parent].children.clone();
+        let at = children.iter().position(|&c| c == id)?;
+        children[at + 1..].iter().copied().find(|&c| self.is_element(c))
+    }
+    pub fn previous_element_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let parent = self.nodes[id].parent?;
+        let children = self.nodes[parent].children.clone();
+        let at = children.iter().position(|&c| c == id)?;
+        children[..at].iter().rev().copied().find(|&c| self.is_element(c))
+    }
+    pub fn insert_before(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
+        if self.is_fragment(child) {
+            let children = std::mem::take(&mut self.nodes[child].children);
+            for node in children { self.insert_before(parent, node, before); }
+            return;
+        }
+        if let Some(old) = self.nodes[child].parent {
+            self.nodes[old].children.retain(|&c| c != child);
+        }
+        self.nodes[child].parent = Some(parent);
+        let at = before.and_then(|b| self.nodes[parent].children.iter().position(|&c| c == b))
+            .unwrap_or(self.nodes[parent].children.len());
+        self.nodes[parent].children.insert(at, child);
+    }
+    pub fn replace_child(&mut self, parent: NodeId, new: NodeId, old: NodeId) {
+        let at = self.nodes[parent].children.iter().position(|&c| c == old);
+        if let Some(at) = at {
+            self.insert_before(parent, new, Some(old));
+            self.remove(old);
+            let _ = at;
+        }
+    }
+    pub fn clone_node(&mut self, id: NodeId, parent: NodeId, deep: bool) -> NodeId {
+        let kind = match &self.nodes[id].kind {
+            NodeKind::Element { tag, attrs } => NodeKind::Element { tag: tag.clone(), attrs: attrs.clone() },
+            NodeKind::Text(t) => NodeKind::Text(t.clone()),
+            NodeKind::Comment(c) => NodeKind::Comment(c.clone()),
+            NodeKind::Doctype(d) => NodeKind::Doctype(d.clone()),
+            NodeKind::Document => NodeKind::Document,
+        };
+        let copy = self.add(kind, parent);
+        if deep {
+            let children = self.nodes[id].children.clone();
+            for child in children {
+                let nested = self.clone_node(child, copy, true);
+                self.nodes[nested].parent = Some(copy);
+            }
+        }
+        copy
+    }
+    pub fn get_elements_by_tag_name(&self, tag: &str) -> Vec<NodeId> {
+        self.walk_collect(self.root, &mut |id| self.tag(id)
+            .map(|t| t.eq_ignore_ascii_case(tag)).unwrap_or(false))
+    }
+    pub fn get_elements_by_class_name(&self, class: &str) -> Vec<NodeId> {
+        self.walk_collect(self.root, &mut |id| self.attr(id, "class")
+            .map(|c| c.split_whitespace().any(|x| x == class)).unwrap_or(false))
+    }
+    pub fn closest(&self, id: NodeId, selector: &str) -> Option<NodeId> {
+        let mut current = Some(id);
+        while let Some(node) = current {
+            if self.is_element(node) && self.matches(node, selector) { return Some(node); }
+            current = self.nodes[node].parent;
+        }
+        None
+    }
+    pub fn dataset(&self, id: NodeId) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if let NodeKind::Element { attrs, .. } = &self.nodes[id].kind {
+            for Attr(name, value) in attrs {
+                if let Some(rest) = name.strip_prefix("data-") {
+                    let mut key = String::new();
+                    let mut upper = false;
+                    for ch in rest.chars() {
+                        if ch == '-' { upper = true; }
+                        else if upper {
+                            key.extend(ch.to_uppercase());
+                            upper = false;
+                        } else { key.push(ch); }
+                    }
+                    if !key.is_empty() { out.insert(key, value.clone()); }
+                }
+            }
+        }
+        out
+    }
+    pub fn set_attribute_ns(&mut self, id: NodeId, namespace: &str, name: &str, value: &str) {
+        let qualified = if namespace.is_empty() { name.to_string() } else { format!("{namespace}:{name}") };
+        self.set_attr(id, &qualified, value);
+    }
+    pub fn is_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut current = self.nodes[node].parent;
+        while let Some(parent) = current {
+            if parent == ancestor { return true; }
+            current = self.nodes[parent].parent;
+        }
+        false
+    }
+    fn walk_collect<F: FnMut(NodeId) -> bool>(&self, id: NodeId, predicate: &mut F) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        if predicate(id) { out.push(id); }
+        for &child in &self.nodes[id].children {
+            out.extend(self.walk_collect(child, predicate));
+        }
+        out
     }
     pub fn query_selector_all(&self, selector: &str) -> Vec<NodeId> {
         let mut out = Vec::new();
@@ -139,6 +287,9 @@ impl Dom {
             NodeKind::Doctype(d) => out.push_str(&format!("<!DOCTYPE {d}>")),
             NodeKind::Comment(c) => out.push_str(&format!("<!--{c}-->")),
             NodeKind::Text(t) => out.push_str(&escape_text(t)),
+            NodeKind::Element { tag, attrs } if tag == "#document-fragment" => {
+                for &c in &self.nodes[id].children { self.serialize_into(c, out); }
+            }
             NodeKind::Element { tag, attrs } => {
                 out.push('<'); out.push_str(tag);
                 for a in attrs { out.push_str(&format!(" {}=\"{}\"", a.0, escape_attr(&a.1))); }
@@ -179,25 +330,70 @@ fn match_simple(dom: &Dom, id: NodeId, s: &str) -> bool {
         } else if let Some(r) = rest.strip_prefix('[') {
             let n = r.find(']').unwrap_or(r.len());
             let expr = &r[..n];
-            let (name, want) = expr.split_once('=').unwrap_or((expr, ""));
-            match dom.attr(id, name) {
-                Some(v) => if v != want { return false; },
-                None => return false,
-            }
+            let (name, op, want, insensitive) = if let Some((lhs, rhs)) = expr.split_once('=') {
+                let op_len = if lhs.ends_with(&['~', '|', '^', '$', '*'][..]) { 1 } else { 0 };
+                let (op, value) = if op_len == 1 { (&lhs[lhs.len() - 1..], &rhs[1..]) } else { ("", rhs) };
+                let insensitive = value.ends_with(" i");
+                (lhs[..lhs.len() - op_len].trim(), op, value.trim_end_matches(" i").trim_matches(|c| c == '"' || c == '\'').trim(), insensitive)
+            } else { (expr.trim(), "", "", false) };
+            let equal = |a: &str, b: &str| if insensitive { a.eq_ignore_ascii_case(b) } else { a == b };
+            let ok = match dom.attr(id, name) {
+                None => false,
+                Some(v) => match op {
+                    "" | "=" => equal(v, want),
+                    "~" | "~=" => v.split_whitespace().any(|x| equal(x, want)),
+                    "|" | "|=" => v.split('-').any(|x| equal(x, want)),
+                    "^" | "^=" => !want.is_empty() && v.starts_with(want),
+                    "$" | "$=" => !want.is_empty() && v.ends_with(want),
+                    "*" | "*=" => !want.is_empty() && v.contains(want),
+                    _ => false,
+                },
+            };
+            if !ok { return false; }
             rest = &r[(n + 1).min(r.len())..];
-        } else if rest.starts_with(':') {
-            // Pseudo-classes other than first-child/last-child are not matched here.
-            rest = &rest[1..];
-            let n = rest.find(|c: char| c == '.' || c == '#' || c == '[' || c == ':').unwrap_or(rest.len());
-            let name = &rest[..n];
+        } else if let Some(r) = rest.strip_prefix(':') {
+            if let Some(inner) = r.strip_prefix("not(") {
+                let end = inner.find(')').unwrap_or(inner.len());
+                if match_simple(dom, id, &inner[..end]) { return false; }
+                rest = &inner[(end + 1).min(inner.len())..];
+                continue;
+            }
+            if let Some(inner) = r.strip_prefix("nth-child(") {
+                let end = inner.find(')').unwrap_or(inner.len());
+                let spec = &inner[..end];
+                let parent = dom.nodes[id].parent;
+                let siblings: Vec<NodeId> = parent.map(|p| dom.nodes[p].children.clone()).unwrap_or_default();
+                let position = siblings.iter().position(|&n| n == id).map(|i| i + 1).unwrap_or(0);
+                let ok = if spec == "odd" { position % 2 == 1 }
+                    else if spec == "even" { position % 2 == 0 }
+                    else if let Some((a, b)) = spec.split_once('n') {
+                        let a = match a { "" | "+" => 1, "-" => -1, _ => a.parse::<isize>().unwrap_or(0) };
+                        let b = b.trim_start_matches(|c| c == '+' || c == ' ').parse::<isize>().unwrap_or(0);
+                        a != 0 && (position as isize - b) % a == 0 && (position as isize - b) / a >= 0
+                    } else { spec.parse::<usize>().map(|n| position == n).unwrap_or(false) };
+                if !ok { return false; }
+                rest = &inner[(end + 1).min(inner.len())..];
+                continue;
+            }
+            let n = r.find(|c: char| c == '.' || c == '#' || c == '[' || c == ':').unwrap_or(r.len());
+            let name = &r[..n];
             let parent = dom.nodes[id].parent;
+            let siblings: Vec<NodeId> = parent.map(|p| dom.nodes[p].children.clone()).unwrap_or_default();
+            let element_index = siblings.iter().filter(|&&n| dom.is_element(n)).position(|&n| n == id);
+            let element_count = siblings.iter().filter(|&&n| dom.is_element(n)).count();
             let ok = match name {
-                "first-child" => parent.and_then(|p| dom.nodes[p].children.first()) == Some(&id),
-                "last-child" => parent.and_then(|p| dom.nodes[p].children.last()) == Some(&id),
+                "first-child" => siblings.first() == Some(&id),
+                "last-child" => siblings.last() == Some(&id),
+                "only-child" => siblings.len() == 1,
+                "first-of-type" => element_index == Some(0),
+                "last-of-type" => element_index == Some(element_count.saturating_sub(1)),
+                "only-of-type" => element_count == 1,
+                "empty" => dom.nodes[id].children.is_empty(),
+                "root" => id == dom.root || dom.nodes[id].parent == Some(dom.root),
                 _ => true,
             };
             if !ok { return false; }
-            rest = &rest[n..];
+            rest = &r[n..];
         } else { return false; }
     }
     true
@@ -312,41 +508,76 @@ fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
 
 pub fn decode_entities(s: &str) -> String {
     if !s.contains('&') { return s.to_string(); }
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        rest = &rest[i + 1..];
-        if let Some(j) = rest.find(';') {
-            let name = &rest[..j];
-            let decoded = if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
-                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).map(|c| c.to_string())
-            } else if let Some(dec) = name.strip_prefix('#') {
-                dec.parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
-            } else {
-                let named = match name {
-                    "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'",
-                    "nbsp" => "\u{a0}", "copy" => "©", "reg" => "®", "trade" => "™",
-                    "mdash" => "—", "ndash" => "–", "hellip" => "…", "laquo" => "«",
-                    "raquo" => "»", "lsquo" => "‘", "rsquo" => "’", "ldquo" => "“", "rdquo" => "”",
-                    "minus" => "−", "times" => "×", "divide" => "÷", "plusmn" => "±",
-                    "euro" => "€", "pound" => "£", "yen" => "¥", "cent" => "¢", "rub" | "rouble" => "₽",
-                    "deg" => "°", "sect" => "§", "para" => "¶", "middot" => "·", "bull" => "•",
-                    "sim" => "∼", "ne" => "≠", "le" => "≤", "ge" => "≥", "infin" => "∞",
-                    "larr" => "←", "rarr" => "→", "uarr" => "↑", "darr" => "↓", "harr" => "↔",
-                    "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ",
-                    "pi" => "π", "sigma" => "σ", "omega" => "ω",
-                    _ => "",
-                };
-                if named.is_empty() { None } else { Some(named.to_string()) }
-            };
-            if let Some(d) = decoded { out.push_str(&d); rest = &rest[j + 1..]; continue; }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'#') { i += 1; }
+        let name = &s[name_start..i];
+        let semi = i < bytes.len() && bytes[i] == b';';
+        if semi { i += 1; }
+        let decoded = if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).map(|c| c.to_string())
+        } else if let Some(dec) = name.strip_prefix('#') {
+            dec.parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
+        } else {
+            named_entity(name).map(|c| c.to_string())
+        };
+        if let Some(value) = decoded {
+            out.push_str(&value);
+            continue;
+        }
+        // Known entities may omit the trailing semicolon in HTML.
+        if !semi && matches!(name, "amp" | "lt" | "gt" | "quot" | "nbsp" | "copy" | "reg" | "trade") {
+            if let Some(value) = named_entity(name) { out.push_str(&value); continue; }
         }
         out.push('&');
+        i = start + 1;
     }
-    out.push_str(rest);
     out
 }
+
+fn named_entity(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'",
+        "nbsp" => "\u{a0}", "ensp" => "\u{2002}", "emsp" => "\u{2003}", "thinsp" => "\u{2009}",
+        "zwnj" => "\u{200c}", "zwj" => "\u{200d}", "lrm" => "\u{200e}", "rlm" => "\u{200f}",
+        "copy" => "©", "reg" => "®", "trade" => "™", "mdash" => "—", "ndash" => "–",
+        "hellip" => "…", "laquo" => "«", "raquo" => "»", "lsquo" => "‘", "rsquo" => "’",
+        "ldquo" => "“", "rdquo" => "”", "sbquo" => "‚", "bdquo" => "„", "permil" => "‰",
+        "lsaquo" => "‹", "rsaquo" => "›", "minus" => "−", "times" => "×", "divide" => "÷",
+        "plusmn" => "±", "euro" => "€", "pound" => "£", "yen" => "¥", "cent" => "¢",
+        "rub" | "rouble" => "₽", "deg" => "°", "sect" => "§", "para" => "¶", "middot" => "·",
+        "bull" => "•", "sim" => "∼", "ne" => "≠", "le" => "≤", "ge" => "≥", "infin" => "∞",
+        "larr" => "←", "rarr" => "→", "uarr" => "↑", "darr" => "↓", "harr" => "↔",
+        "lArr" => "⇐", "rArr" => "⇒", "hArr" => "⇔", "alpha" => "α", "beta" => "β",
+        "gamma" => "γ", "delta" => "δ", "epsilon" => "ε", "zeta" => "ζ", "eta" => "η",
+        "theta" => "θ", "iota" => "ι", "kappa" => "κ", "lambda" => "λ", "mu" => "μ",
+        "nu" => "ν", "xi" => "ξ", "pi" => "π", "rho" => "ρ", "sigma" => "σ", "tau" => "τ",
+        "upsilon" => "υ", "phi" => "φ", "chi" => "χ", "psi" => "ψ", "omega" => "ω",
+        "Alpha" => "Α", "Beta" => "Β", "Gamma" => "Γ", "Delta" => "Δ", "Pi" => "Π",
+        "Sigma" => "Σ", "Omega" => "Ω", "forall" => "∀", "part" => "∂", "exist" => "∃",
+        "empty" => "∅", "nabla" => "∇", "isin" => "∈", "notin" => "∉", "ni" => "∋",
+        "prod" => "∏", "sum" => "∑", "radic" => "√", "prop" => "∝", "ang" => "∠",
+        "and" => "∧", "or" => "∨", "cap" => "∩", "cup" => "∪", "int" => "∫",
+        "there4" => "∴", "because" => "∵", "asymp" => "≈", "equiv" => "≡", "sub" => "⊂",
+        "sup" => "⊃", "sube" => "⊆", "supe" => "⊇", "oplus" => "⊕", "otimes" => "⊗",
+        "perp" => "⊥", "sdot" => "⋅", "lceil" => "⌈", "rceil" => "⌉", "lfloor" => "⌊",
+        "rfloor" => "⌋", "lang" => "〈", "rang" => "〉", "loz" => "◊", "spades" => "♠",
+        "clubs" => "♣", "hearts" => "♥", "diams" => "♦",
+        _ => return None,
+    })
+}
+
 
 pub fn parse(input: &str) -> Dom {
     let mut dom = Dom::new();
@@ -399,6 +630,12 @@ pub fn parse(input: &str) -> Dom {
                 }
                 let parent = *stack.last().unwrap();
                 let id = dom.add(NodeKind::Element { tag: tag.clone(), attrs }, parent);
+                if tag == "template" {
+                    stack.push(id);
+                    let content = dom.create_fragment(id);
+                    stack.push(content);
+                    continue;
+                }
                 if VOID.contains(&tag.as_str()) || self_closing { continue; }
                 if matches!(tag.as_str(), "script" | "style" | "title" | "textarea") {
                     let mut text = String::new();
@@ -417,8 +654,30 @@ pub fn parse(input: &str) -> Dom {
             }
             Token::End(tag) => {
                 if VOID.contains(&tag.as_str()) { continue; }
+                if tag == "template" {
+                    if let Some(pos) = stack.iter().rposition(|&s| dom.tag(s) == Some("template")) {
+                        stack.truncate(pos);
+                    }
+                    continue;
+                }
                 if let Some(pos) = stack.iter().rposition(|&s| dom.tag(s) == Some(tag.as_str())) {
+                    let mut reopen = Vec::new();
+                    if pos + 1 < stack.len() {
+                        for &node in &stack[pos + 1..] {
+                            let t = dom.tag(node).unwrap_or("").to_ascii_lowercase();
+                            if matches!(t.as_str(), "b" | "i" | "em" | "strong" | "u" | "s" | "a" | "span" | "small" | "mark") {
+                                if let NodeKind::Element { tag, attrs } = &dom.nodes[node].kind {
+                                    reopen.push((tag.clone(), attrs.clone()));
+                                }
+                            }
+                        }
+                    }
                     stack.truncate(pos);
+                    for (tag, attrs) in reopen {
+                        let p = *stack.last().unwrap();
+                        let node = dom.add(NodeKind::Element { tag, attrs }, p);
+                        stack.push(node);
+                    }
                 }
                 if tag == "body" { head_done = true; }
             }
@@ -429,7 +688,14 @@ pub fn parse(input: &str) -> Dom {
 
 pub fn parse_fragment(input: &str, parent: &mut Dom, id: NodeId) {
     let frag = parse(input);
-    let children = frag.nodes[frag.root].children.clone();
+    let mut children = frag.nodes[frag.root].children.clone();
+    // Unwrap implicit html/body wrappers; fragments insert their contents, not the document shell.
+    if let Some(html) = children.iter().copied().find(|&n| frag.tag(n) == Some("html")) {
+        children = frag.nodes[html].children.clone();
+    }
+    if let Some(body) = children.iter().copied().find(|&n| frag.tag(n) == Some("body")) {
+        children = frag.nodes[body].children.clone();
+    }
     // A fragment's nodes live in another arena; copy them recursively.
     fn copy(src: &Dom, id: NodeId, dst: &mut Dom, parent: NodeId) {
         let kind = match &src.nodes[id].kind {

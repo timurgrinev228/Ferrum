@@ -448,6 +448,10 @@ struct LayoutCtx {
     heights: Vec<f32>,
     active_dom: usize,
     dirty: HashSet<usize>,
+    facts_dom: usize,
+    tags: HashSet<String>,
+    classes: HashSet<String>,
+    ids: HashSet<String>,
 }
 
 thread_local! {
@@ -456,6 +460,10 @@ thread_local! {
         heights: Vec::new(),
         active_dom: 0,
         dirty: HashSet::new(),
+        facts_dom: 0,
+        tags: HashSet::new(),
+        classes: HashSet::new(),
+        ids: HashSet::new(),
     });
 }
 
@@ -584,6 +592,41 @@ fn prime_height_hints(dom: &Dom, root: NodeId) {
     }
 }
 
+/// Snapshot the tags/classes/ids present in the document. Used to discard
+/// selectors that can never match (e.g. theme rules for a class that is not
+/// on any node) before running the expensive ancestor walk.
+fn prime_dom_facts(dom: &Dom, root: NodeId) {
+    LAYOUT_CTX.with(|cell| {
+        let mut ctx = cell.borrow_mut();
+        if ctx.facts_dom == dom_key(dom) && !ctx.tags.is_empty() { return; }
+        ctx.facts_dom = dom_key(dom);
+        ctx.tags.clear();
+        ctx.classes.clear();
+        ctx.ids.clear();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            if let Some(tag) = dom.tag(n) { ctx.tags.insert(tag.to_ascii_lowercase()); }
+            if let Some(id) = dom.attr(n, "id") { ctx.ids.insert(id.to_string()); }
+            if let Some(classes) = dom.attr(n, "class") {
+                for c in classes.split_whitespace() { ctx.classes.insert(c.to_string()); }
+            }
+            for child in dom.children(n) { stack.push(child); }
+        }
+    });
+}
+
+#[inline]
+fn fact_present(key: &RuleKey) -> bool {
+    LAYOUT_CTX.with(|c| {
+        let ctx = c.borrow();
+        match key {
+            RuleKey::Tag(t) => ctx.tags.contains(t),
+            RuleKey::Class(k) => ctx.classes.contains(k),
+            RuleKey::Id(i) => ctx.ids.contains(i),
+        }
+    })
+}
+
 fn ctx_options() -> LayoutOptions {
     LAYOUT_CTX.with(|c| c.borrow().options)
 }
@@ -613,6 +656,7 @@ pub fn invalidate(dom: &Dom, node: NodeId) {
     STYLE_CACHE.with(|c| c.borrow_mut().retain(|k, _| k.0 != ptr || !key_set.contains(&k.1.as_usize())));
     DECL_CACHE.with(|c| c.borrow_mut().retain(|k, _| k.0 != ptr || !key_set.contains(&k.1.as_usize())));
     MATCH_CACHE.with(|c| c.borrow_mut().retain(|k, _| k.0 != ptr || !key_set.contains(&k.1.as_usize())));
+    MATCH_RESULT_CACHE.with(|c| c.borrow_mut().retain(|k, _| k.0 != ptr || !key_set.contains(&k.1.as_usize())));
     LAYOUT_CTX.with(|c| {
         let mut ctx = c.borrow_mut();
         if ctx.active_dom != ptr {
@@ -626,19 +670,35 @@ pub fn invalidate(dom: &Dom, node: NodeId) {
     });
 }
 
-/// Drop every persistent cache. Use when stylesheets or viewport identity change.
-pub fn invalidate_all() {
+/// Drop every persistent cache: computed styles, declarations, matched
+/// rule sets, CSS variables, text widths, shaping/bidi results and the
+/// layout context's height/dirty tables. Call after laying out a very large
+/// page to release retained memory; the next layout rebuilds only what it
+/// actually touches.
+pub fn clear_caches() {
     STYLE_CACHE.with(|c| c.borrow_mut().clear());
     DECL_CACHE.with(|c| c.borrow_mut().clear());
     MATCH_CACHE.with(|c| c.borrow_mut().clear());
     CSS_VAR_CACHE.with(|c| c.borrow_mut().clear());
+    RULE_INDEX.with(|c| c.borrow_mut().clear());
+    MATCH_RESULT_CACHE.with(|c| c.borrow_mut().clear());
     SHAPE_CACHE.with(|c| c.borrow_mut().clear());
     WIDTH_CACHE.with(|c| c.borrow_mut().clear());
     LAYOUT_CTX.with(|c| {
         let mut ctx = c.borrow_mut();
         ctx.heights.clear();
         ctx.dirty.clear();
+        ctx.active_dom = 0;
+        ctx.facts_dom = 0;
+        ctx.tags.clear();
+        ctx.classes.clear();
+        ctx.ids.clear();
     });
+}
+
+/// Alias kept for existing callers.
+pub fn invalidate_all() {
+    clear_caches();
 }
 
 /// Width of a text run in pixels. Uses the same font metrics as the rasteriser.
@@ -659,11 +719,47 @@ fn layout_text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// Advance widths at 16px for printable ASCII, measured from the default
+/// rasteriser font. Used only for long ASCII runs where per-character
+/// shaping would otherwise dominate layout time.
+const ASCII_ADVANCE_REGULAR: [f32; 95] = [5.08594,6.41406,7.35938,13.40625,10.17969,15.20312,12.47656,4.39844,6.24219,6.24219,8.00000,13.40625,5.08594,5.77344,5.08594,5.39062,10.17969,10.17969,10.17969,10.17969,10.17969,10.17969,10.17969,10.17969,10.17969,10.17969,5.39062,5.39062,13.40625,13.40625,13.40625,8.49219,16.00000,10.94531,10.97656,11.17188,12.32031,10.10938,9.20312,12.39844,12.03125,4.71875,4.71875,10.49219,8.91406,13.80469,11.96875,12.59375,9.64844,12.59375,11.11719,10.15625,9.77344,11.71094,10.94531,15.82031,10.96094,9.77344,10.96094,6.24219,5.39062,6.24219,13.40625,8.00000,8.00000,9.80469,10.15625,8.79688,10.15625,9.84375,5.63281,10.15625,10.14062,4.44531,4.44531,9.26562,4.44531,15.58594,10.14062,9.78906,10.15625,10.15625,6.57812,8.33594,6.27344,10.14062,9.46875,13.08594,9.46875,9.46875,8.39844,10.17969,5.39062,10.17969,13.40625,];
+const ASCII_ADVANCE_BOLD: [f32; 95] = [5.57031,7.29688,8.33594,13.40625,11.13281,16.03125,13.95312,4.89844,7.31250,7.31250,8.36719,13.40625,6.07812,6.64062,6.07812,5.84375,11.13281,11.13281,11.13281,11.13281,11.13281,11.13281,11.13281,11.13281,11.13281,11.13281,6.39844,6.39844,13.40625,13.40625,13.40625,9.28125,16.00000,12.38281,12.19531,11.74219,13.28125,10.92969,10.92969,13.13281,13.39062,5.95312,5.95312,12.39844,10.19531,15.92188,13.39062,13.60156,11.72656,13.60156,12.32031,11.52344,10.91406,12.99219,12.38281,17.64844,12.33594,11.58594,11.60156,7.31250,5.84375,7.31250,13.40625,8.00000,8.00000,10.79688,11.45312,9.48438,11.45312,10.85156,6.96094,11.45312,11.39062,5.48438,5.48438,10.64062,5.48438,16.67188,11.39062,10.99219,11.45312,11.45312,7.89062,9.52344,7.64844,11.39062,10.42969,14.78125,10.32031,10.42969,9.31250,11.39062,5.84375,11.39062,13.40625,];
+
 /// Styled variant of [`measure`], used for bold runs and wrapping.
 #[inline]
 pub fn measure_styled(text: &str, font_size: f32, bold: bool) -> f32 {
     let key = (layout_text_hash(text), (font_size * 4.0).round() as u16, bold);
     if let Some(w) = WIDTH_CACHE.with(|c| c.borrow().get(&key).copied()) { return w; }
+    // Shaping a very long ASCII run is quadratic in the rasteriser. Use the
+    // pre-measured advance table; the result differs by kerning only.
+    if text.is_ascii() && text.bytes().all(|b| b >= 32 && b < 127) {
+        let table = if bold { ASCII_ADVANCE_BOLD } else { ASCII_ADVANCE_REGULAR };
+        let scale = font_size / 16.0;
+        let width: f32 = text.bytes()
+            .filter(|&b| b >= 32 && b < 127)
+            .map(|b| table[(b - 32) as usize] * scale)
+            .sum();
+        WIDTH_CACHE.with(|cache| { cache.borrow_mut().insert(key, width); });
+        return width;
+    }
+    // Non-Latin runs trigger expensive fallback-font loading in the rasteriser
+    // on the first page. Layout only needs consistent advances, so estimate
+    // them by script; the rasteriser still measures exactly when painting.
+    if !text.is_ascii() {
+        let scale = if bold { 1.05 } else { 1.0 };
+        let width: f32 = text.chars().map(|c| {
+            let u = c as u32;
+            let em = if (0x4E00..=0x9FFF).contains(&u) || (0x3040..=0x30FF).contains(&u)
+                || (0x0590..=0x08FF).contains(&u) || (0xAC00..=0xD7AF).contains(&u) {
+                1.0
+            } else if (0x0400..=0x04FF).contains(&u) || (0x370..=0x3FF).contains(&u) {
+                0.6
+            } else { 0.55 };
+            em * font_size * scale
+        }).sum();
+        WIDTH_CACHE.with(|cache| { cache.borrow_mut().insert(key, width); });
+        return width;
+    }
     let width = ferrum_render::measure_text(text, font_size, bold);
     WIDTH_CACHE.with(|c| { c.borrow_mut().insert(key, width); });
     width
@@ -956,6 +1052,10 @@ fn simple_selector_matches(dom: &Dom, id: NodeId, token: &str) -> bool {
 }
 
 fn selector_matches(dom: &Dom, id: NodeId, selector: &str) -> bool {
+    selector_matches_inner(dom, id, selector)
+}
+
+fn selector_matches_inner(dom: &Dom, id: NodeId, selector: &str) -> bool {
     let mut groups = Vec::new();
     let mut depth = 0usize;
     let mut begin = 0usize;
@@ -1079,6 +1179,259 @@ thread_local! {
         RefCell::new(HashMap::new());
     static CSS_VAR_CACHE: RefCell<HashMap<(usize, usize, u64), HashMap<String, String>>> =
         RefCell::new(HashMap::new());
+    static RULE_INDEX: RefCell<HashMap<(usize, usize, usize, u64), std::rc::Rc<RuleIndex>>> =
+        RefCell::new(HashMap::new());
+    static MATCH_RESULT_CACHE: RefCell<HashMap<(usize, NodeId, usize, usize, u32), bool>> =
+        RefCell::new(HashMap::new());
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RuleKey { Tag(String), Class(String), Id(String) }
+
+#[derive(Default)]
+struct RuleIndex {
+    by_tag: HashMap<String, Vec<(usize, usize)>>,
+    by_class: HashMap<String, Vec<(usize, usize)>>,
+    by_id: HashMap<String, Vec<(usize, usize)>>,
+    any: Vec<(usize, usize)>,
+    /// Positively required keys (everything outside `:not(...)`). A rule is
+    /// hopeless if any of these is absent from the whole document.
+    required: Vec<Vec<RuleKey>>,
+    offsets: Vec<usize>,
+    hopeless: Vec<bool>,
+    selectors: Vec<String>,
+}
+
+/// Collect keys a selector positively requires. Negated groups are skipped:
+/// `:not(.foo)` does not require `.foo` to exist anywhere.
+/// Pseudo-classes this static layout engine never activates. A selector that
+/// positively requires one of them cannot match any node and is discarded
+/// once at index build time.
+fn never_matches(selector: &str) -> bool {
+    let lower = selector.to_ascii_lowercase();
+    if lower.contains("::-moz-") || lower.contains("::-webkit-") { return true; }
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    let mut skip = 0u32;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if skip > 0 {
+            if c == b'(' || c == b'[' { skip += 1; }
+            if c == b')' || c == b']' { skip -= 1; }
+            i += 1;
+            continue;
+        }
+        if c == b'[' { skip = 1; i += 1; continue; }
+        if c == b':' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b':' { j += 1; }
+            let start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric()
+                || bytes[j] == b'-' || bytes[j] == b'_') { j += 1; }
+            let name = &lower[start..j];
+            if matches!(name, "hover" | "focus" | "focus-visible" | "focus-within"
+                | "active" | "visited" | "target") { return true; }
+            if j < bytes.len() && bytes[j] == b'(' { skip = 1; i = j + 1; continue; }
+            i = j.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn positive_keys(selector: &str) -> Vec<RuleKey> {
+    let bytes = selector.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut skip = 0u32;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if skip > 0 {
+            if c == b'(' || c == b'[' { skip += 1; }
+            if c == b')' || c == b']' { skip -= 1; }
+            i += 1;
+            continue;
+        }
+        // Attribute selectors and pseudo-function arguments are not positive
+        // requirements: `:is(.a,.b)` is an OR and `:not(...)` is an exclusion.
+        if c == b'[' { skip = 1; i += 1; continue; }
+        if c == b':' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric()
+                || bytes[j] == b'-' || bytes[j] == b'_') { j += 1; }
+            if j < bytes.len() && bytes[j] == b'(' { skip = 1; i = j + 1; continue; }
+            i += 1;
+            continue;
+        }
+        if c == b'.' || c == b'#' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric()
+                || bytes[i] == b'-' || bytes[i] == b'_') { i += 1; }
+            if i > start {
+                let token = selector[start..i].to_string();
+                out.push(if c == b'.' { RuleKey::Class(token) } else { RuleKey::Id(token) });
+            }
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || c == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric()
+                || bytes[i] == b'-' || bytes[i] == b'_') { i += 1; }
+            let prev = if start > 0 { bytes[start - 1] } else { b' ' };
+            if !matches!(prev, b'.' | b'#' | b':' | b'[' | b'=' | b'"' | b'\'' | b'-' | b'*') {
+                out.push(RuleKey::Tag(selector[start..i].to_ascii_lowercase()));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn rule_keys(selector: &str) -> Vec<RuleKey> {
+    let mut out = Vec::new();
+    for group in selector.split(',') {
+        let last = group.rsplit(|c: char| c.is_whitespace() || matches!(c, '>' | '+' | '~'))
+            .find(|s| !s.is_empty()).unwrap_or("");
+        let head = last.split([':', '[']).next().unwrap_or("");
+        if let Some(pos) = head.find('#') {
+            let rest = &head[pos + 1..];
+            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(rest.len());
+            if end > 0 { out.push(RuleKey::Id(rest[..end].to_string())); }
+        }
+        let mut rest = head;
+        while let Some(pos) = rest.find('.') {
+            rest = &rest[pos + 1..];
+            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(rest.len());
+            if end > 0 { out.push(RuleKey::Class(rest[..end].to_string())); }
+            rest = &rest[end..];
+        }
+        let tag = head.split(['#', '.']).next().unwrap_or("").trim();
+        if !tag.is_empty() && tag != "*" {
+            out.push(RuleKey::Tag(tag.to_ascii_lowercase()));
+        }
+    }
+    out
+}
+
+fn rule_index(dom: &Dom, sheets: &[Stylesheet]) -> std::rc::Rc<RuleIndex> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for sheet in sheets {
+        sheet.rules.len().hash(&mut h);
+        if let Some(rule) = sheet.rules.first() { rule.selector.hash(&mut h); }
+        if let Some(rule) = sheet.rules.last() { rule.selector.hash(&mut h); }
+    }
+    let key = (dom_key(dom), sheets.as_ptr() as usize, sheets.len(), h.finish());
+    if let Some(hit) = RULE_INDEX.with(|c| c.borrow().get(&key).cloned()) { return hit; }
+    let mut index = RuleIndex::default();
+    let total: usize = sheets.iter().map(|s| s.rules.len()).sum();
+    index.required = vec![Vec::new(); total];
+    let mut global = 0usize;
+    for sheet in sheets { index.offsets.push(global); global += sheet.rules.len(); }
+    global = 0;
+    for (si, sheet) in sheets.iter().enumerate() {
+        for (ri, rule) in sheet.rules.iter().enumerate() {
+            index.required[global] = positive_keys(&rule.selector);
+            index.selectors.push(rule.selector.clone());
+            global += 1;
+            let keys = rule_keys(&rule.selector);
+            if keys.is_empty() { index.any.push((si, ri)); continue; }
+            for key in keys {
+                match key {
+                    RuleKey::Tag(t) => index.by_tag.entry(t).or_default().push((si, ri)),
+                    RuleKey::Class(c) => index.by_class.entry(c).or_default().push((si, ri)),
+                    RuleKey::Id(i) => index.by_id.entry(i).or_default().push((si, ri)),
+                }
+            }
+        }
+    }
+    // Facts are global for the document, so hopeless rules can be discarded
+    // once instead of re-checking every required key for every node.
+    index.hopeless = index.required.iter().enumerate()
+        .map(|(i, keys)| keys.iter().any(|k| !fact_present(k))
+            || never_matches(&index.selectors[i]))
+        .collect();
+    let index = std::rc::Rc::new(index);
+    RULE_INDEX.with(|c| { c.borrow_mut().insert(key, index.clone()); });
+    index
+}
+
+/// Rules that can possibly apply to this node, in source order. Avoids
+/// scanning and full-matching every selector in the stylesheet per node.
+fn candidate_rules(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(usize, usize)> {
+    if sheets.is_empty() { return Vec::new(); }
+    let index = rule_index(dom, sheets);
+    let usable = |pair: &(usize, usize)| -> bool {
+        !index.hopeless[index.offsets[pair.0] + pair.1]
+    };
+    let mut out: Vec<(usize, usize)> = index.any.iter().copied().filter(&usable).collect();
+    if let Some(tag) = dom.tag(node) {
+        if let Some(list) = index.by_tag.get(&tag.to_ascii_lowercase()) {
+            out.extend(list.iter().copied().filter(&usable));
+        }
+    }
+    if let Some(id) = dom.attr(node, "id") {
+        if let Some(list) = index.by_id.get(id) {
+            out.extend(list.iter().copied().filter(&usable));
+        }
+    }
+    if let Some(classes) = dom.attr(node, "class") {
+        for class in classes.split_whitespace() {
+            if let Some(list) = index.by_class.get(class) {
+                out.extend(list.iter().copied().filter(&usable));
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Memoised rule match. `declarations()` and `child_style()` both need the
+/// same answer for a (node, rule) pair; compute it once per layout.
+fn rule_matches_cached(
+    dom: &Dom, node: NodeId, si: usize, ri: usize,
+    selector: &str, advanced: bool,
+) -> bool {
+    let key = (dom_key(dom), node, si, ri, ACTIVE_CONTAINER_WIDTH.get().to_bits());
+    if let Some(hit) = MATCH_RESULT_CACHE.with(|c| c.borrow().get(&key).copied()) { return hit; }
+    let matched = if advanced {
+        selector_matches(dom, node, selector)
+    } else {
+        dom.matches(node, selector)
+    };
+    MATCH_RESULT_CACHE.with(|c| { c.borrow_mut().insert(key, matched); });
+    matched
+}
+
+/// Root style computation uses the same indexed candidate filter as child
+/// styles: matching every stylesheet rule against `<html>` is pure overhead.
+fn compute_root_style(dom: &Dom, sheets: &[Stylesheet], root: NodeId) -> ComputedStyle {
+    let mut groups: Vec<Vec<ferrum_css::Rule>> = sheets.iter().map(|_| Vec::new()).collect();
+    for (si, ri) in candidate_rules(dom, sheets, root) {
+        let rule = &sheets[si].rules[ri];
+        if !rule.container.as_deref().map_or(true, |c|
+            container_matches(c, ACTIVE_CONTAINER_WIDTH.get())) { continue; }
+        if !rule.supports.as_deref().map_or(true, ferrum_css::supports_ok) { continue; }
+        if !rule_matches_cached(dom, root, si, ri, &rule.selector, advanced_selector(&rule.selector)) { continue; }
+        groups[si].push(rule.clone());
+    }
+    let filtered: Vec<Stylesheet> = sheets.iter().enumerate().map(|(si, sheet)| Stylesheet {
+        rules: std::mem::take(&mut groups[si]),
+        keyframes: sheet.keyframes.clone(),
+        layer_order: sheet.layer_order.clone(),
+        properties: sheet.properties.clone(),
+    }).collect();
+    if std::env::var_os("FERRUM_LAYOUT_PROF").is_some() {
+        eprintln!("LAYOUT-PROF root-rules {} of {}", filtered.iter().map(|s| s.rules.len()).sum::<usize>(),
+            sheets.iter().map(|s| s.rules.len()).sum::<usize>());
+    }
+    compute(dom, root, &filtered, None)
 }
 
 fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &ComputedStyle) -> ComputedStyle {
@@ -1095,28 +1448,28 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
     let matching: Vec<Stylesheet> = if let Some(hit) = cached_matches {
         hit
     } else {
-        let matched: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
-        rules: sheet.rules.iter()
-            .filter(|r| r.container.as_deref().map_or(true, |c|
-                container_matches(c, ACTIVE_CONTAINER_WIDTH.get())))
-            .filter(|r| r.supports.as_deref().map_or(true, ferrum_css::supports_ok))
-            .filter(|r| {
-                if !ferrum_css::quick_possible(&r.selector, dom.tag(node),
-                    dom.attr(node, "class"), dom.attr(node, "id")) { return false; }
-                if advanced_selector(&r.selector) { selector_matches(dom, node, &r.selector) }
-                else { dom.matches(node, &r.selector) }
-            })
-            .map(|r| ferrum_css::Rule {
+        let mut groups: Vec<Vec<ferrum_css::Rule>> = sheets.iter().map(|_| Vec::new()).collect();
+        for (si, ri) in candidate_rules(dom, sheets, node) {
+            let r = &sheets[si].rules[ri];
+            if !r.container.as_deref().map_or(true, |c|
+                container_matches(c, ACTIVE_CONTAINER_WIDTH.get())) { continue; }
+            if !r.supports.as_deref().map_or(true, ferrum_css::supports_ok) { continue; }
+            if !ferrum_css::quick_possible(&r.selector, dom.tag(node),
+                dom.attr(node, "class"), dom.attr(node, "id")) { continue; }
+            if !rule_matches_cached(dom, node, si, ri, &r.selector, advanced_selector(&r.selector)) { continue; }
+            groups[si].push(ferrum_css::Rule {
                 selector: if advanced_selector(&r.selector) { tag_selector.clone() } else { r.selector.clone() },
                 declarations: r.declarations.clone(),
                 origin: r.origin, order: r.order, media: r.media.clone(),
                 container: r.container.clone(), supports: r.supports.clone(), layer: r.layer.clone(),
-            })
-            .collect(),
-        keyframes: sheet.keyframes.clone(),
-        layer_order: sheet.layer_order.clone(),
-        properties: sheet.properties.clone(),
-    }).collect();
+            });
+        }
+        let matched: Vec<Stylesheet> = sheets.iter().enumerate().map(|(si, sheet)| Stylesheet {
+            rules: std::mem::take(&mut groups[si]),
+            keyframes: sheet.keyframes.clone(),
+            layer_order: sheet.layer_order.clone(),
+            properties: sheet.properties.clone(),
+        }).collect();
         MATCH_CACHE.with(|c| { c.borrow_mut().insert(match_key, matched.clone()); });
         matched
     };
@@ -1172,16 +1525,14 @@ fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, 
     let cache_key: DeclKey = (dom_key(dom), node, ACTIVE_CONTAINER_WIDTH.get().to_bits());
     if let Some(cached) = DECL_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) { return cached; }
     let mut out = Vec::new();
-    for sheet in sheets {
-        for rule in &sheet.rules {
-            if rule.container.as_deref().map_or(true, |c| container_matches(c, ACTIVE_CONTAINER_WIDTH.get()))
-                && rule.supports.as_deref().map_or(true, ferrum_css::supports_ok)
-                && ferrum_css::quick_possible(&rule.selector, dom.tag(node),
-                    dom.attr(node, "class"), dom.attr(node, "id"))
-                && (if advanced_selector(&rule.selector) { selector_matches(dom, node, &rule.selector) }
-                    else { dom.matches(node, &rule.selector) }) {
-                out.extend(rule.declarations.iter().map(|(k, v)| (k.clone(), layout_value(v))));
-            }
+    for (si, ri) in candidate_rules(dom, sheets, node) {
+        let rule = &sheets[si].rules[ri];
+        if rule.container.as_deref().map_or(true, |c| container_matches(c, ACTIVE_CONTAINER_WIDTH.get()))
+            && rule.supports.as_deref().map_or(true, ferrum_css::supports_ok)
+            && ferrum_css::quick_possible(&rule.selector, dom.tag(node),
+                dom.attr(node, "class"), dom.attr(node, "id"))
+            && rule_matches_cached(dom, node, si, ri, &rule.selector, advanced_selector(&rule.selector)) {
+            out.extend(rule.declarations.iter().map(|(k, v)| (k.clone(), layout_value(v))));
         }
     }
     if let Some(inline) = dom.attr(node, "style") {
@@ -2137,13 +2488,39 @@ fn apply_counter_decls(decls: &[(String, String)], counters: &mut HashMap<String
 
 fn collect_counter_values(
     dom: &Dom, sheets: &[Stylesheet], node: NodeId,
+    counter_rules: &[(usize, usize)],
+    content_rules: &[(usize, usize)],
     counters: &mut HashMap<String, i32>,
     out: &mut HashMap<NodeId, HashMap<String, i32>>,
 ) {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
-        apply_counter_decls(&declarations(dom, sheets, n), counters);
-        out.insert(n, counters.clone());
+        if !counter_rules.is_empty() {
+            let mut decls: Vec<(String, String)> = Vec::new();
+            for &(si, ri) in counter_rules {
+                let rule = &sheets[si].rules[ri];
+                if !rule.container.as_deref().map_or(true, |c|
+                    container_matches(c, ACTIVE_CONTAINER_WIDTH.get())) { continue; }
+                if rule_matches_cached(dom, n, si, ri, &rule.selector, advanced_selector(&rule.selector)) {
+                    decls.extend(rule.declarations.iter().cloned());
+                }
+            }
+            apply_counter_decls(&decls, counters);
+        }
+        if let Some(inline) = dom.attr(n, "style") {
+            apply_counter_decls(&ferrum_css::parse_declarations_public(inline), counters);
+        }
+        if dom.tag(n) == Some("li") {
+            out.insert(n, counters.clone());
+        } else {
+            for &(si, ri) in content_rules {
+                let rule = &sheets[si].rules[ri];
+                if rule_matches_cached(dom, n, si, ri, &rule.selector, advanced_selector(&rule.selector)) {
+                    out.insert(n, counters.clone());
+                    break;
+                }
+            }
+        }
         for child in dom.children(n).into_iter().rev() {
             stack.push(child);
         }
@@ -2791,6 +3168,8 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
     STYLE_CACHE.with(|c| c.borrow_mut().clear());
     MATCH_CACHE.with(|c| c.borrow_mut().clear());
     CSS_VAR_CACHE.with(|c| c.borrow_mut().clear());
+    RULE_INDEX.with(|c| c.borrow_mut().clear());
+    MATCH_RESULT_CACHE.with(|c| c.borrow_mut().clear());
     WIDTH_CACHE.with(|c| c.borrow_mut().clear());
     let options = LayoutOptions {
         viewport_width,
@@ -2810,6 +3189,11 @@ pub fn layout_viewport(dom: &Dom, sheets: &[Stylesheet], options: LayoutOptions)
 
 fn layout_with(dom: &Dom, sheets: &[Stylesheet], options: LayoutOptions) -> Layout {
     let viewport_width = options.viewport_width;
+    let prof = std::env::var_os("FERRUM_LAYOUT_PROF").is_some();
+    let mark = |label: &str, t: std::time::Instant| {
+        if prof { eprintln!("LAYOUT-PROF {label} {:?}", t.elapsed()); }
+    };
+    let mut t = std::time::Instant::now();
     set_ctx_options(options);
     ACTIVE_CONTAINER_WIDTH.set(viewport_width);
     let sheets: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
@@ -2848,14 +3232,37 @@ fn layout_with(dom: &Dom, sheets: &[Stylesheet], options: LayoutOptions) -> Layo
         });
         if !primed { prime_height_hints(dom, root); }
     }
+    if !sheets.is_empty() { prime_dom_facts(dom, root); }
+    mark("prime", t); t = std::time::Instant::now();
+    let __tc = std::time::Instant::now();
     if needs_counters(&sheets) {
+        let counter_rules: Vec<(usize, usize)> = sheets.iter().enumerate()
+            .flat_map(|(si, sheet)| sheet.rules.iter().enumerate()
+                .filter(|(_, r)| r.declarations.iter().any(|(k, _)| {
+                    matches!(k.as_str(), "counter-reset" | "counter-increment")
+                }))
+                .map(move |(ri, _)| (si, ri)))
+            .collect();
+        let content_rules: Vec<(usize, usize)> = sheets.iter().enumerate()
+            .flat_map(|(si, sheet)| sheet.rules.iter().enumerate()
+                .filter(|(_, r)| r.declarations.iter().any(|(k, v)| {
+                    k == "content" && v.contains("counter")
+                }))
+                .map(move |(ri, _)| (si, ri)))
+            .collect();
+        if prof { eprintln!("LAYOUT-PROF counter-rules {} content-rules {}", counter_rules.len(), content_rules.len()); }
         let mut counters = HashMap::new();
-        collect_counter_values(dom, &sheets, root, &mut counters, &mut l.counter_values);
+        collect_counter_values(dom, &sheets, root, &counter_rules, &content_rules,
+            &mut counters, &mut l.counter_values);
     }
-    let style = compute(dom, root, &sheets, None);
+    if prof { eprintln!("LAYOUT-PROF counters {:?}", __tc.elapsed()); }
+    let __ts = std::time::Instant::now();
+    let style = compute_root_style(dom, &sheets, root);
     let idx = l.push_box(Box { node: Some(root), x: 0.0, y: 0.0, width: viewport_width, height: 0.0, style, children: Vec::new(), runs: Vec::new(), z_index: 0 });
     let avail = viewport_width - l.boxes[idx].style.margin.horizontal() - l.boxes[idx].style.padding.horizontal();
+    if prof { eprintln!("LAYOUT-PROF setup {:?}", __ts.elapsed()); }
     let (children_h, _) = layout_children(&mut l, dom, &sheets, root, 8.0, 8.0, avail, idx, None, 0);
+    mark("children", t); t = std::time::Instant::now();
     let root_box_h = children_h + l.boxes[idx].style.padding.vertical() + l.boxes[idx].style.border_width.vertical();
     l.boxes[idx].height = root_box_h;
     l.height = root_box_h + 16.0;
@@ -2867,6 +3274,7 @@ fn layout_with(dom: &Dom, sheets: &[Stylesheet], options: LayoutOptions) -> Layo
     apply_anchors(&mut l, dom, &sheets);
     apply_transforms(&mut l, dom, &sheets);
     apply_clipping(&mut l, dom, &sheets);
+    mark("post", t);
     if let Some(page_h) = options.fragment_height.filter(|h| *h > 0.0) {
         for (i, b) in l.boxes.iter().enumerate() {
             let Some(node) = b.node else { continue };

@@ -43,9 +43,13 @@
 ## Рендер
 - Собственный RGBA-растеризатор: прямоугольники, границы, линии, blended alpha,
   скругления, тени, text-shadow, пунктирные границы.
-- Таблицы, формы (input/button/textarea/select/checkbox), flexbox, базовый grid,
-  позиционирование relative/absolute, overflow hidden/ellipsis, CSS-переменные.
-- Фоновые изображения и video poster (первый кадр).
+- Таблицы (colspan/rowspan/caption), формы (input/button/textarea/select/checkbox),
+  flexbox (wrap/gap), grid (areas/place-items), позиционирование
+  relative/absolute/sticky/fixed, overflow/clip-path/mask, CSS-переменные.
+- Псевдоэлементы, счётчики, @media, @keyframes и интерполяция анимаций.
+- SVG: rect/circle/ellipse/line/polyline/polygon/path (дуги и кривые), text,
+  image/use, градиенты, transform/filter.
+- Фоновые изображения, object-fit, анимации и video poster (первый кадр).
 - TTF-шрифты через `fontdue` с кириллицей и символами, кэш глифов,
   реальные метрики и переносы строк.
 

@@ -196,6 +196,17 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
             }
         }
     }
+    // srcset / image-set candidates are resolved after layout.
+    for source in &layout.image_sources {
+        if interp.dom.attr(source.node, "src") == Some(source.chosen.as_str()) { continue; }
+        if let Ok(u) = base.join(&source.chosen) {
+            if let Ok(r) = client.get(&u.to_string()) {
+                if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
+                    images.insert(source.node, img);
+                }
+            }
+        }
+    }
     let mut svg_images = HashMap::new();
     let mut svg_handles = Vec::new();
     for img in &layout.svg_images {

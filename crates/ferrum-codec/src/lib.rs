@@ -134,6 +134,29 @@ pub fn decode_wav(data: &[u8]) -> Result<Audio, CodecError> {
     Ok(Audio { sample_rate, channels, bits, samples: pcm })
 }
 
+impl Audio {
+    /// Serialize to a valid 16-bit PCM WAV buffer.
+    pub fn to_wav(&self) -> Vec<u8> {
+        let data_len = self.samples.len() * 2;
+        let mut out = Vec::with_capacity(44 + data_len);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36u32 + data_len as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&self.channels.to_le_bytes());
+        out.extend_from_slice(&self.sample_rate.to_le_bytes());
+        let byte_rate = self.sample_rate as u32 * self.channels as u32 * 2;
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&(self.channels * 2).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for s in &self.samples { out.extend_from_slice(&s.to_le_bytes()); }
+        out
+    }
+}
+
 /// Mix samples down to mono for a simple PCM player.
 pub fn to_mono(audio: &Audio) -> Vec<i16> {
     if audio.channels <= 1 { return audio.samples.clone(); }

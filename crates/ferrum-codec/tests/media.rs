@@ -7,6 +7,10 @@ fn mp3_and_mp4() {
         Media::Audio(a) => {
             assert_eq!(a.sample_rate, 44100);
             assert!(a.samples.len() > 1000);
+            let wav = a.to_wav();
+            assert_eq!(&wav[..4], b"RIFF");
+            let back = ferrum_codec::decode("audio/wav", &wav).unwrap();
+            match back { Media::Audio(b) => assert_eq!(b.samples.len(), a.samples.len()), _ => panic!() }
         }
         _ => panic!("expected audio"),
     }

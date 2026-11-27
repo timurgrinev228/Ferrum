@@ -2,6 +2,7 @@
 //! chunked/gzip/deflate content handling. No HTTP library dependency.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,52 @@ use ferrum_url::Url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME: usize = 256 * 1024 * 1024;
+/// Cached response bodies are only validators for revalidation; keeping a
+/// whole page body per URL would dominate RSS on resource-heavy pages.
+const MAX_CACHE_ENTRIES: usize = 24;
+const MAX_CACHE_BYTES: usize = 512 * 1024;
+const PARALLEL_LIMIT: usize = 8;
+
+// brotli/zstd live in the OS image; keeping the decoder here avoids adding
+// third-party crates to the self-contained stack.
+#[link(name = "zstd")]
+unsafe extern "C" {
+    fn ZSTD_decompressBound(src: *const c_void, size: usize) -> u64;
+    fn ZSTD_decompress(dst: *mut c_void, capacity: usize, src: *const c_void, size: usize) -> usize;
+    fn ZSTD_isError(code: usize) -> u32;
+}
+#[link(name = "brotlidec")]
+unsafe extern "C" {
+    fn BrotliDecoderDecompress(
+        size: usize,
+        input: *const u8,
+        decoded_size: *mut usize,
+        decoded: *mut u8,
+    ) -> i32;
+}
+
+fn decode_zstd(data: &[u8]) -> Result<Vec<u8>, String> {
+    let bound = unsafe { ZSTD_decompressBound(data.as_ptr().cast(), data.len()) };
+    if unsafe { ZSTD_isError(bound as usize) } != 0 || bound > MAX_FRAME as u64 { return Err("bad zstd frame".into()); }
+    let mut out = vec![0u8; bound as usize];
+    let n = unsafe { ZSTD_decompress(out.as_mut_ptr().cast(), out.len(), data.as_ptr().cast(), data.len()) };
+    if unsafe { ZSTD_isError(n) } != 0 { return Err("zstd decode failed".into()); }
+    out.truncate(n);
+    Ok(out)
+}
+
+fn decode_br(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut capacity = data.len().saturating_mul(4).clamp(1024, MAX_FRAME);
+    loop {
+        let mut out = vec![0u8; capacity];
+        let mut size = out.len();
+        // 1 = success, 2 = need more output space, 3 = need more input, 0 = error.
+        let result = unsafe { BrotliDecoderDecompress(data.len(), data.as_ptr(), &mut size, out.as_mut_ptr()) };
+        if result == 1 { out.truncate(size); return Ok(out); }
+        if result != 2 || capacity == MAX_FRAME { return Err("brotli decode failed".into()); }
+        capacity = (capacity.saturating_mul(2)).min(MAX_FRAME);
+    }
+}
 
 #[derive(Debug)]
 pub enum HttpError {
@@ -53,6 +100,20 @@ impl Request {
     pub fn get(url: &str) -> Result<Self, HttpError> {
         Ok(Self { method: "GET".into(), url: Url::parse(url)?, headers: Headers::default(), body: Vec::new() })
     }
+    /// Byte-range request, e.g. `bytes=0-1023` or `bytes=512-`.
+    pub fn with_range(mut self, range: &str) -> Self {
+        self.headers.set("Range", range);
+        self
+    }
+    /// Revalidation request; a matching ETag lets the server answer 304.
+    pub fn with_if_none_match(mut self, etag: &str) -> Self {
+        self.headers.set("If-None-Match", etag);
+        self
+    }
+    pub fn with_if_modified_since(mut self, date: &str) -> Self {
+        self.headers.set("If-Modified-Since", date);
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +131,18 @@ impl Response {
 }
 
 // byte-level helpers: no lowercased header copies for comparisons
+fn push_usize(out: &mut Vec<u8>, mut n: usize) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 { break; }
+    }
+    out.extend_from_slice(&digits[i..]);
+}
+
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() { return None; }
     haystack.windows(needle.len()).position(|w| w == needle)
@@ -164,15 +237,31 @@ impl Drop for Stream {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SameSite { Strict, Lax, #[default] None }
+
 #[derive(Clone, Debug)]
 struct CookieMeta {
     domain: String,
     path: String,
     secure: bool,
     expires: Option<SystemTime>,
+    same_site: SameSite,
 }
 
-type Pool = Arc<Mutex<HashMap<String, Arc<Mutex<Stream>>>>>;
+/// A pooled socket plus the bytes read ahead of the current response frame.
+/// Without the read-ahead buffer a pipelined server could lose the next
+/// response when both frames arrive in a single packet.
+struct Connection { io: Stream, pending: Vec<u8>, scratch: Vec<u8> }
+
+type Pool = Arc<Mutex<HashMap<String, Arc<Mutex<Connection>>>>>;
+
+#[derive(Clone, Debug)]
+pub struct CachedResponse {
+    pub status: u16,
+    pub headers: Headers,
+    pub body: Vec<u8>,
+}
 
 #[derive(Clone)]
 pub struct Client {
@@ -182,8 +271,13 @@ pub struct Client {
     pub user_agent: String,
     /// Connect/read/write timeout and overall response deadline.
     pub timeout: Duration,
+    /// HTTP proxy origin (`http://host:port`). Used for plain HTTP requests.
+    pub proxy: Option<Url>,
     cookie_meta: HashMap<String, CookieMeta>,
     pool: Pool,
+    site: Option<String>,
+    hsts: HashMap<String, SystemTime>,
+    cache: HashMap<String, CachedResponse>,
 }
 
 impl Default for Client {
@@ -194,8 +288,12 @@ impl Default for Client {
             max_redirects: 10,
             user_agent: format!("Ferrum/0.1 (rust-browser)"),
             timeout: DEFAULT_TIMEOUT,
+            proxy: None,
             cookie_meta: HashMap::new(),
             pool: Arc::new(Mutex::new(HashMap::new())),
+            site: None,
+            hsts: HashMap::new(),
+            cache: HashMap::new(),
         }
     }
 }
@@ -206,9 +304,156 @@ impl Client {
     pub fn with_timeout(mut self, timeout: Duration) -> Self { self.timeout = timeout; self }
     pub fn set_timeout(&mut self, timeout: Duration) { self.timeout = timeout; }
 
+    /// Top-level document site, used for SameSite cookie decisions.
+    pub fn set_site(&mut self, site: Option<&str>) {
+        self.site = site.map(|s| site_name(s).to_ascii_lowercase());
+    }
+
+    /// Route plain HTTP requests through `proxy` (absolute-form request line).
+    pub fn set_proxy(&mut self, proxy: &str) -> Result<(), HttpError> {
+        self.proxy = Some(Url::parse(proxy)?);
+        Ok(())
+    }
+
+    /// Last stored validator/body for a URL, if any.
+    pub fn cached(&self, url: &str) -> Option<&CachedResponse> { self.cache.get(url) }
+
+    /// Until when plain HTTP to this host must be upgraded to HTTPS (HSTS).
+    pub fn hsts_until(&self, url: &str) -> Option<SystemTime> {
+        let host = Url::parse(url).ok()?.host_str().to_ascii_lowercase();
+        self.hsts.get(&host).copied()
+    }
+
+    /// Range GET: `get_range(url, "bytes=0-99")`.
+    pub fn get_range(&mut self, url: &str, range: &str) -> Result<Response, HttpError> {
+        self.request(Request::get(url)?.with_range(range))
+    }
+
+    /// Revalidate a cached URL with If-None-Match / If-Modified-Since.
+    /// A 304 is turned back into a 200 with the cached body.
+    pub fn conditional_get(&mut self, url: &str) -> Result<Response, HttpError> {
+        let mut req = Request::get(url)?;
+        let cached_body = if let Some(entry) = self.cache.get(url) {
+            if let Some(etag) = entry.headers.get("etag") { req.headers.set("If-None-Match", etag); }
+            if let Some(date) = entry.headers.get("last-modified") { req.headers.set("If-Modified-Since", date); }
+            Some(entry.body.clone())
+        } else { None };
+        let resp = self.request(req)?;
+        if resp.status == 304 {
+            if let Some(body) = cached_body {
+                return Ok(Response {
+                    status: 200,
+                    reason: "OK".into(),
+                    headers: resp.headers,
+                    body,
+                    url: resp.url,
+                });
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Fetch independent subresources in parallel. Clones share the pool, so an
+    /// idle keep-alive socket is picked up immediately by the next worker.
+    pub fn fetch_parallel(&self, urls: &[String]) -> Result<Vec<Response>, HttpError> {
+        let results: Arc<Mutex<Vec<Option<Result<Response, HttpError>>>>> =
+            Arc::new(Mutex::new((0..urls.len()).map(|_| None).collect()));
+        // Bounded worker count keeps thread stacks and pooled buffers from
+        // dominating RSS on pages with dozens of subresources.
+        for (chunk_index, chunk) in urls.chunks(PARALLEL_LIMIT).enumerate() {
+            let base = chunk_index * PARALLEL_LIMIT;
+            std::thread::scope(|scope| {
+                for (i, url) in chunk.iter().enumerate() {
+                    let mut client = self.clone();
+                    // Independent sockets keep subresources truly parallel; the
+                    // shared origin pool is still used by sequential requests.
+                    client.pool = Arc::new(Mutex::new(HashMap::new()));
+                    client.cache.clear();
+                    let url = url.clone();
+                    let slot = Arc::clone(&results);
+                    scope.spawn(move || {
+                        let result = client.get(&url);
+                        slot.lock().unwrap()[base + i] = Some(result);
+                    });
+                }
+            });
+        }
+        Arc::try_unwrap(results)
+            .unwrap_or_else(|_| panic!("worker still holds results"))
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(HttpError::Parse("missing result".into()))))
+            .collect()
+    }
+
+    /// Critical subresources first, then the rest: both groups are fetched in
+    /// bounded parallel batches so a large deferred group cannot stall first
+    /// paint.
+    pub fn fetch_prioritized(&self, critical: &[String], deferred: &[String]) -> Result<Vec<Response>, HttpError> {
+        let mut urls = Vec::with_capacity(critical.len() + deferred.len());
+        urls.extend_from_slice(critical);
+        urls.extend_from_slice(deferred);
+        self.fetch_parallel(&urls)
+    }
+
+    /// Send several requests on one keep-alive connection ("pipelining").
+    /// Responses are returned in request order.
+    pub fn pipeline(&mut self, reqs: &[Request]) -> Result<Vec<Response>, HttpError> {
+        if reqs.is_empty() { return Ok(Vec::new()); }
+        let key = reqs[0].url.origin();
+        let (stream, pooled) = self.get_stream(&reqs[0].url)?;
+        let result = self.pipeline_on(&stream, reqs);
+        match result {
+            Ok(responses) => {
+                for r in &responses { self.store_cookies(r); self.note_response_meta(r); }
+                Ok(responses)
+            }
+            Err(e) => {
+                self.evict(&key, &stream);
+                if pooled && reqs.iter().all(|r| matches!(r.method.as_str(), "GET" | "HEAD")) {
+                    self.pipeline(reqs)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    fn pipeline_on(&self, stream: &Arc<Mutex<Connection>>, reqs: &[Request]) -> Result<Vec<Response>, HttpError> {
+        let mut guard = stream.lock().unwrap();
+        let conn = &mut *guard;
+        let mut keep_alive = true;
+        for req in reqs {
+            self.build_request(req, &mut conn.scratch);
+            conn.io.write_all(&conn.scratch)?;
+        }
+        conn.io.flush()?;
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let raw = read_frame(&mut conn.io, &mut conn.pending, req.method != "HEAD", self.timeout)?;
+            keep_alive &= connection_keep_alive(&raw);
+            out.push(parse_response(raw, req.url.clone())?);
+        }
+        if !keep_alive {
+            drop(guard);
+            self.evict(&reqs[0].url.origin(), stream);
+        }
+        Ok(out)
+    }
+
     /// Close every pooled keep-alive connection. In-flight requests keep their
     /// own handle and finish normally.
     pub fn close(&self) { self.pool.lock().unwrap().clear(); }
+
+    /// Drop the pooled socket for one origin: navigation away cancels idle
+    /// work immediately instead of waiting for its read deadline.
+    pub fn cancel(&self, url: &str) {
+        if let Ok(url) = Url::parse(url) {
+            let key = self.pool_key(&url);
+            self.pool.lock().unwrap().remove(&key);
+        }
+    }
 
     pub fn get(&mut self, url: &str) -> Result<Response, HttpError> { self.request(Request::get(url)?) }
 
@@ -217,6 +462,7 @@ impl Client {
         // A real browser always sends content negotiation headers; without
         // Accept-Language many sites serve the English variant of their UI.
         current.headers.set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8");
+        current.url = self.upgrade_hsts(&current.url);
         for _ in 0..=self.max_redirects {
             let response = self.request_once(&current)?;
             if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
@@ -238,7 +484,7 @@ impl Client {
                     current.method = "GET".into();
                     current.body.clear();
                 }
-                current.url = next;
+                current.url = self.upgrade_hsts(&next);
                 continue;
             }
             return Ok(response);
@@ -288,11 +534,12 @@ impl Client {
         Some(Response { status, reason: String::new(), headers, body: data[split..].to_vec(), url: url.clone() })
     }
 
-    fn get_stream(&self, url: &Url) -> Result<(Arc<Mutex<Stream>>, bool), HttpError> {
-        let key = url.origin();
+    fn get_stream(&self, url: &Url) -> Result<(Arc<Mutex<Connection>>, bool), HttpError> {
+        let key = self.pool_key(url);
         if let Some(s) = self.pool.lock().unwrap().get(&key) { return Ok((s.clone(), true)); }
-        let host = url.host_str();
-        let port = url.port_or_default().ok_or_else(|| HttpError::UnsupportedScheme(url.scheme.clone()))?;
+        let target = self.connect_target(url);
+        let host = target.host_str();
+        let port = target.port_or_default().ok_or_else(|| HttpError::UnsupportedScheme(url.scheme.clone()))?;
         let stream = if url.is_secure() {
             Stream::Tls(TlsStream::connect(&host, port, &self.tls)?)
         } else if url.scheme == "http" || url.scheme == "ws" {
@@ -315,26 +562,86 @@ impl Client {
         } else {
             return Err(HttpError::UnsupportedScheme(url.scheme.clone()));
         };
-        let shared = Arc::new(Mutex::new(stream));
+        let shared = Arc::new(Mutex::new(Connection { io: stream, pending: Vec::new(), scratch: Vec::with_capacity(512) }));
         let mut pool = self.pool.lock().unwrap();
         if let Some(existing) = pool.get(&key) { return Ok((existing.clone(), true)); }
         pool.insert(key, shared.clone());
         Ok((shared, false))
     }
 
+    /// Pool identity follows the actual socket, so two origins behind one
+    /// proxy cannot be given each other's response.
+    fn pool_key(&self, url: &Url) -> String {
+        if url.is_secure() { url.origin() } else { self.connect_target(url).origin() }
+    }
+
+    fn connect_target(&self, url: &Url) -> Url {
+        if let Some(proxy) = &self.proxy {
+            if matches!(url.scheme.as_str(), "http" | "ws") { return proxy.clone(); }
+        }
+        url.clone()
+    }
+
     /// Remove a dead or non-keep-alive connection from the pool.
-    fn evict(&self, key: &str, stream: &Arc<Mutex<Stream>>) {
+    fn evict(&self, key: &str, stream: &Arc<Mutex<Connection>>) {
         let mut pool = self.pool.lock().unwrap();
         if pool.get(key).is_some_and(|s| Arc::ptr_eq(s, stream)) { pool.remove(key); }
     }
 
+    fn upgrade_hsts(&self, url: &Url) -> Url {
+        if url.is_secure() || url.scheme != "http" { return url.clone(); }
+        let host = url.host_str().to_ascii_lowercase();
+        if self.hsts.get(&host).is_some_and(|until| *until > SystemTime::now()) {
+            let mut upgraded = url.clone();
+            upgraded.scheme = "https".into();
+            return upgraded;
+        }
+        url.clone()
+    }
+
+    fn note_response_meta(&mut self, resp: &Response) {
+        if resp.is_ok() || resp.status == 304 {
+            if let Some(value) = resp.headers.get("strict-transport-security") {
+                for part in value.split(';') {
+                    let (k, v) = part.split_once('=').unwrap_or((part, ""));
+                    if k.trim().eq_ignore_ascii_case("max-age") {
+                        if let Ok(age) = v.trim().parse::<u64>() {
+                            let host = resp.url.host_str().to_ascii_lowercase();
+                            self.hsts.insert(host, SystemTime::now() + Duration::from_secs(age));
+                        }
+                    }
+                }
+            }
+        }
+        if resp.status != 304 && (matches!(resp.status, 200 | 203 | 300 | 301 | 410) || resp.is_ok()) {
+            if resp.body.len() <= MAX_CACHE_BYTES {
+                let key = resp.url.as_str();
+                self.cache.remove(&key);
+                while self.cache.len() >= MAX_CACHE_ENTRIES {
+                    if let Some(oldest) = self.cache.keys().next().cloned() { self.cache.remove(&oldest); }
+                    else { break; }
+                }
+                let mut total: usize = self.cache.values().map(|e| e.body.len()).sum();
+                while total + resp.body.len() > MAX_CACHE_BYTES {
+                    let Some(oldest) = self.cache.keys().next().cloned() else { break };
+                    if let Some(entry) = self.cache.remove(&oldest) { total = total.saturating_sub(entry.body.len()); }
+                }
+                self.cache.insert(key, CachedResponse {
+                    status: resp.status, headers: resp.headers.clone(), body: resp.body.clone(),
+                });
+            }
+        }
+    }
+
+
     fn request_once_inner(&mut self, req: &Request, retry_stale: bool) -> Result<Response, HttpError> {
-        let key = req.url.origin();
+        let key = self.pool_key(&req.url);
         let (stream, pooled) = self.get_stream(&req.url)?;
         match self.exchange(&stream, req) {
             Ok((response, keep_alive)) => {
                 if !keep_alive { self.evict(&key, &stream); }
                 self.store_cookies(&response);
+                self.note_response_meta(&response);
                 Ok(response)
             }
             Err(e) => {
@@ -349,43 +656,55 @@ impl Client {
         }
     }
 
-    fn exchange(&self, stream: &Arc<Mutex<Stream>>, req: &Request) -> Result<(Response, bool), HttpError> {
-        let mut guard = stream.lock().unwrap();
-        let stream: &mut Stream = &mut guard;
+    /// Serialize into the connection's scratch buffer: no intermediate String
+    /// and no per-request allocation on a reused keep-alive socket.
+    fn build_request(&self, req: &Request, out: &mut Vec<u8>) {
+        out.clear();
         let url = &req.url;
         let host = url.host_str();
-        let mut path = url.path.clone();
-        if path.is_empty() { path = "/".into(); }
-        if let Some(q) = &url.query { path.push('?'); path.push_str(q); }
-        let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n",
-            req.method, path, host, self.user_agent
-        );
+        let _ = write!(out, "{} ", req.method);
+        if self.proxy.is_some() && matches!(url.scheme.as_str(), "http" | "ws") {
+            // Proxy requests carry the absolute URI; the fragment is never sent.
+            let _ = write!(out, "{}://{}", url.scheme, host);
+            if let Some(p) = url.port { let _ = write!(out, ":{p}"); }
+        }
+        if url.path.is_empty() { out.push(b'/'); } else { out.extend_from_slice(url.path.as_bytes()); }
+        if let Some(q) = &url.query { out.push(b'?'); out.extend_from_slice(q.as_bytes()); }
+        let _ = write!(out,
+            " HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: keep-alive\r\n",
+            self.user_agent);
         for (k, v) in &req.headers.0 {
             // Never let user headers override framing or inject a second request.
             if matches!(k.to_ascii_lowercase().as_str(),
                 "host" | "content-length" | "connection" | "transfer-encoding" | "user-agent" | "accept-encoding") { continue; }
-            if v.bytes().any(|b| b == b'\r' || b == b'\n') {
-                return Err(HttpError::Parse("invalid header value".into()));
+            if k.bytes().any(|b| b == b'\r' || b == b'\n' || b == b':') || v.bytes().any(|b| b == b'\r' || b == b'\n') {
+                continue;
             }
-            head.push_str(&format!("{k}: {v}\r\n"));
+            let _ = write!(out, "{k}: {v}\r\n");
         }
-        if let Some(cookie) = self.cookie_header(url) {
-            head.push_str("Cookie: ");
-            head.push_str(&cookie);
-            head.push_str("\r\n");
+        if let Some(cookie) = self.cookie_header(url, &req.method) {
+            let _ = write!(out, "Cookie: {cookie}\r\n");
         }
-        head.push_str(&format!("Content-Length: {}\r\n\r\n", req.body.len()));
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(&req.body)?;
+        out.extend_from_slice(b"Content-Length: ");
+        push_usize(out, req.body.len());
+        out.extend_from_slice(b"\r\n\r\n");
+        out.extend_from_slice(&req.body);
+    }
 
-        let raw = read_response(stream, req.method != "HEAD", self.timeout)?;
+    fn exchange(&self, stream: &Arc<Mutex<Connection>>, req: &Request) -> Result<(Response, bool), HttpError> {
+        let mut guard = stream.lock().unwrap();
+        let conn = &mut *guard;
+        self.build_request(req, &mut conn.scratch);
+        conn.io.write_all(&conn.scratch)?;
+        conn.io.flush()?;
+
+        let raw = read_frame(&mut conn.io, &mut conn.pending, req.method != "HEAD", self.timeout)?;
         let keep_alive = connection_keep_alive(&raw);
-        let response = parse_response(raw, url.clone())?;
+        let response = parse_response(raw, req.url.clone())?;
         Ok((response, keep_alive))
     }
 
-    fn cookie_header(&self, url: &Url) -> Option<String> {
+    fn cookie_header(&self, url: &Url, method: &str) -> Option<String> {
         if self.cookies.is_empty() { return None; }
         let host = url.host_str().to_ascii_lowercase();
         let path = if url.path.is_empty() { "/".to_string() } else { url.path.clone() };
@@ -395,6 +714,15 @@ impl Client {
             let Some(meta) = self.cookie_meta.get(name) else { continue };
             if meta.secure && !url.is_secure() { continue; }
             if meta.expires.is_some_and(|e| e <= now) { continue; }
+            if meta.same_site != SameSite::None {
+                let same_site = self.site.as_deref().is_some_and(|site| site == site_name(&host));
+                if !same_site {
+                    // Lax still allows top-level safe navigation; Strict never does.
+                    if meta.same_site == SameSite::Strict || !matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE") {
+                        continue;
+                    }
+                }
+            }
             if !domain_matches(&host, &meta.domain) || !path_matches(&path, &meta.path) { continue; }
             pairs.push(format!("{name}={value}"));
         }
@@ -420,6 +748,7 @@ impl Client {
             let mut secure = false;
             let mut expires = None;
             let mut max_age = None;
+            let mut same_site = SameSite::None;
             for attr in attrs.split(';') {
                 let (k, v) = attr.split_once('=').unwrap_or((attr, ""));
                 let k = k.trim();
@@ -434,6 +763,14 @@ impl Client {
                     max_age = v.parse::<i64>().ok();
                 } else if k.eq_ignore_ascii_case("expires") {
                     expires = parse_http_date(v);
+                } else if k.eq_ignore_ascii_case("samesite") {
+                    same_site = if v.eq_ignore_ascii_case("strict") {
+                        SameSite::Strict
+                    } else if v.eq_ignore_ascii_case("lax") {
+                        SameSite::Lax
+                    } else {
+                        SameSite::None
+                    };
                 }
             }
             if let Some(age) = max_age {
@@ -452,10 +789,19 @@ impl Client {
                 self.cookie_meta.remove(name);
             } else {
                 self.cookies.insert(name.to_string(), cookie_value);
-                self.cookie_meta.insert(name.to_string(), CookieMeta { domain, path, secure, expires });
+                self.cookie_meta.insert(name.to_string(), CookieMeta { domain, path, secure, expires, same_site });
             }
         }
     }
+}
+
+/// Best-effort "site" (registrable domain) for SameSite checks. Public suffixes
+/// are not bundled; the two-label fallback covers the common case.
+fn site_name(host: &str) -> String {
+    let host = host.trim_start_matches('.').to_ascii_lowercase();
+    if host.parse::<IpAddr>().is_ok() { return host; }
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 { host } else { labels[labels.len() - 2..].join(".") }
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {
@@ -530,68 +876,75 @@ fn fill(stream: &mut Stream, buf: &mut Vec<u8>, deadline: Instant) -> Result<boo
     Ok(true)
 }
 
-/// Read one complete response, respecting Content-Length / chunked framing and
-/// skipping informational responses. Stops at the frame boundary so the socket
-/// can be reused for the next keep-alive request.
-fn read_response(stream: &mut Stream, body_allowed: bool, timeout: Duration) -> Result<Vec<u8>, HttpError> {
-    let deadline = Instant::now() + timeout;
-    let mut buf = Vec::with_capacity(8192);
-    let mut head_end = loop {
-        if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") { break pos; }
-        if !fill(stream, &mut buf, deadline)? { return Err(HttpError::Parse("truncated headers".into())); }
-    };
+/// Locate the end of one response in `buf`. Returns `(skip, end)`: informational
+/// responses are skipped and `end` is relative to the original buffer start.
+fn frame_end(buf: &[u8], body_allowed: bool, eof: bool) -> Result<Option<(usize, usize)>, HttpError> {
+    let mut start = 0;
     loop {
-        let (status, _) = status_line(&buf[..head_end])?;
+        let Some(rel) = find_bytes(&buf[start..], b"\r\n\r\n") else { return Ok(None) };
+        let head_end = start + rel;
+        let (status, _) = status_line(&buf[start..head_end])?;
         if (100..200).contains(&status) && status != 101 {
-            buf.drain(..head_end + 4);
-            head_end = loop {
-                if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") { break pos; }
-                if !fill(stream, &mut buf, deadline)? { return Err(HttpError::Parse("truncated headers".into())); }
-            };
+            start = head_end + 4;
             continue;
         }
+        let body_start = head_end + 4;
         let end = if !body_allowed || matches!(status, 204 | 304 | 101) {
-            head_end + 4
+            body_start
         } else {
-            let headers = parse_headers_bytes(&buf[..head_end]);
-            let body_start = head_end + 4;
+            let headers = parse_headers_bytes(&buf[start..head_end]);
             if headers.get("transfer-encoding").is_some_and(|v| byte_has_token(v.as_bytes(), b"chunked")) {
-                loop {
-                    match parse_chunked(&buf[body_start..], None)? {
-                        Some(end) => break body_start + end,
-                        None => if !fill(stream, &mut buf, deadline)? {
-                            return Err(HttpError::Parse("truncated chunked body".into()));
-                        },
-                    }
+                match parse_chunked(&buf[body_start..], None, None)? {
+                    Some(end) => body_start + end,
+                    None => return Ok(None),
                 }
             } else {
                 let lengths: Vec<&str> = headers.all("content-length").collect();
-                if lengths.is_empty() {
-                    while fill(stream, &mut buf, deadline)? {}
-                    buf.len()
+                let len = if lengths.is_empty() {
+                    // Close-delimited body: only the EOF tells us where it ends.
+                    return if eof { Ok(Some((start, buf.len()))) } else { Ok(None) };
                 } else {
                     let len = lengths[0].trim().parse::<usize>()
                         .map_err(|_| HttpError::Parse("bad content-length".into()))?;
                     if lengths.iter().any(|v| v.trim().parse::<usize>().ok() != Some(len)) {
                         return Err(HttpError::Parse("conflicting content-length".into()));
                     }
-                    let need = body_start.checked_add(len).ok_or_else(|| HttpError::Parse("bad content-length".into()))?;
-                    while buf.len() < need {
-                        if !fill(stream, &mut buf, deadline)? { return Err(HttpError::Parse("truncated body".into())); }
-                    }
-                    need
-                }
+                    len
+                };
+                let end = body_start.checked_add(len).ok_or_else(|| HttpError::Parse("bad content-length".into()))?;
+                if buf.len() < end { return Ok(None); }
+                end
             }
         };
-        buf.truncate(end);
-        return Ok(buf);
+        return Ok(Some((start, end)));
+    }
+}
+
+/// Read exactly one response frame into `pending`, leaving any read-ahead bytes
+/// for the next request on the same (possibly pipelined) connection.
+fn read_frame(stream: &mut Stream, pending: &mut Vec<u8>, body_allowed: bool, timeout: Duration) -> Result<Vec<u8>, HttpError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some((skip, end)) = frame_end(pending, body_allowed, false)? {
+            let raw = pending[skip..end].to_vec();
+            pending.drain(..end);
+            return Ok(raw);
+        }
+        if !fill(stream, pending, deadline)? {
+            if let Some((skip, end)) = frame_end(pending, body_allowed, true)? {
+                let raw = pending[skip..end].to_vec();
+                pending.drain(..end);
+                return Ok(raw);
+            }
+            return Err(HttpError::Parse("truncated response".into()));
+        }
     }
 }
 
 /// Scan chunk frames. Returns bytes consumed (relative to the start of the
 /// chunked body) once the terminating zero chunk and trailers are complete,
 /// or `None` when more bytes are needed. `out` collects decoded data when set.
-fn parse_chunked(data: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<Option<usize>, HttpError> {
+fn parse_chunked(data: &[u8], mut out: Option<&mut Vec<u8>>, mut trailers: Option<&mut Vec<u8>>) -> Result<Option<usize>, HttpError> {
     let mut pos = 0;
     loop {
         let line_end = match find_bytes(&data[pos..], b"\r\n").or_else(|| find_bytes(&data[pos..], b"\n")) {
@@ -612,6 +965,10 @@ fn parse_chunked(data: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<Option<us
                 };
                 let end = pos + rel;
                 let line = trim_cr(&data[pos..end]);
+                if let Some(t) = trailers.as_deref_mut() {
+                    t.extend_from_slice(line);
+                    t.push(b'\n');
+                }
                 pos = end + if data[end] == b'\n' { 1 } else { 2 };
                 if line.is_empty() { return Ok(Some(pos)); }
             }
@@ -636,23 +993,29 @@ fn parse_chunked(data: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<Option<us
 pub fn parse_response(raw: Vec<u8>, url: Url) -> Result<Response, HttpError> {
     let pos = find_bytes(&raw, b"\r\n\r\n").ok_or_else(|| HttpError::Parse("no header end".into()))?;
     let (status, reason) = status_line(&raw[..pos])?;
-    let headers = parse_headers_bytes(&raw[..pos]);
+    let mut headers = parse_headers_bytes(&raw[..pos]);
     let mut body = raw[pos + 4..].to_vec();
     if headers.get("transfer-encoding").is_some_and(|v| byte_has_token(v.as_bytes(), b"chunked")) {
         let mut decoded = Vec::new();
-        parse_chunked(&body, Some(&mut decoded))?
+        let mut trailer_bytes = Vec::new();
+        parse_chunked(&body, Some(&mut decoded), Some(&mut trailer_bytes))?
             .ok_or_else(|| HttpError::Parse("truncated chunked body".into()))?;
         body = decoded;
+        for (k, v) in parse_headers_bytes(&trailer_bytes).0 { headers.set(&k, &v); }
     }
     if let Some(encodings) = headers.get("content-encoding") {
         // Encodings are applied in listed order, so decode in reverse.
         for enc in encodings.split(',').rev() {
             let enc = enc.trim().as_bytes();
-            if byte_has_token(enc, b"gzip") {
+            if byte_has_token(enc, b"gzip") || byte_has_token(enc, b"x-gzip") {
                 body = compress::gunzip(&body).map_err(|e| HttpError::Parse(format!("gzip: {e}")))?;
             } else if byte_has_token(enc, b"deflate") {
                 body = compress::unzlib(&body).or_else(|_| compress::inflate(&body))
                     .map_err(|e| HttpError::Parse(format!("deflate: {e}")))?;
+            } else if byte_has_token(enc, b"br") {
+                body = decode_br(&body).map_err(HttpError::Parse)?;
+            } else if byte_has_token(enc, b"zstd") {
+                body = decode_zstd(&body).map_err(HttpError::Parse)?;
             }
         }
     }

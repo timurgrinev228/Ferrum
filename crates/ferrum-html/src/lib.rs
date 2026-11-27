@@ -1,199 +1,530 @@
-//! HTML tokenizer + tree builder and a DOM arena. Written from scratch.
+//! HTML tokenizer + tree builder and a compact DOM arena. Written from scratch.
+//!
+//! Every `DomNode` is 40 bytes: a compact `NodeKind`, a parent link, four
+//! intrusive `u32` child/sibling links and an offset into one shared attribute
+//! pool. There are no per-node heap allocations. Tags and text are interned as
+//! `u32` string references, so 500 000 nodes cost ~20 MB of arena.
+//!
+//! Tree walks, cloning, fragment expansion and serialization are iterative.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
-pub type NodeId = usize;
+/// Compact node reference. A newtype keeps `Option<NodeId>` at 8 bytes instead
+/// of 16, which is what makes the 40-byte arena node possible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(u32);
+
+impl NodeId {
+    pub fn as_u32(self) -> u32 { self.0 }
+    pub fn as_usize(self) -> usize { self.0 as usize }
+}
+
+impl From<usize> for NodeId {
+    fn from(id: usize) -> Self { Self(id as u32) }
+}
+
+impl From<NodeId> for usize {
+    fn from(id: NodeId) -> Self { id.0 as usize }
+}
+
+impl std::ops::Index<NodeId> for Vec<DomNode> {
+    type Output = DomNode;
+    fn index(&self, id: NodeId) -> &Self::Output { &self[id.as_usize()] }
+}
+
+impl std::ops::IndexMut<NodeId> for Vec<DomNode> {
+    fn index_mut(&mut self, id: NodeId) -> &mut Self::Output { &mut self[id.as_usize()] }
+}
+
+const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attr(pub String, pub String);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NodeKind {
-    Document,
-    Doctype(String),
-    Element { tag: String, attrs: Vec<Attr> },
-    Text(String),
-    Comment(String),
+/// Interned string handle. Text, tags, comments and doctypes never allocate per
+/// node: the bytes live once in a thread-local leak buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StrRef(u32);
+
+struct Interner {
+    map: HashMap<&'static str, u32>,
+    list: Vec<&'static str>,
 }
 
-#[derive(Clone, Debug)]
-pub struct Node {
-    pub kind: NodeKind,
-    pub parent: Option<NodeId>,
-    pub children: Vec<NodeId>,
+thread_local! {
+    static STRINGS: RefCell<Interner> = RefCell::new(Interner {
+        map: HashMap::new(),
+        list: Vec::new(),
+    });
 }
+
+impl StrRef {
+    pub fn as_str(self) -> &'static str {
+        STRINGS.with(|strings| strings.borrow().list[self.0 as usize])
+    }
+}
+
+impl From<&str> for StrRef {
+    fn from(s: &str) -> Self {
+        STRINGS.with(|strings| {
+            let mut strings = strings.borrow_mut();
+            if let Some(&id) = strings.map.get(s) { return StrRef(id); }
+            let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+            let id = strings.list.len() as u32;
+            strings.list.push(leaked);
+            strings.map.insert(leaked, id);
+            StrRef(id)
+        })
+    }
+}
+
+impl From<String> for StrRef {
+    fn from(s: String) -> Self { StrRef::from(s.as_str()) }
+}
+
+/// `A` defaults to the public `Vec<Attr>` form so existing
+/// `NodeKind::Element { tag: "x".into(), attrs: vec![] }` construction keeps
+/// working. The arena stores `NodeKind<()>` and keeps attributes in the pool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeKind<A = Vec<Attr>> {
+    Document,
+    Doctype(StrRef),
+    Element { tag: StrRef, attrs: A },
+    Text(StrRef),
+    Comment(StrRef),
+}
+
+#[repr(C)]
+pub struct DomNode {
+    pub kind: NodeKind<()>,
+    pub parent: Option<NodeId>,
+    pub(crate) first_child: u32,
+    pub(crate) last_child: u32,
+    pub(crate) next_sibling: u32,
+    pub(crate) prev_sibling: u32,
+    pub(crate) attr_start: u32,
+    pub(crate) attr_len: u16,
+}
+
+pub type Node = DomNode;
+
+const _: () = assert!(std::mem::size_of::<DomNode>() <= 40);
+
+type IndexId = u32;
 
 pub struct Dom {
-    pub nodes: Vec<Node>,
+    pub nodes: Vec<DomNode>,
     pub root: NodeId,
+    attrs: Vec<Attr>,
     ids: HashMap<String, NodeId>,
+    tags: HashMap<String, Vec<IndexId>>,
+    classes: HashMap<String, Vec<IndexId>>,
+}
+
+fn push_index(map: &mut HashMap<String, Vec<IndexId>>, key: Cow<'_, str>, id: IndexId) {
+    match map.get_mut(key.as_ref()) {
+        Some(bucket) => bucket.push(id),
+        None => { map.insert(key.into_owned(), vec![id]); }
+    }
+}
+
+fn index_key(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'#' | b':')) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_ascii_lowercase())
+    }
+}
+
+impl Default for Dom {
+    fn default() -> Self { Self::new() }
 }
 
 impl Dom {
-    pub fn new() -> Self {
-        Self {
-            nodes: vec![Node { kind: NodeKind::Document, parent: None, children: Vec::new() }],
-            root: 0,
+    pub fn new() -> Self { Self::with_capacity(1) }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut dom = Self {
+            nodes: Vec::with_capacity(capacity.max(1)),
+            root: NodeId(0),
+            attrs: Vec::new(),
             ids: HashMap::new(),
-        }
+            tags: HashMap::new(),
+            classes: HashMap::new(),
+        };
+        dom.nodes.push(DomNode {
+            kind: NodeKind::Document,
+            parent: None,
+            first_child: NONE,
+            last_child: NONE,
+            next_sibling: NONE,
+            prev_sibling: NONE,
+            attr_start: 0,
+            attr_len: 0,
+        });
+        dom
     }
-    pub fn add(&mut self, kind: NodeKind, parent: NodeId) -> NodeId {
-        let id = self.create(kind);
-        self.nodes[id].parent = Some(parent);
-        self.nodes[parent].children.push(id);
+
+    fn attrs(&self, id: NodeId) -> &[Attr] {
+        let node = &self.nodes[id];
+        let start = node.attr_start as usize;
+        &self.attrs[start..start + node.attr_len as usize]
+    }
+
+    fn attrs_mut(&mut self, id: NodeId) -> &mut [Attr] {
+        let node = &self.nodes[id];
+        let start = node.attr_start as usize;
+        &mut self.attrs[start..start + node.attr_len as usize]
+    }
+
+    fn index_node(&mut self, id: NodeId) {
+        let tag_key;
+        let mut class_keys = Vec::new();
+        let mut id_value = None;
+        if let NodeKind::Element { tag, .. } = &self.nodes[id].kind {
+            tag_key = index_key(tag.as_str());
+            for a in self.attrs(id) {
+                if a.0 == "id" && id_value.is_none() {
+                    id_value = Some(a.1.clone());
+                } else if a.0 == "class" {
+                    for cls in a.1.split_whitespace() { class_keys.push(cls.to_string()); }
+                }
+            }
+        } else {
+            return;
+        }
+        push_index(&mut self.tags, tag_key, id.0);
+        class_keys.sort_unstable();
+        class_keys.dedup();
+        for key in class_keys {
+            push_index(&mut self.classes, Cow::Owned(key), id.0);
+        }
+        if let Some(value) = id_value { self.ids.insert(value, id); }
+    }
+
+    fn create_parts(&mut self, kind: NodeKind<()>, attrs: Vec<Attr>) -> NodeId {
+        let attr_start = self.attrs.len() as u32;
+        let attr_len = attrs.len().min(u16::MAX as usize) as u16;
+        self.attrs.extend(attrs);
+        let id = NodeId(self.nodes.len() as u32);
+        self.nodes.push(DomNode {
+            kind,
+            parent: None,
+            first_child: NONE,
+            last_child: NONE,
+            next_sibling: NONE,
+            prev_sibling: NONE,
+            attr_start,
+            attr_len,
+        });
+        self.index_node(id);
         id
     }
+
+    fn add_parts(&mut self, kind: NodeKind<()>, attrs: Vec<Attr>, parent: NodeId) -> NodeId {
+        let id = self.create_parts(kind, attrs);
+        self.insert_unchecked(parent, id, None);
+        id
+    }
+
+    fn take_kind(kind: NodeKind) -> (NodeKind<()>, Vec<Attr>) {
+        match kind {
+            NodeKind::Document => (NodeKind::Document, Vec::new()),
+            NodeKind::Doctype(s) => (NodeKind::Doctype(s), Vec::new()),
+            NodeKind::Element { tag, attrs } => (NodeKind::Element { tag, attrs: () }, attrs),
+            NodeKind::Text(s) => (NodeKind::Text(s), Vec::new()),
+            NodeKind::Comment(s) => (NodeKind::Comment(s), Vec::new()),
+        }
+    }
+
+    pub fn add(&mut self, kind: NodeKind, parent: NodeId) -> NodeId {
+        let (kind, attrs) = Self::take_kind(kind);
+        self.add_parts(kind, attrs, parent)
+    }
+
     /// Create a detached node. JS `createElement` must not attach it to the tree.
     pub fn create(&mut self, kind: NodeKind) -> NodeId {
-        let id = self.nodes.len();
-        self.nodes.push(Node { kind, parent: None, children: Vec::new() });
-        if let NodeKind::Element { attrs, .. } = &self.nodes[id].kind {
-            if let Some(v) = attrs.iter().find(|a| a.0 == "id") { self.ids.insert(v.1.clone(), id); }
-        }
-        id
+        let (kind, attrs) = Self::take_kind(kind);
+        self.create_parts(kind, attrs)
     }
-    pub fn detach(&mut self, id: NodeId) {
-        if let Some(parent) = self.nodes[id].parent {
-            self.nodes[parent].children.retain(|&c| c != id);
+
+    /// Unlink a node from its current parent without touching the selector indexes.
+    fn unlink(&mut self, id: NodeId) {
+        let (parent, prev, next) = {
+            let node = &self.nodes[id];
+            (node.parent, node.prev_sibling, node.next_sibling)
+        };
+        if let Some(parent) = parent {
+            if prev == NONE { self.nodes[parent].first_child = next; }
+            else { self.nodes[prev as usize].next_sibling = next; }
+            if next == NONE { self.nodes[parent].last_child = prev; }
+            else { self.nodes[next as usize].prev_sibling = prev; }
         }
-        self.nodes[id].parent = None;
+        let node = &mut self.nodes[id];
+        node.parent = None;
+        node.prev_sibling = NONE;
+        node.next_sibling = NONE;
     }
+
+    /// Link with no cycle or fragment checks; used by internal builders.
+    fn insert_unchecked(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
+        self.unlink(child);
+        self.nodes[child].parent = Some(parent);
+        let next = before
+            .filter(|&b| self.nodes[b].parent == Some(parent))
+            .map(|b| b.0)
+            .unwrap_or(NONE);
+        let prev = if next == NONE { self.nodes[parent].last_child } else { self.nodes[next as usize].prev_sibling };
+        if prev == NONE { self.nodes[parent].first_child = child.0; }
+        else { self.nodes[prev as usize].next_sibling = child.0; }
+        if next == NONE { self.nodes[parent].last_child = child.0; }
+        else { self.nodes[next as usize].prev_sibling = child.0; }
+        self.nodes[child].prev_sibling = prev;
+        self.nodes[child].next_sibling = next;
+    }
+
+    pub fn detach(&mut self, id: NodeId) { self.unlink(id); }
+
     pub fn document_element(&self) -> Option<NodeId> {
-        self.nodes[self.root].children.iter().copied().find(|&id| matches!(self.nodes[id].kind, NodeKind::Element { .. }))
+        self.children(self.root).into_iter().find(|&id| self.is_element(id))
     }
+
     pub fn by_id(&self, id: &str) -> Option<NodeId> { self.ids.get(id).copied() }
+
     pub fn tag(&self, id: NodeId) -> Option<&str> {
-        match &self.nodes[id].kind { NodeKind::Element { tag, .. } => Some(tag), _ => None }
+        match &self.nodes[id].kind { NodeKind::Element { tag, .. } => Some(tag.as_str()), _ => None }
     }
+
     pub fn is_element(&self, id: NodeId) -> bool { self.tag(id).is_some() }
+
     pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
-        match &self.nodes[id].kind {
-            NodeKind::Element { attrs, .. } => attrs.iter().find(|a| a.0 == name).map(|a| a.1.as_str()),
-            _ => None,
-        }
+        self.attrs(id).iter().find(|a| a.0 == name).map(|a| a.1.as_str())
     }
+
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
-        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id].kind {
-            if let Some(a) = attrs.iter_mut().find(|a| a.0 == name) { a.1 = value.to_string(); }
-            else { attrs.push(Attr(name.to_string(), value.to_string())); }
-            if name == "id" { self.ids.insert(value.to_string(), id); }
+        let mut old_id = None;
+        let mut old_classes = Vec::new();
+        let mut extended = false;
+        {
+            let attrs = self.attrs_mut(id);
+            if let Some(a) = attrs.iter_mut().find(|a| a.0 == name) {
+                if name == "id" { old_id = Some(a.1.clone()); }
+                if name == "class" { old_classes = a.1.split_whitespace().map(str::to_string).collect(); }
+                a.1 = value.to_string();
+            } else {
+                extended = true;
+            }
+        }
+        if extended {
+            let mut copy = self.attrs(id).to_vec();
+            copy.push(Attr(name.to_string(), value.to_string()));
+            let start = self.attrs.len() as u32;
+            self.attrs.extend(copy);
+            let node = &mut self.nodes[id];
+            node.attr_start = start;
+            node.attr_len = (self.attrs.len() as u32 - start) as u16;
+        }
+        if name == "id" {
+            if let Some(old) = old_id {
+                if self.ids.get(&old) == Some(&id) { self.ids.remove(&old); }
+            }
+            self.ids.insert(value.to_string(), id);
+        } else if name == "class" {
+            for old in old_classes {
+                if let Some(bucket) = self.classes.get_mut(&old) {
+                    bucket.retain(|&entry| entry != id.0);
+                }
+            }
+            let mut keys: Vec<&str> = value.split_whitespace().collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for cls in keys {
+                push_index(&mut self.classes, Cow::Borrowed(cls), id.0);
+            }
         }
     }
+
     pub fn text_content(&self, id: NodeId) -> String {
-        match &self.nodes[id].kind {
-            NodeKind::Text(s) => s.clone(),
-            NodeKind::Comment(_) | NodeKind::Doctype(_) => String::new(),
-            _ => self.nodes[id].children.iter().map(|&c| self.text_content(c)).collect::<Vec<_>>().join(""),
+        let mut out = String::new();
+        let mut stack = vec![id];
+        while let Some(node) = stack.pop() {
+            match &self.nodes[node].kind {
+                NodeKind::Text(s) => out.push_str(s.as_str()),
+                NodeKind::Doctype(_) | NodeKind::Comment(_) => {}
+                _ => {
+                    let mut children = Vec::new();
+                    let mut child = self.nodes[node].first_child;
+                    while child != NONE {
+                        children.push(child);
+                        child = self.nodes[child as usize].next_sibling;
+                    }
+                    for child in children.into_iter().rev() { stack.push(NodeId(child)); }
+                }
+            }
         }
+        out
     }
+
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
-        let children = self.nodes[id].children.clone();
-        for c in children { self.remove(c); }
-        if !text.is_empty() { self.add(NodeKind::Text(text.to_string()), id); }
+        for child in self.children(id) { self.remove(child); }
+        if !text.is_empty() { self.add(NodeKind::Text(StrRef::from(text)), id); }
     }
+
     pub fn remove(&mut self, id: NodeId) {
-        let Some(parent) = self.nodes[id].parent else { return };
-        self.nodes[parent].children.retain(|&c| c != id);
-        self.nodes[id].parent = None;
-        if let NodeKind::Element { attrs, .. } = &self.nodes[id].kind {
-            if let Some(v) = attrs.iter().find(|a| a.0 == "id") { self.ids.remove(&v.1); }
+        if self.nodes[id].parent.is_none() { return; }
+        self.unlink(id);
+        if let NodeKind::Element { .. } = &self.nodes[id].kind {
+            let ids_to_drop: Vec<String> = self.attrs(id).iter()
+                .filter(|a| a.0 == "id")
+                .map(|a| a.1.clone())
+                .collect();
+            for value in ids_to_drop { self.ids.remove(&value); }
         }
     }
-    pub fn is_fragment(&self, id: NodeId) -> bool {
-        self.tag(id) == Some("#document-fragment")
-    }
-    pub fn create_fragment(&mut self, parent: NodeId) -> NodeId {
+
+    pub fn is_fragment(&self, id: NodeId) -> bool { self.tag(id) == Some("#document-fragment") }
+
+    pub fn create_fragment(&mut self, parent: impl Into<NodeId>) -> NodeId {
+        let parent = parent.into();
         self.add(NodeKind::Element {
-            tag: "#document-fragment".into(),
+            tag: StrRef::from("#document-fragment"),
             attrs: vec![Attr("style".into(), "display:none".into())],
         }, parent)
     }
+
     pub fn template_content(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes[id].children.iter().copied().find(|&c| self.is_fragment(c))
+        self.children(id).into_iter().find(|&c| self.is_fragment(c))
     }
-    pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
-        if self.is_fragment(child) {
-            let children = std::mem::take(&mut self.nodes[child].children);
-            for node in children { self.append_child(parent, node); }
-            return;
-        }
+
+    fn link(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
         if child == parent || self.is_ancestor(child, parent) { return; }
-        if let Some(old) = self.nodes[child].parent {
-            self.nodes[old].children.retain(|&c| c != child);
-        }
-        self.nodes[child].parent = Some(parent);
-        self.nodes[parent].children.push(child);
+        self.insert_unchecked(parent, child, before);
     }
-    pub fn children(&self, id: NodeId) -> Vec<NodeId> { self.nodes[id].children.clone() }
+
+    /// Splice fragment children in document order, including nested fragments,
+    /// without recursing.
+    fn link_fragment(&mut self, parent: NodeId, fragment: NodeId, before: Option<NodeId>) {
+        let mut work: Vec<NodeId> = self.children(fragment).into_iter().rev().collect();
+        while let Some(node) = work.pop() {
+            if self.is_fragment(node) {
+                for child in self.children(node).into_iter().rev() { work.push(child); }
+            } else {
+                self.link(parent, node, before);
+            }
+        }
+    }
+
+    pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        if self.is_fragment(child) { self.link_fragment(parent, child, None); }
+        else { self.link(parent, child, None); }
+    }
+
+    pub fn children(&self, id: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut child = self.nodes[id].first_child;
+        while child != NONE {
+            out.push(NodeId(child));
+            child = self.nodes[child as usize].next_sibling;
+        }
+        out
+    }
+
     pub fn child_nodes(&self, id: NodeId) -> Vec<NodeId> { self.children(id) }
+
     pub fn element_children(&self, id: NodeId) -> Vec<NodeId> {
         self.children(id).into_iter().filter(|&c| self.is_element(c)).collect()
     }
+
     pub fn first_element_child(&self, id: NodeId) -> Option<NodeId> { self.element_children(id).into_iter().next() }
     pub fn last_element_child(&self, id: NodeId) -> Option<NodeId> { self.element_children(id).into_iter().last() }
+
     pub fn parent_element(&self, id: NodeId) -> Option<NodeId> {
         self.nodes[id].parent.filter(|&p| self.is_element(p))
     }
+
     pub fn next_element_sibling(&self, id: NodeId) -> Option<NodeId> {
-        let parent = self.nodes[id].parent?;
-        let children = self.nodes[parent].children.clone();
-        let at = children.iter().position(|&c| c == id)?;
-        children[at + 1..].iter().copied().find(|&c| self.is_element(c))
+        let mut next = self.nodes[id].next_sibling;
+        while next != NONE {
+            if self.is_element(NodeId(next)) { return Some(NodeId(next)); }
+            next = self.nodes[next as usize].next_sibling;
+        }
+        None
     }
+
     pub fn previous_element_sibling(&self, id: NodeId) -> Option<NodeId> {
-        let parent = self.nodes[id].parent?;
-        let children = self.nodes[parent].children.clone();
-        let at = children.iter().position(|&c| c == id)?;
-        children[..at].iter().rev().copied().find(|&c| self.is_element(c))
+        let mut prev = self.nodes[id].prev_sibling;
+        while prev != NONE {
+            if self.is_element(NodeId(prev)) { return Some(NodeId(prev)); }
+            prev = self.nodes[prev as usize].prev_sibling;
+        }
+        None
     }
+
     pub fn insert_before(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
-        if self.is_fragment(child) {
-            let children = std::mem::take(&mut self.nodes[child].children);
-            for node in children { self.insert_before(parent, node, before); }
-            return;
-        }
-        if let Some(old) = self.nodes[child].parent {
-            self.nodes[old].children.retain(|&c| c != child);
-        }
-        self.nodes[child].parent = Some(parent);
-        let at = before.and_then(|b| self.nodes[parent].children.iter().position(|&c| c == b))
-            .unwrap_or(self.nodes[parent].children.len());
-        self.nodes[parent].children.insert(at, child);
+        if self.is_fragment(child) { self.link_fragment(parent, child, before); }
+        else { self.link(parent, child, before); }
     }
+
     pub fn replace_child(&mut self, parent: NodeId, new: NodeId, old: NodeId) {
-        let at = self.nodes[parent].children.iter().position(|&c| c == old);
-        if let Some(at) = at {
+        if self.children(parent).contains(&old) {
             self.insert_before(parent, new, Some(old));
             self.remove(old);
-            let _ = at;
         }
     }
+
+    fn clone_parts(&self, id: NodeId) -> (NodeKind<()>, Vec<Attr>) {
+        (self.nodes[id].kind.clone(), self.attrs(id).to_vec())
+    }
+
+    fn clone_parts_from(&self, src: &Dom, id: NodeId) -> Option<(NodeKind<()>, Vec<Attr>)> {
+        if matches!(src.nodes[id].kind, NodeKind::Document) { return None; }
+        Some((src.nodes[id].kind.clone(), src.attrs(id).to_vec()))
+    }
+
     pub fn clone_node(&mut self, id: NodeId, parent: NodeId, deep: bool) -> NodeId {
-        let kind = match &self.nodes[id].kind {
-            NodeKind::Element { tag, attrs } => NodeKind::Element { tag: tag.clone(), attrs: attrs.clone() },
-            NodeKind::Text(t) => NodeKind::Text(t.clone()),
-            NodeKind::Comment(c) => NodeKind::Comment(c.clone()),
-            NodeKind::Doctype(d) => NodeKind::Doctype(d.clone()),
-            NodeKind::Document => NodeKind::Document,
-        };
-        let copy = self.add(kind, parent);
+        let (kind, attrs) = self.clone_parts(id);
+        let copy = self.add_parts(kind, attrs, parent);
         if deep {
-            let children = self.nodes[id].children.clone();
-            for child in children {
-                let nested = self.clone_node(child, copy, true);
-                self.nodes[nested].parent = Some(copy);
+            let mut stack = vec![(id, copy)];
+            while let Some((src, dst)) = stack.pop() {
+                let mut child = self.nodes[src].first_child;
+                while child != NONE {
+                    let (kind, attrs) = self.clone_parts(NodeId(child));
+                    let nested = self.add_parts(kind, attrs, dst);
+                    stack.push((NodeId(child), nested));
+                    child = self.nodes[child as usize].next_sibling;
+                }
             }
         }
         copy
     }
+
+    fn is_connected(&self, id: NodeId) -> bool {
+        let mut current = id;
+        for _ in 0..=self.nodes.len() {
+            if current == self.root { return true; }
+            match self.nodes.get(current.as_usize()).and_then(|n| n.parent) {
+                Some(parent) => current = parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
     pub fn get_elements_by_tag_name(&self, tag: &str) -> Vec<NodeId> {
-        self.walk_collect(self.root, &mut |id| self.tag(id)
-            .map(|t| t.eq_ignore_ascii_case(tag)).unwrap_or(false))
+        self.tags.get(&tag.to_ascii_lowercase())
+            .map(|ids| ids.iter().map(|&id| NodeId(id)).filter(|&id| self.is_connected(id)).collect())
+            .unwrap_or_default()
     }
+
     pub fn get_elements_by_class_name(&self, class: &str) -> Vec<NodeId> {
-        self.walk_collect(self.root, &mut |id| self.attr(id, "class")
-            .map(|c| c.split_whitespace().any(|x| x == class)).unwrap_or(false))
+        self.classes.get(class)
+            .map(|ids| ids.iter().map(|&id| NodeId(id)).filter(|&id| self.is_connected(id)).collect())
+            .unwrap_or_default()
     }
+
     pub fn closest(&self, id: NodeId, selector: &str) -> Option<NodeId> {
         let mut current = Some(id);
         while let Some(node) = current {
@@ -202,30 +533,29 @@ impl Dom {
         }
         None
     }
+
     pub fn dataset(&self, id: NodeId) -> HashMap<String, String> {
         let mut out = HashMap::new();
-        if let NodeKind::Element { attrs, .. } = &self.nodes[id].kind {
-            for Attr(name, value) in attrs {
-                if let Some(rest) = name.strip_prefix("data-") {
-                    let mut key = String::new();
-                    let mut upper = false;
-                    for ch in rest.chars() {
-                        if ch == '-' { upper = true; }
-                        else if upper {
-                            key.extend(ch.to_uppercase());
-                            upper = false;
-                        } else { key.push(ch); }
-                    }
-                    if !key.is_empty() { out.insert(key, value.clone()); }
+        for Attr(name, value) in self.attrs(id) {
+            if let Some(rest) = name.strip_prefix("data-") {
+                let mut key = String::new();
+                let mut upper = false;
+                for ch in rest.chars() {
+                    if ch == '-' { upper = true; }
+                    else if upper { key.extend(ch.to_uppercase()); upper = false; }
+                    else { key.push(ch); }
                 }
+                if !key.is_empty() { out.insert(key, value.clone()); }
             }
         }
         out
     }
+
     pub fn set_attribute_ns(&mut self, id: NodeId, namespace: &str, name: &str, value: &str) {
         let qualified = if namespace.is_empty() { name.to_string() } else { format!("{namespace}:{name}") };
         self.set_attr(id, &qualified, value);
     }
+
     pub fn is_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
         let mut current = self.nodes[node].parent;
         while let Some(parent) = current {
@@ -234,28 +564,71 @@ impl Dom {
         }
         false
     }
+
+    fn walk<F: FnMut(NodeId)>(&self, id: NodeId, f: &mut F) {
+        let mut stack = vec![id];
+        while let Some(node) = stack.pop() {
+            f(node);
+            let mut children = Vec::new();
+            let mut child = self.nodes[node].first_child;
+            while child != NONE {
+                children.push(child);
+                child = self.nodes[child as usize].next_sibling;
+            }
+            for child in children.into_iter().rev() { stack.push(NodeId(child)); }
+        }
+    }
+
     fn walk_collect<F: FnMut(NodeId) -> bool>(&self, id: NodeId, predicate: &mut F) -> Vec<NodeId> {
         let mut out = Vec::new();
-        if predicate(id) { out.push(id); }
-        for &child in &self.nodes[id].children {
-            out.extend(self.walk_collect(child, predicate));
+        self.walk(id, &mut |node| { if predicate(node) { out.push(node); } });
+        out
+    }
+
+    fn candidates(&self, selector: &str) -> Option<Vec<NodeId>> {
+        if selector.is_empty() || selector.contains(' ') || selector.contains(',')
+            || selector.contains('[') || selector.contains('(') || selector.starts_with(':')
+        {
+            return None;
         }
-        out
+        if let Some(pos) = selector.find('#') {
+            let rest = &selector[pos + 1..];
+            let end = rest.find(|c: char| matches!(c, '.' | '#' | ':' | '[' | '(')).unwrap_or(rest.len());
+            return Some(self.ids.get(&rest[..end]).copied().into_iter().collect());
+        }
+        if let Some(pos) = selector.find('.') {
+            let rest = &selector[pos + 1..];
+            let end = rest.find(|c: char| matches!(c, '.' | '#' | ':' | '[' | '(')).unwrap_or(rest.len());
+            return Some(self.classes.get(&rest[..end])
+                .map(|ids| ids.iter().map(|&id| NodeId(id)).collect())
+                .unwrap_or_default());
+        }
+        let bytes = selector.as_bytes();
+        let mut end = 0;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'*')) {
+            end += 1;
+        }
+        let tag = &selector[..end];
+        if tag.is_empty() || tag == "*" { return None; }
+        Some(self.tags.get(&tag.to_ascii_lowercase())
+            .map(|ids| ids.iter().map(|&id| NodeId(id)).collect())
+            .unwrap_or_default())
     }
+
     pub fn query_selector_all(&self, selector: &str) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        self.walk(self.root, &mut |id| {
-            if self.matches(id, selector) { out.push(id); }
-        });
-        out
+        let selector = selector.trim();
+        if selector.is_empty() { return Vec::new(); }
+        if let Some(mut found) = self.candidates(selector) {
+            found.retain(|&id| self.is_connected(id) && self.matches(id, selector));
+            return found;
+        }
+        self.walk_collect(self.root, &mut |id| self.matches(id, selector))
     }
+
     pub fn query_selector(&self, selector: &str) -> Option<NodeId> {
         self.query_selector_all(selector).into_iter().next()
     }
-    fn walk<F: FnMut(NodeId)>(&self, id: NodeId, f: &mut F) {
-        f(id);
-        for &c in &self.nodes[id].children { self.walk(c, f); }
-    }
+
     pub fn matches(&self, id: NodeId, selector: &str) -> bool {
         let selector = selector.trim();
         if selector.is_empty() { return false; }
@@ -267,7 +640,11 @@ impl Dom {
             for part in parts[..parts.len() - 1].iter().rev() {
                 let mut found = false;
                 while let Some(p) = ancestor {
-                    if self.is_element(p) && simple_at(self, p, part) { found = true; ancestor = self.nodes[p].parent; break; }
+                    if self.is_element(p) && simple_at(self, p, part) {
+                        found = true;
+                        ancestor = self.nodes[p].parent;
+                        break;
+                    }
                     ancestor = self.nodes[p].parent;
                 }
                 if !found { return false; }
@@ -276,31 +653,65 @@ impl Dom {
         }
         simple(selector)
     }
+
     pub fn serialize(&self, id: NodeId) -> String {
         let mut s = String::new();
         self.serialize_into(id, &mut s);
         s
     }
+
     fn serialize_into(&self, id: NodeId, out: &mut String) {
-        match &self.nodes[id].kind {
-            NodeKind::Document => for &c in &self.nodes[id].children { self.serialize_into(c, out); },
-            NodeKind::Doctype(d) => out.push_str(&format!("<!DOCTYPE {d}>")),
-            NodeKind::Comment(c) => out.push_str(&format!("<!--{c}-->")),
-            NodeKind::Text(t) => out.push_str(&escape_text(t)),
-            NodeKind::Element { tag, attrs } if tag == "#document-fragment" => {
-                for &c in &self.nodes[id].children { self.serialize_into(c, out); }
-            }
-            NodeKind::Element { tag, attrs } => {
-                out.push('<'); out.push_str(tag);
-                for a in attrs { out.push_str(&format!(" {}=\"{}\"", a.0, escape_attr(&a.1))); }
-                out.push('>');
-                if !VOID.contains(&tag.as_str()) {
-                    for &c in &self.nodes[id].children { self.serialize_into(c, out); }
-                    out.push_str("</"); out.push_str(tag); out.push('>');
+        enum Step { Write(NodeId), Close(NodeId) }
+        let mut stack = vec![Step::Write(id)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Close(node) => {
+                    if let Some(tag) = self.tag(node) {
+                        out.push_str("</");
+                        out.push_str(tag);
+                        out.push('>');
+                    }
                 }
+                Step::Write(node) if self.is_fragment(node) => {
+                    for child in self.children(node).into_iter().rev() { stack.push(Step::Write(child)); }
+                }
+                Step::Write(node) => match &self.nodes[node].kind {
+                    NodeKind::Document => {
+                        for child in self.children(node).into_iter().rev() { stack.push(Step::Write(child)); }
+                    }
+                    NodeKind::Doctype(d) => {
+                        out.push_str("<!DOCTYPE ");
+                        out.push_str(d.as_str());
+                        out.push('>');
+                    }
+                    NodeKind::Comment(c) => {
+                        out.push_str("<!--");
+                        out.push_str(c.as_str());
+                        out.push_str("-->");
+                    }
+                    NodeKind::Text(t) => out.push_str(&escape_text(t.as_str())),
+                    NodeKind::Element { tag, attrs: _ } => {
+                        let tag = tag.as_str();
+                        out.push('<');
+                        out.push_str(tag);
+                        for a in self.attrs(node) {
+                            out.push(' ');
+                            out.push_str(&a.0);
+                            out.push_str("=\"");
+                            out.push_str(&escape_attr(&a.1));
+                            out.push('"');
+                        }
+                        out.push('>');
+                        if !VOID.contains(&tag) {
+                            stack.push(Step::Close(node));
+                            for child in self.children(node).into_iter().rev() { stack.push(Step::Write(child)); }
+                        }
+                    }
+                },
             }
         }
     }
+
     pub fn title(&self) -> String {
         self.query_selector("title").map(|id| self.text_content(id)).unwrap_or_default()
     }
@@ -361,8 +772,7 @@ fn match_simple(dom: &Dom, id: NodeId, s: &str) -> bool {
             if let Some(inner) = r.strip_prefix("nth-child(") {
                 let end = inner.find(')').unwrap_or(inner.len());
                 let spec = &inner[..end];
-                let parent = dom.nodes[id].parent;
-                let siblings: Vec<NodeId> = parent.map(|p| dom.nodes[p].children.clone()).unwrap_or_default();
+                let siblings: Vec<NodeId> = dom.nodes[id].parent.map(|p| dom.children(p)).unwrap_or_default();
                 let position = siblings.iter().position(|&n| n == id).map(|i| i + 1).unwrap_or(0);
                 let ok = if spec == "odd" { position % 2 == 1 }
                     else if spec == "even" { position % 2 == 0 }
@@ -377,8 +787,7 @@ fn match_simple(dom: &Dom, id: NodeId, s: &str) -> bool {
             }
             let n = r.find(|c: char| c == '.' || c == '#' || c == '[' || c == ':').unwrap_or(r.len());
             let name = &r[..n];
-            let parent = dom.nodes[id].parent;
-            let siblings: Vec<NodeId> = parent.map(|p| dom.nodes[p].children.clone()).unwrap_or_default();
+            let siblings: Vec<NodeId> = dom.nodes[id].parent.map(|p| dom.children(p)).unwrap_or_default();
             let element_index = siblings.iter().filter(|&&n| dom.is_element(n)).position(|&n| n == id);
             let element_count = siblings.iter().filter(|&&n| dom.is_element(n)).count();
             let ok = match name {
@@ -388,7 +797,7 @@ fn match_simple(dom: &Dom, id: NodeId, s: &str) -> bool {
                 "first-of-type" => element_index == Some(0),
                 "last-of-type" => element_index == Some(element_count.saturating_sub(1)),
                 "only-of-type" => element_count == 1,
-                "empty" => dom.nodes[id].children.is_empty(),
+                "empty" => dom.nodes[id].first_child == NONE,
                 "root" => id == dom.root || dom.nodes[id].parent == Some(dom.root),
                 _ => true,
             };
@@ -415,57 +824,101 @@ pub enum Token {
     Comment(String),
 }
 
+/// Byte tokenizer. `next_token` uses EOF semantics; `next_complete_token`
+/// returns `None` when the token may continue into a later chunk.
 pub struct Tokenizer<'a> {
     s: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Tokenizer<'a> {
-    pub fn new(s: &'a str) -> Self { Self { s: s.as_bytes(), pos: 0 } }
+    pub fn new(s: &'a str) -> Self { Self::new_at(s.as_bytes(), 0) }
+
+    fn new_at(s: &'a [u8], pos: usize) -> Self { Self { s, pos } }
+
     pub fn tokenize(mut self) -> Vec<Token> {
         let mut out = Vec::new();
-        while self.pos < self.s.len() {
-            if self.s[self.pos] == b'<' {
-                if self.s[self.pos..].starts_with(b"<!--") {
-                    let end = self.find(b"-->");
-                    let text = String::from_utf8_lossy(&self.s[self.pos + 4..end]).into_owned();
-                    out.push(Token::Comment(text));
-                    self.pos = (end + 3).min(self.s.len());
-                } else if starts_ci(&self.s[self.pos..], b"<!doctype") {
-                    let end = self.find(b">");
-                    let mut d = String::from_utf8_lossy(&self.s[self.pos + 2..end]).into_owned();
-                    if let Some(rest) = d.get_mut(..7) { if rest.eq_ignore_ascii_case("doctype") { d = d[7..].trim().to_string(); } }
-                    out.push(Token::Doctype(d));
-                    self.pos = end + 1;
-                } else if self.s[self.pos..].starts_with(b"</") {
-                    let end = self.find(b">");
-                    let name = String::from_utf8_lossy(&self.s[self.pos + 2..end]).trim().to_ascii_lowercase();
-                    let name = name.split_whitespace().next().unwrap_or("").trim_end_matches('/').to_string();
-                    out.push(Token::End(name));
-                    self.pos = end + 1;
-                } else if self.s[self.pos + 1].is_ascii_alphabetic() {
-                    out.push(self.tag());
-                } else {
-                    out.push(Token::Text("<".into()));
-                    self.pos += 1;
-                }
-            } else {
-                let end = self.find(b"<");
-                let text = decode_entities(&String::from_utf8_lossy(&self.s[self.pos..end]));
-                if !text.is_empty() { out.push(Token::Text(text)); }
-                self.pos = end;
-            }
-        }
+        while let Some(token) = self.next_token() { out.push(token); }
         out
     }
-    fn find(&self, needle: &[u8]) -> usize {
-        self.s[self.pos..].windows(needle.len()).position(|w| w == needle).map(|i| i + self.pos).unwrap_or(self.s.len())
+
+    pub fn next_token(&mut self) -> Option<Token> { self.next_impl(false) }
+
+    pub fn next_complete_token(&mut self) -> Option<Token> { self.next_impl(true) }
+
+    fn find_from(&self, start: usize, needle: &[u8]) -> usize {
+        if needle.is_empty() { return start; }
+        self.s[start..].windows(needle.len()).position(|w| w == needle).map(|i| i + start).unwrap_or(self.s.len())
     }
+
+    /// Hold a trailing entity reference: `&am` + `p;` must decode as `&amp;`.
+    fn entity_safe_end(&self, start: usize, end: usize) -> usize {
+        let slice = &self.s[start..end];
+        if let Some(rel) = slice.iter().rposition(|&b| b == b'&') {
+            if slice[rel + 1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'#' | b'x' | b'X')) {
+                return start + rel;
+            }
+        }
+        end
+    }
+
+    fn next_impl(&mut self, complete_only: bool) -> Option<Token> {
+        if self.pos >= self.s.len() { return None; }
+        if self.s[self.pos] == b'<' {
+            if complete_only {
+                let rest = &self.s[self.pos + 1..];
+                if rest.is_empty() || rest.iter().all(|b| b.is_ascii_alphabetic() || matches!(b, b'!' | b'/' | b'-')) {
+                    return None;
+                }
+            }
+            if self.s[self.pos..].starts_with(b"<!--") {
+                let end = self.find_from(self.pos + 4, b"-->");
+                if complete_only && end == self.s.len() { return None; }
+                let text = decode_range(&self.s[self.pos + 4..end]);
+                self.pos = (end + 3).min(self.s.len());
+                return Some(Token::Comment(text));
+            }
+            if starts_ci(&self.s[self.pos..], b"<!doctype") {
+                let end = self.find_from(self.pos + 2, b">");
+                if complete_only && end == self.s.len() { return None; }
+                let mut d = lossy(&self.s[self.pos + 2..end]);
+                if let Some(rest) = d.get_mut(..7) {
+                    if rest.eq_ignore_ascii_case("doctype") { d = d[7..].trim().to_string(); }
+                }
+                self.pos = (end + 1).min(self.s.len());
+                return Some(Token::Doctype(d));
+            }
+            if self.s[self.pos..].starts_with(b"</") {
+                let end = self.find_from(self.pos + 2, b">");
+                if complete_only && end == self.s.len() { return None; }
+                let name = ascii_name(&self.s[self.pos + 2..end]);
+                self.pos = (end + 1).min(self.s.len());
+                return Some(Token::End(name));
+            }
+            if self.s.get(self.pos + 1).is_some_and(u8::is_ascii_alphabetic) {
+                let end = self.find_from(self.pos + 1, b">");
+                if complete_only && end == self.s.len() { return None; }
+                return Some(self.tag());
+            }
+            self.pos += 1;
+            return Some(Token::Text("<".into()));
+        }
+        let found = self.find_from(self.pos, b"<");
+        let end = if complete_only && found == self.s.len() { self.entity_safe_end(self.pos, found) } else { found };
+        if complete_only && end == self.pos { return None; }
+        let text = decode_range(&self.s[self.pos..end]);
+        self.pos = end;
+        if text.is_empty() { return self.next_impl(complete_only); }
+        Some(Token::Text(text))
+    }
+
     fn tag(&mut self) -> Token {
         self.pos += 1; // <
         let start = self.pos;
-        while self.pos < self.s.len() && (self.s[self.pos].is_ascii_alphanumeric() || matches!(self.s[self.pos], b'-' | b':' | b'_')) { self.pos += 1; }
-        let tag = String::from_utf8_lossy(&self.s[start..self.pos]).to_ascii_lowercase();
+        while self.pos < self.s.len() && (self.s[self.pos].is_ascii_alphanumeric() || matches!(self.s[self.pos], b'-' | b':' | b'_')) {
+            self.pos += 1;
+        }
+        let tag = ascii_name(&self.s[start..self.pos]);
         let mut attrs = Vec::new();
         let mut self_closing = false;
         loop {
@@ -473,43 +926,84 @@ impl<'a> Tokenizer<'a> {
             if self.pos >= self.s.len() { break; }
             if self.s[self.pos] == b'>' { self.pos += 1; break; }
             if self.s[self.pos] == b'/' && self.s.get(self.pos + 1) == Some(&b'>') {
-                self_closing = true; self.pos += 2; break;
+                self_closing = true;
+                self.pos += 2;
+                break;
             }
             let ns = self.pos;
-            while self.pos < self.s.len() && !matches!(self.s[self.pos], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') { self.pos += 1; }
-            let name = String::from_utf8_lossy(&self.s[ns..self.pos]).to_ascii_lowercase();
+            while self.pos < self.s.len() && !matches!(self.s[self.pos], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') {
+                self.pos += 1;
+            }
+            let name = ascii_name(&self.s[ns..self.pos]);
             self.skip_ws();
             let mut value = String::new();
             if self.s.get(self.pos) == Some(&b'=') {
                 self.pos += 1;
                 self.skip_ws();
                 if matches!(self.s.get(self.pos), Some(b'"') | Some(b'\'')) {
-                    let q = self.s[self.pos]; self.pos += 1;
+                    let q = self.s[self.pos];
+                    self.pos += 1;
                     let vs = self.pos;
                     while self.pos < self.s.len() && self.s[self.pos] != q { self.pos += 1; }
-                    value = decode_entities(&String::from_utf8_lossy(&self.s[vs..self.pos]));
+                    value = decode_range(&self.s[vs..self.pos]);
                     if self.pos < self.s.len() { self.pos += 1; }
                 } else {
                     let vs = self.pos;
-                    while self.pos < self.s.len() && !self.s[self.pos].is_ascii_whitespace() && self.s[self.pos] != b'>' { self.pos += 1; }
-                    value = decode_entities(&String::from_utf8_lossy(&self.s[vs..self.pos]));
+                    while self.pos < self.s.len() && !self.s[self.pos].is_ascii_whitespace() && self.s[self.pos] != b'>' {
+                        self.pos += 1;
+                    }
+                    value = decode_range(&self.s[vs..self.pos]);
                 }
             }
             if !name.is_empty() { attrs.push(Attr(name, value)); }
         }
         Token::Start { tag, attrs, self_closing }
     }
-    fn skip_ws(&mut self) { while self.pos < self.s.len() && self.s[self.pos].is_ascii_whitespace() { self.pos += 1; } }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.s.len() && self.s[self.pos].is_ascii_whitespace() { self.pos += 1; }
+    }
 }
 
 fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
-pub fn decode_entities(s: &str) -> String {
-    if !s.contains('&') { return s.to_string(); }
+fn lossy(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn ascii_name(bytes: &[u8]) -> String {
+    if bytes.iter().all(u8::is_ascii) {
+        String::from_utf8(bytes.iter().map(u8::to_ascii_lowercase).collect()).unwrap()
+    } else {
+        lossy(bytes).to_ascii_lowercase()
+    }
+}
+
+fn decode_range(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    match std::str::from_utf8(bytes) {
+        Ok(s) => decode_entities_into(s, &mut out),
+        Err(_) => {
+            let cow = String::from_utf8_lossy(bytes);
+            decode_entities_into(&cow, &mut out);
+        }
+    }
+    out
+}
+
+/// Decode entities into an existing buffer. Named entities are appended as
+/// `&'static str` and numeric ones via `push(char)`: no per-entity allocation.
+pub fn decode_entities_into(s: &str, out: &mut String) {
+    if !s.as_bytes().contains(&b'&') {
+        out.push_str(s);
+        return;
+    }
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] != b'&' {
@@ -525,24 +1019,31 @@ pub fn decode_entities(s: &str) -> String {
         let name = &s[name_start..i];
         let semi = i < bytes.len() && bytes[i] == b';';
         if semi { i += 1; }
-        let decoded = if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
-            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).map(|c| c.to_string())
+        let decoded_char = if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
         } else if let Some(dec) = name.strip_prefix('#') {
-            dec.parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
+            dec.parse::<u32>().ok().and_then(char::from_u32)
         } else {
-            named_entity(name).map(|c| c.to_string())
+            None
         };
-        if let Some(value) = decoded {
-            out.push_str(&value);
+        if let Some(ch) = decoded_char {
+            out.push(ch);
             continue;
         }
-        // Known entities may omit the trailing semicolon in HTML.
-        if !semi && matches!(name, "amp" | "lt" | "gt" | "quot" | "nbsp" | "copy" | "reg" | "trade") {
-            if let Some(value) = named_entity(name) { out.push_str(&value); continue; }
+        if let Some(value) = named_entity(name) {
+            if semi || matches!(name, "amp" | "lt" | "gt" | "quot" | "nbsp" | "copy" | "reg" | "trade") {
+                out.push_str(value);
+                continue;
+            }
         }
         out.push('&');
         i = start + 1;
     }
+}
+
+pub fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    decode_entities_into(s, &mut out);
     out
 }
 
@@ -592,150 +1093,281 @@ fn named_entity(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Tree builder state shared by one-shot and incremental parsing.
+struct TreeBuilder {
+    dom: Dom,
+    stack: Vec<NodeId>,
+    head_done: bool,
+    rawtext: Option<(NodeId, StrRef, String)>,
+}
 
-pub fn parse(input: &str) -> Dom {
-    let mut dom = Dom::new();
-    let mut stack = vec![dom.root];
-    let mut head_done = false;
-    let tokens = Tokenizer::new(input).tokenize();
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i].clone();
-        i += 1;
-        match tok {
-            Token::Doctype(d) => { dom.add(NodeKind::Doctype(d), dom.root); }
-            Token::Comment(c) => { let p = *stack.last().unwrap(); dom.add(NodeKind::Comment(c), p); }
+impl TreeBuilder {
+    fn new(dom: Dom) -> Self { Self { stack: vec![dom.root], dom, head_done: false, rawtext: None } }
+
+    fn element(&mut self, tag: StrRef, attrs: Vec<Attr>, parent: NodeId) -> NodeId {
+        self.dom.add_parts(NodeKind::Element { tag, attrs: () }, attrs, parent)
+    }
+
+    /// Chunk boundaries split text runs into several tokens; merge them so the
+    /// resulting arena matches one-shot parsing exactly.
+    fn push_text(&mut self, parent: NodeId, text: &str) {
+        if let Some(last) = self.dom.children(parent).last().copied() {
+            if let NodeKind::Text(previous) = self.dom.nodes[last].kind {
+                let mut merged = previous.as_str().to_string();
+                merged.push_str(text);
+                self.dom.nodes[last].kind = NodeKind::Text(StrRef::from(merged));
+                return;
+            }
+        }
+        self.dom.add_parts(NodeKind::Text(StrRef::from(text)), Vec::new(), parent);
+    }
+
+    fn process(&mut self, token: Token) {
+        if self.rawtext.is_some() {
+            self.process_rawtext(token);
+            return;
+        }
+        match token {
+            Token::Doctype(d) => {
+                let root = self.dom.root;
+                self.dom.add_parts(NodeKind::Doctype(StrRef::from(d)), Vec::new(), root);
+            }
+            Token::Comment(c) => {
+                let p = *self.stack.last().unwrap();
+                self.dom.add_parts(NodeKind::Comment(StrRef::from(c)), Vec::new(), p);
+            }
             Token::Text(t) => {
-                if t.trim().is_empty() && stack.len() > 1 { continue; }
-                let p = *stack.last().unwrap();
-                dom.add(NodeKind::Text(t), p);
+                if t.trim().is_empty() && self.stack.len() > 1 { return; }
+                let p = *self.stack.last().unwrap();
+                self.push_text(p, &t);
             }
             Token::Start { tag, attrs, self_closing } => {
-                if tag == "html" && dom.document_element().is_none() {
-                    let id = dom.add(NodeKind::Element { tag, attrs }, *stack.last().unwrap());
-                    if !self_closing { stack.push(id); }
-                    continue;
+                let tag_ref = StrRef::from(tag.as_str());
+                if tag == "html" && self.dom.document_element().is_none() {
+                    let id = self.element(tag_ref, attrs, *self.stack.last().unwrap());
+                    if !self_closing { self.stack.push(id); }
+                    return;
                 }
-                if stack.len() == 1 && tag != "html" {
-                    let html = dom.add(NodeKind::Element { tag: "html".into(), attrs: Vec::new() }, dom.root);
-                    stack.push(html);
+                if self.stack.len() == 1 && tag != "html" {
+                    let html = self.element(StrRef::from("html"), Vec::new(), self.dom.root);
+                    self.stack.push(html);
                 }
-                if tag == "body" && !head_done {
-                    let has_head = dom.nodes[*stack.last().unwrap()].children.iter().any(|&c| dom.tag(c) == Some("head"));
+                if tag == "body" && !self.head_done {
+                    let has_head = self.dom.children(*self.stack.last().unwrap()).iter()
+                        .any(|&c| self.dom.tag(c) == Some("head"));
                     if !has_head {
-                        let head = dom.add(NodeKind::Element { tag: "head".into(), attrs: Vec::new() }, *stack.last().unwrap());
-                        stack.push(head);
+                        let head = self.element(StrRef::from("head"), Vec::new(), *self.stack.last().unwrap());
+                        self.stack.push(head);
                     }
-                    head_done = true;
-                    while stack.len() > 1 && dom.tag(*stack.last().unwrap()) != Some("html") { stack.pop(); }
+                    self.head_done = true;
+                    while self.stack.len() > 1 && self.dom.tag(*self.stack.last().unwrap()) != Some("html") {
+                        self.stack.pop();
+                    }
                 }
-                if !head_done && matches!(tag.as_str(), "meta" | "link" | "title" | "style" | "script" | "base") {
-                    let has_head = stack.iter().any(|&s| dom.tag(s) == Some("head"));
+                if !self.head_done && matches!(tag.as_str(), "meta" | "link" | "title" | "style" | "script" | "base") {
+                    let has_head = self.stack.iter().any(|&s| self.dom.tag(s) == Some("head"));
                     if !has_head {
-                        let parent = *stack.last().unwrap();
-                        let head = dom.add(NodeKind::Element { tag: "head".into(), attrs: Vec::new() }, parent);
-                        stack.insert(stack.len() - 1, head);
+                        let parent = *self.stack.last().unwrap();
+                        let head = self.element(StrRef::from("head"), Vec::new(), parent);
+                        let at = self.stack.len() - 1;
+                        self.stack.insert(at, head);
                     }
                 }
                 if matches!(tag.as_str(), "p" | "li" | "dt" | "dd" | "tr" | "td" | "th" | "option") {
-                    while stack.len() > 1 && dom.tag(*stack.last().unwrap()) == Some(tag.as_str()) {
-                        stack.pop();
+                    while self.stack.len() > 1 && self.dom.tag(*self.stack.last().unwrap()) == Some(tag.as_str()) {
+                        self.stack.pop();
                     }
                 }
                 if tag == "option" || tag == "optgroup" {
-                    while stack.len() > 1 && matches!(dom.tag(*stack.last().unwrap()), Some("option" | "optgroup")) { stack.pop(); }
-                }
-                let parent = *stack.last().unwrap();
-                let id = dom.add(NodeKind::Element { tag: tag.clone(), attrs }, parent);
-                if tag == "template" {
-                    stack.push(id);
-                    let content = dom.create_fragment(id);
-                    stack.push(content);
-                    continue;
-                }
-                if VOID.contains(&tag.as_str()) || self_closing { continue; }
-                if matches!(tag.as_str(), "script" | "style" | "title" | "textarea") {
-                    let mut text = String::new();
-                    while i < tokens.len() {
-                        match &tokens[i] {
-                            Token::End(t) if t == &tag => { i += 1; break; }
-                            Token::End(_) => break,
-                            Token::Text(s) => { text.push_str(s); i += 1; }
-                            Token::Start { .. } | Token::Comment(_) | Token::Doctype(_) => { i += 1; }
-                        }
+                    while self.stack.len() > 1 && matches!(self.dom.tag(*self.stack.last().unwrap()), Some("option" | "optgroup")) {
+                        self.stack.pop();
                     }
-                    if !text.is_empty() { dom.add(NodeKind::Text(text), id); }
-                    continue;
                 }
-                stack.push(id);
+                let parent = *self.stack.last().unwrap();
+                let id = self.element(tag_ref, attrs, parent);
+                if tag == "template" {
+                    self.stack.push(id);
+                    let content = self.dom.create_fragment(id);
+                    self.stack.push(content);
+                    return;
+                }
+                if VOID.contains(&tag.as_str()) || self_closing { return; }
+                if matches!(tag.as_str(), "script" | "style" | "title" | "textarea") {
+                    self.rawtext = Some((id, tag_ref, String::new()));
+                    return;
+                }
+                self.stack.push(id);
             }
             Token::End(tag) => {
-                if VOID.contains(&tag.as_str()) { continue; }
+                if VOID.contains(&tag.as_str()) { return; }
                 if tag == "template" {
-                    if let Some(pos) = stack.iter().rposition(|&s| dom.tag(s) == Some("template")) {
-                        stack.truncate(pos);
+                    if let Some(pos) = self.stack.iter().rposition(|&s| self.dom.tag(s) == Some("template")) {
+                        self.stack.truncate(pos);
                     }
-                    continue;
+                    return;
                 }
-                if let Some(pos) = stack.iter().rposition(|&s| dom.tag(s) == Some(tag.as_str())) {
+                if let Some(pos) = self.stack.iter().rposition(|&s| self.dom.tag(s) == Some(tag.as_str())) {
                     let mut reopen = Vec::new();
-                    if pos + 1 < stack.len() {
-                        for &node in &stack[pos + 1..] {
-                            let t = dom.tag(node).unwrap_or("").to_ascii_lowercase();
+                    if pos + 1 < self.stack.len() {
+                        for &node in &self.stack[pos + 1..] {
+                            let t = self.dom.tag(node).unwrap_or("").to_ascii_lowercase();
                             if matches!(t.as_str(), "b" | "i" | "em" | "strong" | "u" | "s" | "a" | "span" | "small" | "mark") {
-                                if let NodeKind::Element { tag, attrs } = &dom.nodes[node].kind {
-                                    reopen.push((tag.clone(), attrs.clone()));
-                                }
+                                let (kind, attrs) = self.dom.clone_parts(node);
+                                reopen.push((kind, attrs));
                             }
                         }
                     }
-                    stack.truncate(pos);
-                    for (tag, attrs) in reopen {
-                        let p = *stack.last().unwrap();
-                        let node = dom.add(NodeKind::Element { tag, attrs }, p);
-                        stack.push(node);
+                    self.stack.truncate(pos);
+                    for (kind, attrs) in reopen {
+                        let p = *self.stack.last().unwrap();
+                        let node = self.dom.add_parts(kind, attrs, p);
+                        self.stack.push(node);
                     }
                 }
-                if tag == "body" { head_done = true; }
+                if tag == "body" { self.head_done = true; }
             }
         }
     }
-    dom
+
+    fn process_rawtext(&mut self, token: Token) {
+        let Some((node, tag, mut text)) = self.rawtext.take() else { return };
+        match token {
+            Token::Text(s) => {
+                text.push_str(&s);
+                self.rawtext = Some((node, tag, text));
+            }
+            // The first end tag closes rawtext, even if it names another element.
+            Token::End(_) => {
+                if !text.is_empty() {
+                    self.dom.add_parts(NodeKind::Text(StrRef::from(text)), Vec::new(), node);
+                }
+            }
+            _ => { self.rawtext = Some((node, tag, text)); }
+        }
+    }
+}
+
+/// Incremental parser. `append_chunk` emits tokens to an optional callback and
+/// builds the DOM as soon as a token is complete; `finish` flushes trailing
+/// text/incomplete markup with EOF semantics.
+pub struct HtmlChunkParser<F = fn(&Token)> {
+    builder: TreeBuilder,
+    buf: String,
+    pos: usize,
+    sink: F,
+}
+
+impl HtmlChunkParser<fn(&Token)> {
+    pub fn new() -> Self { Self::with_capacity(0) }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_sink_capacity(|_: &Token| {}, capacity)
+    }
+}
+
+impl Default for HtmlChunkParser<fn(&Token)> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<F: FnMut(&Token)> HtmlChunkParser<F> {
+    pub fn with_sink(sink: F) -> Self { Self::with_sink_capacity(sink, 0) }
+
+    pub fn with_sink_capacity(sink: F, capacity: usize) -> Self {
+        Self { builder: TreeBuilder::new(Dom::with_capacity(capacity)), buf: String::new(), pos: 0, sink }
+    }
+
+    pub fn append_chunk(&mut self, chunk: &str) {
+        if chunk.is_empty() { return; }
+        self.buf.push_str(chunk);
+        {
+            let mut tokenizer = Tokenizer::new_at(self.buf.as_bytes(), self.pos);
+            while let Some(token) = tokenizer.next_complete_token() {
+                self.pos = tokenizer.pos;
+                (self.sink)(&token);
+                self.builder.process(token);
+            }
+            self.pos = tokenizer.pos;
+        }
+        if self.pos > 65_536 && self.pos * 2 > self.buf.len() {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    pub fn dom(&self) -> &Dom { &self.builder.dom }
+    pub fn dom_mut(&mut self) -> &mut Dom { &mut self.builder.dom }
+
+    pub fn finish(mut self) -> Dom {
+        {
+            let mut tokenizer = Tokenizer::new_at(self.buf.as_bytes(), self.pos);
+            while let Some(token) = tokenizer.next_token() {
+                self.pos = tokenizer.pos;
+                (self.sink)(&token);
+                self.builder.process(token);
+            }
+        }
+        self.builder.dom
+    }
+}
+
+/// Event-based callback parsing (no arena needed by the caller).
+pub fn parse_events<F: FnMut(&Token)>(input: &str, sink: F) {
+    let mut parser = HtmlChunkParser::with_sink_capacity(sink, input.len() / 40);
+    parser.append_chunk(input);
+    let _ = parser.finish();
+}
+
+pub fn parse(input: &str) -> Dom {
+    let mut parser = HtmlChunkParser::with_capacity(input.len() / 40);
+    parser.append_chunk(input);
+    parser.finish()
 }
 
 pub fn parse_fragment(input: &str, parent: &mut Dom, id: NodeId) {
     let frag = parse(input);
-    let mut children = frag.nodes[frag.root].children.clone();
-    // Unwrap implicit html/body wrappers; fragments insert their contents, not the document shell.
+    let mut children = frag.children(frag.root);
     if let Some(html) = children.iter().copied().find(|&n| frag.tag(n) == Some("html")) {
-        children = frag.nodes[html].children.clone();
+        children = frag.children(html);
     }
     if let Some(body) = children.iter().copied().find(|&n| frag.tag(n) == Some("body")) {
-        children = frag.nodes[body].children.clone();
+        children = frag.children(body);
     }
-    // A fragment's nodes live in another arena; copy them recursively.
-    fn copy(src: &Dom, id: NodeId, dst: &mut Dom, parent: NodeId) {
-        let kind = match &src.nodes[id].kind {
-            NodeKind::Document => return,
-            NodeKind::Element { tag, attrs } => NodeKind::Element { tag: tag.clone(), attrs: attrs.clone() },
-            NodeKind::Text(t) => NodeKind::Text(t.clone()),
-            NodeKind::Comment(c) => NodeKind::Comment(c.clone()),
-            NodeKind::Doctype(d) => NodeKind::Doctype(d.clone()),
-        };
-        let new = dst.add(kind, parent);
-        for &c in &src.nodes[id].children { copy(src, c, dst, new); }
+    let mut stack: Vec<(NodeId, NodeId)> = children.into_iter().rev().map(|child| (child, id)).collect();
+    while let Some((src, dst)) = stack.pop() {
+        let Some((kind, attrs)) = parent.clone_parts_from(&frag, src) else { continue };
+        let new = parent.add_parts(kind, attrs, dst);
+        for child in frag.children(src).into_iter().rev() { stack.push((child, new)); }
     }
-    for c in children { copy(&frag, c, parent, id); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_size_and_links() {
+        assert!(std::mem::size_of::<DomNode>() <= 40);
+        let dom = parse("<div><span id='a'></span><i></i></div>");
+        let div = dom.query_selector("div").unwrap();
+        let span = dom.by_id("a").unwrap();
+        assert_eq!(dom.nodes[div].first_child, span.as_u32());
+        assert_eq!(dom.nodes[span].parent, Some(div));
+        assert_eq!(dom.children(div).len(), 2);
+    }
+
     #[test]
     fn entities() {
         assert_eq!(decode_entities("a&amp;b&#65;&#x42;&nbsp;"), "a&bAB\u{a0}");
         assert_eq!(decode_entities("&laquo;Привет&raquo;&mdash;&#x42;&rub;"), "«Привет»—B₽");
     }
+
+    #[test]
+    fn entity_decoding_into_buffer() {
+        let mut out = String::from("pre:");
+        decode_entities_into("&amp;&lt;&gt;&#x1F600;&copy;", &mut out);
+        assert_eq!(out, "pre:&<>😀©");
+    }
+
     #[test]
     fn tree() {
         let dom = parse("<html><head><title>T</title></head><body><div id='x' class='a b'>hi<p>there</div></body></html>");
@@ -745,6 +1377,7 @@ mod tests {
         assert!(dom.matches(x, "div.a"));
         assert_eq!(dom.query_selector_all("p").len(), 1);
     }
+
     #[test]
     fn void_and_implicit() {
         let dom = parse("<p>one<br>two<img src=x>");
@@ -752,5 +1385,26 @@ mod tests {
         assert_eq!(dom.query_selector_all("br").len(), 1);
         assert_eq!(dom.query_selector_all("img").len(), 1);
         assert_eq!(dom.attr(dom.query_selector("img").unwrap(), "src"), Some("x"));
+    }
+
+    #[test]
+    fn chunked_parse_matches_one_shot() {
+        let html = "<html><head><title>&amp;T</title></head><body><div id='x' class='a b'>a&amp;b<!--c--><template><span id='s'>&#65;</span></template></div><script>var x = 1 < 2;</script></body></html>";
+        let expected = parse(html);
+        let mut stream = HtmlChunkParser::new();
+        for ch in html.chars() { stream.append_chunk(&ch.to_string()); }
+        let actual = stream.finish();
+        assert_eq!(actual.nodes.len(), expected.nodes.len());
+        assert_eq!(actual.serialize(actual.root), expected.serialize(expected.root));
+        assert_eq!(actual.title(), "&T");
+    }
+
+    #[test]
+    fn events_are_emitted() {
+        let mut tags = Vec::new();
+        parse_events("<div id='x'>hi</div>", |token| {
+            if let Token::Start { tag, .. } = token { tags.push(tag.clone()); }
+        });
+        assert_eq!(tags, vec!["div".to_string()]);
     }
 }

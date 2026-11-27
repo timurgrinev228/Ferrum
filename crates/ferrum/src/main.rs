@@ -110,6 +110,29 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     if let Err(e) = interp.run_scripts(&scripts) { eprintln!("JS error: {e}"); }
     interp.run_timers();
 
+    // Video: decode the first frame and expose it as an <img> via a data URI.
+    for id in interp.dom.query_selector_all("video") {
+        if let Some(src) = interp.dom.attr(id, "src").map(str::to_string) {
+            if let Ok(u) = base.join(&src) {
+                if let Ok(r) = client.get(&u.to_string()) {
+                    if let Ok(video) = ferrum_codec::decode_video_ffmpeg(&r.body, 1) {
+                        let png = ferrum_image::encode_png(&video.frames[0]);
+                        let uri = format!("data:image/png;base64,{}", ferrum_crypto::encoding::base64_encode(&png));
+                        let parent = interp.dom.nodes[id].parent.unwrap_or(interp.dom.root);
+                        let img = interp.dom.add(ferrum_html::NodeKind::Element {
+                            tag: "img".into(), attrs: vec![ferrum_html::Attr("src".into(), uri)],
+                        }, parent);
+                        let w = interp.dom.attr(id, "width").unwrap_or("320");
+                        let h = interp.dom.attr(id, "height").unwrap_or("240");
+                        interp.dom.set_attr(img, "width", w);
+                        interp.dom.set_attr(img, "height", h);
+                        interp.dom.set_attr(id, "style", "display:none");
+                    }
+                }
+            }
+        }
+    }
+
     let mut images = HashMap::new();
     let mut fetch_handles = Vec::new();
     for id in interp.dom.query_selector_all("img") {

@@ -419,15 +419,26 @@ fn auto_margins(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> (bool, bool) 
 fn text_items(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedStyle, raw: &str) -> Vec<InlineItem> {
     let whitespace = declared_string(dom, sheets, node, "white-space").unwrap_or_default();
     let preserved = whitespace == "pre" || whitespace == "pre-wrap";
+    let pre_line = whitespace == "pre-line";
     let tab_size = declared_len(dom, sheets, node, "tab-size", style.font_size)
         .unwrap_or(8.0).round().max(1.0) as usize;
-    let text = if preserved {
+    let text = if preserved || pre_line {
         raw.replace('\t', &" ".repeat(tab_size))
     } else {
         collapse_ws(raw)
     };
     let text = style_text(dom, sheets, node, style, text);
-    if preserved {
+    if pre_line {
+        let mut out = Vec::new();
+        for (i, part) in text.split('\n').enumerate() {
+            if i > 0 { out.push(InlineItem::Break); }
+            let part = collapse_ws(part);
+            if !part.is_empty() {
+                out.push(InlineItem::Text { node, text: part, style: style.clone() });
+            }
+        }
+        out
+    } else if preserved {
         let mut out = Vec::new();
         for (i, part) in text.split('\n').enumerate() {
             if i > 0 { out.push(InlineItem::Break); }
@@ -1394,19 +1405,31 @@ fn is_control(tag: Option<&str>) -> bool {
     matches!(tag, Some("input" | "button" | "textarea" | "select"))
 }
 
+fn collect_options(dom: &Dom, node: NodeId, out: &mut Vec<NodeId>) {
+    for child in &dom.nodes[node].children {
+        match dom.tag(*child) {
+            Some("option") => out.push(*child),
+            Some("optgroup") => collect_options(dom, *child, out),
+            _ => {}
+        }
+    }
+}
+
 fn control_text(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> (String, bool) {
     let tag = dom.tag(node);
     if tag == Some("textarea") {
         return (transform_text(dom, sheets, node, dom.text_content(node).trim().to_string()), false);
     }
     if tag == Some("select") {
+        let mut options = Vec::new();
+        collect_options(dom, node, &mut options);
         let mut chosen = None;
-        let mut first = None;
-        for child in &dom.nodes[node].children {
-            if dom.tag(*child) != Some("option") { continue; }
-            let text = dom.text_content(*child).trim().to_string();
-            if first.is_none() { first = Some(text.clone()); }
-            if dom.attr(*child, "selected").is_some() { chosen = Some(text); break; }
+        let first = options.first().map(|o| dom.text_content(*o).trim().to_string());
+        for option in options {
+            if dom.attr(option, "selected").is_some() {
+                chosen = Some(dom.text_content(option).trim().to_string());
+                break;
+            }
         }
         return (transform_text(dom, sheets, node, chosen.or(first).unwrap_or_default()), false);
     }
@@ -1414,7 +1437,11 @@ fn control_text(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> (String, bool
         return (transform_text(dom, sheets, node, collapse_ws(&dom.text_content(node))), false);
     }
     if let Some(value) = dom.attr(node, "value") {
-        if !value.is_empty() { return (transform_text(dom, sheets, node, value.to_string()), false); }
+        if !value.is_empty() {
+            let kind = dom.attr(node, "type").unwrap_or("text").to_ascii_lowercase();
+            let displayed = if kind == "password" { "•".repeat(value.chars().count()) } else { value.to_string() };
+            return (transform_text(dom, sheets, node, displayed), false);
+        }
     }
     if let Some(placeholder) = dom.attr(node, "placeholder") {
         if !placeholder.is_empty() { return (transform_text(dom, sheets, node, placeholder.to_string()), true); }
@@ -1439,7 +1466,10 @@ fn control_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &Computed
         .and_then(|v| v.strip_suffix('%')?.parse::<f32>().ok())
         .map(|n| n.clamp(0.0, 100.0) / 100.0 * available);
     let w = css_pct.or(declared_w).unwrap_or_else(|| match tag {
-        Some("textarea") => 220.0,
+        Some("textarea") => dom.attr(node, "cols")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|n| (n * fs * 0.62 + pad_h + border).max(1.0))
+            .unwrap_or(220.0),
         Some("select") => (measure_styled(&text, fs, style.font_weight >= 600) + pad_h + border + 18.0).min(200.0),
         Some("button") => measure_styled(&text, fs, style.font_weight >= 600) + pad_h + border,
         _ => dom.attr(node, "size").and_then(|v| v.parse::<f32>().ok())
@@ -1447,7 +1477,12 @@ fn control_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &Computed
             .unwrap_or(160.0),
     });
     let declared_h = declared_len(dom, sheets, node, "height", fs).or(style.height);
-    let h = declared_h.unwrap_or_else(|| if tag == Some("textarea") { 88.0 } else { lh + pad_v + border });
+    let h = declared_h.unwrap_or_else(|| if tag == Some("textarea") {
+        dom.attr(node, "rows")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|n| n * lh + pad_v + border)
+            .unwrap_or(88.0)
+    } else { lh + pad_v + border });
     (w.max(1.0).min(available.max(1.0)), h.max(1.0))
 }
 
@@ -1628,6 +1663,7 @@ struct FlexItem {
     boxes: Range<usize>,
     runs: Range<usize>,
     grow: f32,
+    area: Option<(usize, usize, usize, usize)>,
 }
 
 fn layout_flex_children(
@@ -1669,7 +1705,7 @@ fn layout_flex_children(
                 l.boxes[idx].runs.push(ri);
                 items.push(FlexItem {
                     idx, w, h: lh, boxes: (box_start + 1)..l.boxes.len(),
-                    runs: run_start..l.runs.len(), grow: 0.0,
+                    runs: run_start..l.runs.len(), grow: 0.0, area: None,
                 });
             }
             ferrum_html::NodeKind::Element { tag, .. } => {
@@ -1702,7 +1738,7 @@ fn layout_flex_children(
                 };
                 items.push(FlexItem {
                     idx, w, h, boxes: (box_start + 1)..l.boxes.len(),
-                    runs: run_start..l.runs.len(), grow,
+                    runs: run_start..l.runs.len(), grow, area: None,
                 });
             }
             _ => {}
@@ -1864,6 +1900,30 @@ fn grid_columns(value: &str, content_width: f32, gap: f32) -> Vec<f32> {
     if cols.is_empty() { vec![content_width] } else { cols }
 }
 
+fn parse_grid_areas(value: &str) -> HashMap<String, (usize, usize, usize, usize)> {
+    let mut rows: Vec<Vec<&str>> = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find(|c| c == '"' || c == '\'') {
+        let quote = rest.as_bytes()[start] as char;
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find(quote) else { break; };
+        rows.push(rest[..end].split_whitespace().collect());
+        rest = &rest[end + 1..];
+    }
+    let mut out = HashMap::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, name) in row.iter().enumerate() {
+            if name == &"." || out.contains_key(*name) { continue; }
+            let mut cspan = 1;
+            while row.get(c + cspan).copied() == Some(*name) { cspan += 1; }
+            let mut rspan = 1;
+            while rows.get(r + rspan).and_then(|next| next.get(c)).copied() == Some(*name) { rspan += 1; }
+            out.insert((*name).to_string(), (r, c, rspan, cspan));
+        }
+    }
+    out
+}
+
 fn layout_grid_children(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], parent: NodeId,
     start_x: f32, start_y: f32, available: f32, parent_idx: usize,
@@ -1875,19 +1935,30 @@ fn layout_grid_children(
     let content_width = (available - pstyle.padding.horizontal() - pstyle.border_width.horizontal()).max(1.0);
     let gap = declared_len(dom, sheets, parent, "gap", pstyle.font_size).unwrap_or(0.0).max(0.0);
     let place_items = declared_string(dom, sheets, parent, "place-items").unwrap_or_default();
-    let center_items = place_items.contains("center");
+    let justify_items = declared_string(dom, sheets, parent, "justify-items").unwrap_or_default();
+    let align_x = if place_items.contains("center") || justify_items == "center" { 1 }
+        else if justify_items == "end" { 2 } else { 0 };
+    let center_y = place_items.contains("center");
+    let areas = parse_grid_areas(&declared_string(dom, sheets, parent, "grid-template-areas")
+        .unwrap_or_default());
     let cols = columns_override.unwrap_or_else(|| grid_columns(
         &declared_string(dom, sheets, parent, "grid-template-columns").unwrap_or_default(),
         content_width, gap));
+    let auto_rows = declared_len(dom, sheets, parent, "grid-auto-rows", pstyle.font_size).unwrap_or(0.0);
+    let n = cols.len().max(1);
     let mut items: Vec<FlexItem> = Vec::new();
-    for (item_index, child) in dom.nodes[parent].children.clone().into_iter().enumerate() {
+    for child in dom.nodes[parent].children.clone() {
         let ferrum_html::NodeKind::Element { tag, .. } = &dom.nodes[child].kind else { continue };
         let tag = tag.clone();
         let style = child_style(dom, sheets, child, &pstyle);
         if style.display == Display::None { continue; }
         let box_start = l.boxes.len();
         let run_start = l.runs.len();
-        let col_width = cols[item_index % cols.len()];
+        let area_name = declared_string(dom, sheets, child, "grid-area").unwrap_or_default();
+        let area = areas.get(&area_name).copied();
+        let col_width = area.map(|(_, c, _, cs)| {
+            cols.iter().skip(c).take(cs).fold(0.0f32, |a, v| a + v) + gap * (cs - 1) as f32
+        }).unwrap_or_else(|| cols[items.len() % cols.len()]);
         let w = declared_len(dom, sheets, child, "width", style.font_size).or(style.width)
             .unwrap_or(col_width).max(1.0);
         let (h, idx) = if is_control(Some(&tag)) {
@@ -1914,37 +1985,57 @@ fn layout_grid_children(
         };
         items.push(FlexItem {
             idx, w, h, boxes: (box_start + 1)..l.boxes.len(),
-            runs: run_start..l.runs.len(), grow: 0.0,
+            runs: run_start..l.runs.len(), grow: 0.0, area,
         });
     }
     if items.is_empty() { return (0.0, x); }
-    let n = cols.len();
-    let row_count = (items.len() + n - 1) / n;
-    let mut row_heights = vec![0.0f32; row_count];
+    let row_count = areas.values().map(|(r, _, rs, _)| r + rs).max().unwrap_or(0)
+        .max((items.len() + n - 1) / n).max(1);
+    let mut row_heights = vec![auto_rows; row_count];
     for (i, item) in items.iter().enumerate() {
-        row_heights[i / n] = row_heights[i / n].max(item.h);
-    }
-    let mut cy = inner_y;
-    for (i, item) in items.iter().enumerate() {
-        let row = i / n;
-        let col = i % n;
-        let col_offset = cols.iter().take(col).fold(0.0f32, |acc, c| acc + c);
-        let cell_w = cols.get(col).copied().unwrap_or(1.0);
-        let cx = x + col_offset + gap * col as f32
-            + if center_items { (cell_w - items[i].w).max(0.0) * 0.5 } else { 0.0 };
-        let by = cy + if center_items {
-            (row_heights[row] - items[i].h).max(0.0) * 0.5
-        } else { 0.0 };
-        l.boxes[item.idx].x = cx;
-        l.boxes[item.idx].y = by;
-        for j in item.boxes.clone() { l.boxes[j].x += cx; l.boxes[j].y += by; }
-        for j in item.runs.clone() { l.runs[j].x += cx; l.runs[j].y += by; }
-        if col + 1 == n {
-            cy += row_heights[row] + gap;
+        let (row, _, rspan, _) = item.area.unwrap_or((i / n, i % n, 1, 1));
+        for r in row..(row + rspan).min(row_count) {
+            row_heights[r] = row_heights[r].max(item.h / rspan as f32);
         }
     }
-    let total = row_heights.iter().sum::<f32>() + gap * (row_count - 1) as f32;
-    (total, x)
+    let total: f32 = row_heights.iter().fold(0.0, |a, h| a + h)
+        + gap * (row_count - 1) as f32;
+    let place_content = declared_string(dom, sheets, parent, "place-content").unwrap_or_default();
+    let content_offset = if place_content.contains("center") {
+        let parent_h = l.boxes[parent_idx].style.height
+            .or_else(|| declared_len(dom, sheets, parent, "height", pstyle.font_size));
+        parent_h.map(|h| (h - total).max(0.0) * 0.5).unwrap_or(0.0)
+    } else { 0.0 };
+
+    let mut row_y = Vec::with_capacity(row_count + 1);
+    let mut cursor = inner_y + content_offset;
+    for h in &row_heights {
+        row_y.push(cursor);
+        cursor += *h + gap;
+    }
+    row_y.push(cursor);
+    for (i, item) in items.iter().enumerate() {
+        let (row, col, rspan, cspan) = item.area.unwrap_or((i / n, i % n, 1, 1));
+        if row >= row_count { continue; }
+        let col_offset = cols.iter().take(col).fold(0.0f32, |a, v| a + v) + gap * col as f32;
+        let cell_w = cols.iter().skip(col).take(cspan).fold(0.0f32, |a, v| a + v)
+            + gap * (cspan - 1) as f32;
+        let cell_h = row_y[(row + rspan).min(row_count)] - row_y[row] - gap;
+        let bx = x + col_offset + match align_x {
+            1 => (cell_w - item.w).max(0.0) * 0.5,
+            2 => (cell_w - item.w).max(0.0),
+            _ => 0.0,
+        };
+        let by = row_y[row] + if center_y { (cell_h - item.h).max(0.0) * 0.5 } else { 0.0 };
+        l.boxes[item.idx].x = bx;
+        l.boxes[item.idx].y = by;
+        l.boxes[item.idx].width = cell_w.max(item.w);
+        l.boxes[item.idx].height = cell_h.max(item.h);
+        for j in item.boxes.clone() { l.boxes[j].x += bx; l.boxes[j].y += by; }
+        for j in item.runs.clone() { l.runs[j].x += bx; l.runs[j].y += by; }
+    }
+    (total + content_offset * 2.0, x)
+
 }
 
 fn layout_children(
@@ -2020,7 +2111,9 @@ fn layout_children(
             let break_all = declared_string(dom, sheets, parent, "word-break")
                 .map_or(false, |v| v == "break-all" || v == "break-word");
             let hyphens = declared_string(dom, sheets, parent, "hyphens").as_deref() == Some("auto");
-            wrap_inline(buf, available, break_all, hyphens)
+            let text_wrap = declared_string(dom, sheets, parent, "text-wrap").unwrap_or_default();
+            wrap_inline(buf, available, break_all, hyphens,
+                text_wrap == "balance" || text_wrap == "pretty")
         };
         let mut align = pstyle.text_align.trim().to_ascii_lowercase();
         if align == "start" && declared_string(dom, sheets, parent, "direction").as_deref() == Some("rtl") {
@@ -2768,16 +2861,16 @@ fn atomic_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedS
         .find(|(k, _)| k == "width").map(|(_, v)| v);
     if dom.tag(node) == Some("img") {
         let fit = declared_string(dom, sheets, node, "object-fit").unwrap_or_default();
-        if fit == "contain" || fit == "cover" {
+        if matches!(fit.as_str(), "contain" | "cover" | "scale-down") {
             let iw = attr_dim("width").unwrap_or(120.0);
             let ih = attr_dim("height").unwrap_or(90.0);
             let tw = declared_w.or(style.width).or(attr_dim("width")).unwrap_or(iw);
             let th = declared_len(dom, sheets, node, "height", style.font_size)
                 .or(style.height).or(attr_dim("height")).unwrap_or(ih);
-            let scale = if fit == "contain" {
-                (tw / iw).min(th / ih)
-            } else {
-                (tw / iw).max(th / ih)
+            let scale = match fit.as_str() {
+                "cover" => (tw / iw).max(th / ih),
+                "scale-down" => (tw / iw).min(th / ih).min(1.0),
+                _ => (tw / iw).min(th / ih),
             };
             return ((iw * scale).max(1.0), (ih * scale).max(1.0));
         }
@@ -2795,7 +2888,7 @@ fn atomic_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedS
     (w.max(1.0), h.max(1.0))
 }
 
-fn wrap_inline(items: &[InlineItem], max_width: f32, break_all: bool, hyphens: bool) -> Vec<Line> {
+fn wrap_inline(items: &[InlineItem], max_width: f32, break_all: bool, hyphens: bool, balance: bool) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     let mut current: Vec<LineItem> = Vec::new();
     let mut width: f32 = 0.0;
@@ -2878,6 +2971,20 @@ fn wrap_inline(items: &[InlineItem], max_width: f32, break_all: bool, hyphens: b
         }
     }
     if !current.is_empty() { finish(&mut lines, &mut current, &mut width, &mut height); }
+    if balance && lines.len() > 1 {
+        for i in 0..lines.len() - 1 {
+            let first_width = lines[i].width;
+            let first_len = lines[i].items.len();
+            let second_width: f32 = lines[i + 1].items.iter().map(|li| li.advance).sum();
+            if first_len <= 1 || first_width <= lines[i + 1].width * 1.25 { continue; }
+            let Some(item) = lines[i].items.last().cloned() else { continue; };
+            if second_width + item.advance > max_width { continue; }
+            lines[i].items.pop();
+            lines[i].width -= item.advance;
+            lines[i + 1].items.insert(0, item);
+            lines[i + 1].width = second_width + lines[i + 1].items[0].advance;
+        }
+    }
     lines
 }
 
@@ -2954,7 +3061,7 @@ mod tests {
         let text_items: Vec<InlineItem> = items.into_iter()
             .map(|(node, text, style)| InlineItem::Text { node, text, style })
             .collect();
-        let lines = wrap_inline(&text_items, 40.0, false, false);
+        let lines = wrap_inline(&text_items, 40.0, false, false, false);
         assert!(lines.len() > 1);
         assert!(lines.iter().flat_map(|l| &l.items).all(|li| li.advance <= 41.0));
     }
@@ -3345,6 +3452,122 @@ mod tests {
         assert_eq!(cells.len(), 2);
         assert!(cells[1].x - cells[0].x - cells[0].width >= 7.0,
             "border-spacing missing: {} {} {}", cells[0].x, cells[0].width, cells[1].x);
+    }
+
+    #[test]
+    fn white_space_pre_line_preserves_newlines_only() {
+        let sheets = vec![ferrum_css::parse(".p{white-space:pre-line}")];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='p'>первая   строка\nвторая</div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let runs: Vec<&Run> = l.runs.iter().filter(|r| !r.text.is_empty()).collect();
+        let joined: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(joined.contains("первая строка"), "spaces should collapse in pre-line: {:?}", joined);
+        assert!(runs.iter().any(|r| r.text.contains("вторая") && r.y > 25.0));
+    }
+
+    #[test]
+    fn text_wrap_balance_redistributes_words() {
+        let sheets = vec![ferrum_css::parse(".b{width:90px;text-wrap:balance}")];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='b'>очень длинный текст который переносится на несколько строк</div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 200.0);
+        let runs: Vec<&Run> = l.runs.iter().filter(|r| !r.text.trim().is_empty()).collect();
+        assert!(runs.len() > 2, "text should wrap");
+        let widths: Vec<f32> = {
+            let mut map: Vec<(f32, f32)> = Vec::new();
+            for r in &runs {
+                if let Some(entry) = map.iter_mut().find(|(y, _)| (*y - r.y).abs() < 1.0) { entry.1 += r.width; }
+                else { map.push((r.y, r.width)); }
+            }
+            map.into_iter().map(|(_, w)| w).collect()
+        };
+        assert!(widths.len() > 1);
+        let max = widths.iter().fold(0.0f32, |a, w| a.max(*w));
+        let min = widths.iter().fold(f32::MAX, |a, w| a.min(*w));
+        assert!(max / min.max(1.0) < 2.5, "balanced lines too uneven: {:?}", widths);
+    }
+
+    #[test]
+    fn harmless_text_properties_do_not_break_layout() {
+        let sheets = vec![ferrum_css::parse(
+            ".x{text-justify:inter-word;font-variant-numeric:tabular-nums}",
+        )];
+        let dom = ferrum_html::parse("<html><body><div class='x'>1234 текст</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        assert!(l.runs.iter().any(|r| r.text.contains("1234")));
+    }
+
+    #[test]
+    fn select_optgroup_textarea_rows_and_password() {
+        let dom = ferrum_html::parse(
+            "<html><body><select><optgroup label='A'><option>Alpha</option></optgroup>\
+             <optgroup label='B'><option selected>Beta</option></optgroup></select>\
+             <textarea rows='4' cols='10'>текст</textarea>\
+             <input type='password' value='secret' placeholder='пароль'></body></html>",
+        );
+        let l = layout(&dom, &[], 500.0);
+        let texts = run_texts(&l);
+        assert!(texts.iter().any(|t| *t == "Beta"), "selected option inside optgroup missing");
+        assert!(!texts.iter().any(|t| *t == "Alpha"));
+        assert!(texts.iter().any(|t| t.contains('•')) && !texts.iter().any(|t| t.contains("secret")));
+        let textarea = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.tag(n) == Some("textarea"))).unwrap();
+        assert!(textarea.height > 70.0 && textarea.width > 50.0, "rows/cols ignored: {:?}", (textarea.width, textarea.height));
+    }
+
+    #[test]
+    fn object_fit_scale_down_never_upscales() {
+        let dom = ferrum_html::parse(
+            "<html><body><img width='60' height='45' style='width:200px;height:200px;object-fit:scale-down' src='x'></body></html>",
+        );
+        let l = layout(&dom, &[], 400.0);
+        let img = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.tag(n) == Some("img"))).unwrap();
+        assert!((img.width - 60.0).abs() < 1.0 && (img.height - 45.0).abs() < 1.0,
+            "scale-down should keep intrinsic size: {:?}", (img.width, img.height));
+    }
+
+    #[test]
+    fn grid_template_areas_place_items() {
+        let sheets = vec![ferrum_css::parse(
+            ".g{display:grid;grid-template-columns:repeat(3,60px);gap:4px;\
+             grid-template-areas:'head head head' 'side main main'}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='g'>\
+             <div style='grid-area:head'>H</div><div style='grid-area:side'>S</div>\
+             <div style='grid-area:main'>M</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let by_text = |text: &str| -> &Box {
+            l.boxes.iter().find(|b| b.node.is_some_and(|n| {
+                dom.tag(n) == Some("div") && dom.text_content(n).trim() == text
+            })).unwrap()
+        };
+        let head = by_text("H");
+        let side = by_text("S");
+        let main = by_text("M");
+        assert!((head.width - 188.0).abs() < 2.0, "head should span 3 columns: {}", head.width);
+        assert!(side.y > head.y && side.y == main.y, "side/main share the second row");
+        assert!(main.x > side.x, "main should start in column 2");
+    }
+
+    #[test]
+    fn grid_justify_items_and_auto_rows() {
+        let sheets = vec![ferrum_css::parse(
+            ".g{display:grid;grid-template-columns:repeat(2,100px);grid-auto-rows:30px;justify-items:end}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='g'><div style='width:40px'>a</div><div style='width:40px'>b</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let items: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("div") && dom.attr(n, "style").is_some()))
+            .collect();
+        assert_eq!(items.len(), 2);
+        assert!((items[0].x - 68.0).abs() < 2.0, "justify-items:end failed: {}", items[0].x);
+        assert!(items[0].height >= 30.0, "grid-auto-rows ignored");
     }
 
     #[test]

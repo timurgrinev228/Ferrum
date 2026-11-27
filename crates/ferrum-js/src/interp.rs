@@ -701,6 +701,10 @@ impl Interp {
         }
     }
 
+    fn location_value(&self) -> Value {
+        self.global.borrow().get("location").unwrap_or(Value::Undefined)
+    }
+
     fn location_prop(&self, key: &str) -> Option<Value> {
         let url = ferrum_url::Url::parse(&self.location).ok();
         Some(match key {
@@ -723,6 +727,9 @@ impl Interp {
             "title" => Some(Value::Str(self.dom.title())),
             "URL" => Some(Value::Str(self.location.clone())),
             "cookie" => Some(Value::Str(self.cookies.clone())),
+            "location" => Some(self.location_value()),
+            "referrer" => Some(Value::Str(String::new())),
+            "readyState" => Some(Value::Str("complete".into())),
             "getElementById" => Some(Value::Native(Rc::new(|it, a, _| {
                 let id = a.first().map(to_string).unwrap_or_default();
                 Ok(it.dom.by_id(&id).map(|n| it.dom_value(n)).unwrap_or(Value::Null))

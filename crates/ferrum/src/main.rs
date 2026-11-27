@@ -238,8 +238,12 @@ fn render_page(page: &Page, width: usize, height: usize, address: &str, browser:
         r.text(42, 16, ">", 0xff222222, 12.0, true);
         r.rect(64, 10, 22, 28, 0xffdcdcdc);
         r.text(69, 16, "R", 0xff222222, 12.0, false);
-        r.rect(94, 10, (width as i32 - 104).max(20), 28, 0xffffffff);
-        r.border(94, 10, (width as i32 - 104).max(20), 28, 0xff999999, 1);
+        let field_w = (width as i32 - 144).max(20);
+        r.rect(94, 10, field_w, 28, 0xffffffff);
+        r.border(94, 10, field_w, 28, 0xff999999, 1);
+        r.rect(width as i32 - 42, 10, 34, 28, 0xffdcdcdc);
+        r.border(width as i32 - 42, 10, 34, 28, 0xff999999, 1);
+        r.text(width as i32 - 34, 16, "GO", 0xff222222, 12.0, true);
         let shown = if address.is_empty() && editing && !selected { "Type a URL and press Enter" } else { address };
         if selected && !address.is_empty() {
             let w = r.text_width(shown, 14.0);
@@ -552,6 +556,9 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                         Key::Named(NamedKey::Enter) => {
                             self.submit_address();
                         }
+                        Key::Character(ref c) if c == "\r" || c == "\n" => {
+                            self.submit_address();
+                        }
                         Key::Named(NamedKey::Escape) => {
                             self.editing = true;
                             self.address = self.page.url.to_string();
@@ -589,7 +596,10 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                     let (mx, my) = self.cursor;
                     if my < TOOLBAR_H as f32 {
                         self.focused_input = None;
-                        if mx < 30.0 {
+                        let win_w = self.window.as_ref().map(|w| w.inner_size().width as f32).unwrap_or(self.opts.width as f32);
+                        if mx > win_w - 42.0 {
+                            self.submit_address();
+                        } else if mx < 30.0 {
                             if self.hist_idx > 0 {
                                 self.hist_idx -= 1;
                                 let target = self.history[self.hist_idx].clone();

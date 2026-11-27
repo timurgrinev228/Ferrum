@@ -53,7 +53,9 @@ impl FontSet {
         for name in [
             "NotoSansSymbols2-Regular.ttf", "NotoSansSymbols-Regular.ttf",
             "DejaVuSans.ttf", "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf",
-            "MesloLGSNF-Regular.ttf", "Symbola.ttf",
+            "MesloLGSNF-Regular.ttf", "MesloLGSNerdFont-Regular.ttf",
+            "FantasqueSansMNerdFont-Regular.ttf", "NotoSansMath-Regular.ttf",
+            "DejaVuSansMono.ttf", "Symbola.ttf",
         ] {
             if let Some(font) = load_font(&font_names(&[name])) { fallbacks.push(font); }
         }
@@ -1099,6 +1101,13 @@ mod tests {
         assert!(ink('语', 16.0, false) > 0, "CJK fallback missing for 语");
         assert!(ink('中', 16.0, false) > 0, "CJK fallback missing for 中");
         assert!(ink('✓', 16.0, false) > 0, "checkmark glyph missing");
+        assert!(ink('«', 16.0, false) > 0 && ink('»', 16.0, false) > 0, "guillemets missing");
+        let mixed = "Привет ⚡ 👁 «мир» — готово";
+        let shapes = shape_text(mixed, 16.0, false, true);
+        let visible = mixed.chars().filter(|c| !c.is_whitespace()).count();
+        assert!(shapes.placements.len() >= visible - 2);
+        assert!(shapes.placements.iter().filter(|p| p.glyph.bitmap.iter().any(|&v| v > 0)).count()
+            >= visible - 2, "mixed RU+emoji text produced empty glyphs");
     }
 
     #[test]

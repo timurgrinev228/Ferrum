@@ -2,7 +2,7 @@
 //! line breaking, text alignment and simple list markers.
 
 use ferrum_css::{ComputedStyle, Display, Edge, Stylesheet, compute, parse_color};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use ferrum_html::{Dom, NodeId};
 use std::ops::Range;
@@ -271,6 +271,14 @@ pub struct FilterRequest {
 }
 
 #[derive(Clone, Debug)]
+pub struct ImageSourceRequest {
+    pub node: NodeId,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+    pub candidates: Vec<(String, Option<f32>)>,
+    pub chosen: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct ScrollRequest {
     pub node: NodeId,
     pub x: f32, pub y: f32, pub width: f32, pub height: f32,
@@ -310,6 +318,7 @@ pub struct Layout {
     pub blends: Vec<BlendRequest>,
     pub scrolls: Vec<ScrollRequest>,
     pub svg_paints: Vec<SvgPaintRequest>,
+    pub image_sources: Vec<ImageSourceRequest>,
     pub animations: Vec<AnimationRequest>,
     pub animation_states: Vec<AnimationState>,
     pub scroll_snaps: Vec<ScrollSnapRequest>,
@@ -584,6 +593,7 @@ fn selector_matches(dom: &Dom, id: NodeId, selector: &str) -> bool {
 
 thread_local! {
     static ACTIVE_CONTAINER_WIDTH: Cell<f32> = const { Cell::new(800.0) };
+    static SUBGRID_COLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 fn container_matches(condition: &str, width: f32) -> bool {
@@ -2057,7 +2067,8 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         transforms: Vec::new(),
         filters: Vec::new(), sticky: Vec::new(),
         clips: Vec::new(), masks: Vec::new(), blends: Vec::new(),
-        scrolls: Vec::new(), svg_paints: Vec::new(), animations: Vec::new(),
+        scrolls: Vec::new(), svg_paints: Vec::new(), image_sources: Vec::new(),
+        animations: Vec::new(),
         animation_states: Vec::new(), scroll_snaps: Vec::new(),
         writing_modes: Vec::new(), svg_images: Vec::new(), svg_uses: Vec::new(),
         svg_gradients: Vec::new(), svg_fill_links: Vec::new(),
@@ -2410,11 +2421,27 @@ fn layout_grid_children(
     let align_x = if place_items.contains("center") || justify_items == "center" { 1 }
         else if justify_items == "end" { 2 } else { 0 };
     let center_y = place_items.contains("center");
-    let areas = parse_grid_areas(&declared_string(dom, sheets, parent, "grid-template-areas")
-        .unwrap_or_default());
-    let cols = columns_override.unwrap_or_else(|| grid_columns(
-        &declared_string(dom, sheets, parent, "grid-template-columns").unwrap_or_default(),
-        content_width, gap));
+    let template = declared_string(dom, sheets, parent, "grid-template").unwrap_or_default();
+    let areas_raw = declared_string(dom, sheets, parent, "grid-template-areas")
+        .unwrap_or_else(|| if template.contains('"') || template.contains('\'') {
+            template.clone()
+        } else { String::new() });
+    let areas = parse_grid_areas(&areas_raw);
+    let template_cols = template.split_once('/').map(|(_, c)| c.trim().to_string())
+        .unwrap_or_default();
+    let cols_raw = declared_string(dom, sheets, parent, "grid-template-columns")
+        .unwrap_or(template_cols);
+    let inherited_cols = SUBGRID_COLS.with(|s| s.borrow().clone());
+    let cols = columns_override.or(if inherited_cols.is_empty() { None } else { Some(inherited_cols) })
+        .unwrap_or_else(|| grid_columns(&cols_raw, content_width, gap));
+    let flow_column = declared_string(dom, sheets, parent, "grid-auto-flow")
+        .unwrap_or_default().contains("column");
+    let rows_raw = declared_string(dom, sheets, parent, "grid-template-rows").unwrap_or_default();
+    let declared_rows = if let Some(inner) = rows_raw.strip_prefix("repeat(").and_then(|v| v.strip_suffix(')')) {
+        inner.split(',').next().and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0)
+    } else if rows_raw.is_empty() { 0 } else {
+        rows_raw.split_whitespace().count()
+    };
     let auto_rows = declared_len(dom, sheets, parent, "grid-auto-rows", pstyle.font_size).unwrap_or(0.0);
     let n = cols.len().max(1);
     let mut items: Vec<FlexItem> = Vec::new();
@@ -2448,7 +2475,10 @@ fn layout_grid_children(
                 node: Some(child), x: 0.0, y: 0.0, width: w, height: 0.0,
                 style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
             });
+            let subgrid = declared_string(dom, sheets, child, "grid-template-columns").as_deref() == Some("subgrid");
+            if subgrid { SUBGRID_COLS.with(|s| *s.borrow_mut() = cols.clone()); }
             let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None);
+            if subgrid { SUBGRID_COLS.with(|s| s.borrow_mut().clear()); }
             let h = declared_len(dom, sheets, child, "height", style.font_size).or(style.height)
                 .unwrap_or(content_h + style.padding.vertical() + style.border_width.vertical()).max(1.0);
             l.boxes[idx].height = h;
@@ -2463,8 +2493,10 @@ fn layout_grid_children(
     let row_count = areas.values().map(|(r, _, rs, _)| r + rs).max().unwrap_or(0)
         .max((items.len() + n - 1) / n).max(1);
     let mut row_heights = vec![auto_rows; row_count];
+    let flow_rows = if declared_rows > 0 { declared_rows } else { (items.len() + n - 1) / n };
     for (i, item) in items.iter().enumerate() {
-        let (row, _, rspan, _) = item.area.unwrap_or((i / n, i % n, 1, 1));
+        let auto = if flow_column { (i % flow_rows.max(1), i / flow_rows.max(1)) } else { (i / n, i % n) };
+        let (row, _, rspan, _) = item.area.unwrap_or((auto.0, auto.1, 1, 1));
         for r in row..(row + rspan).min(row_count) {
             row_heights[r] = row_heights[r].max(item.h / rspan as f32);
         }
@@ -2486,7 +2518,8 @@ fn layout_grid_children(
     }
     row_y.push(cursor);
     for (i, item) in items.iter().enumerate() {
-        let (row, col, rspan, cspan) = item.area.unwrap_or((i / n, i % n, 1, 1));
+        let auto = if flow_column { (i % flow_rows.max(1), i / flow_rows.max(1)) } else { (i / n, i % n) };
+        let (row, col, rspan, cspan) = item.area.unwrap_or((auto.0, auto.1, 1, 1));
         if row >= row_count { continue; }
         let col_offset = cols.iter().take(col).fold(0.0f32, |a, v| a + v) + gap * col as f32;
         let cell_w = cols.iter().skip(col).take(cspan).fold(0.0f32, |a, v| a + v)
@@ -2528,7 +2561,8 @@ fn layout_children(
         return layout_grid_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx,
             Some(vec![col_w; count]));
     }
-    if declared_string(dom, sheets, parent, "display").as_deref() == Some("grid") {
+    if declared_string(dom, sheets, parent, "display").as_deref() == Some("grid")
+        || declared_string(dom, sheets, parent, "grid-template-columns").as_deref() == Some("subgrid") {
         return layout_grid_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx, None);
     }
     if pstyle.display == Display::Flex {
@@ -2592,6 +2626,10 @@ fn layout_children(
         }
         let indent = declared_len(dom, sheets, parent, "text-indent", pstyle.font_size)
             .unwrap_or(0.0).max(0.0);
+        let trim = match declared_string(dom, sheets, parent, "text-box-trim").as_deref() {
+            Some("trim-both") | Some("trim-start") => (line_height(&pstyle) - pstyle.font_size) * 0.5,
+            _ => 0.0,
+        };
         for (line_index, line) in lines.into_iter().enumerate() {
             let offset = match align.as_str() {
                 "center" => ((available - line.width) * 0.5).max(0.0),
@@ -2607,7 +2645,8 @@ fn layout_children(
                         let w = measure_styled(&text, style.font_size, style.font_weight >= 600)
                             + spacing * text.chars().count().saturating_sub(1) as f32;
                         let th = line_height(&style);
-                        let ry = *y + (line.height - th) * 0.5 + (th - style.font_size) * 0.75;
+                        let ry = *y + (line.height - th) * 0.5
+                            + (th - style.font_size) * 0.75 - trim;
                         if let Some((dx, dy, _, shadow_color)) = declared_string(dom, sheets, parent, "text-shadow")
                             .and_then(|v| parse_shadow(&v)) {
                             let sx = cursor + li.x_offset + dx;
@@ -2647,6 +2686,9 @@ fn layout_children(
                         for i in runs { l.runs[i].x += dx; l.runs[i].y += dy; }
                         for i in shapes { l.svg_shapes[i].x += dx; l.svg_shapes[i].y += dy; }
                         for i in texts { l.svg_texts[i].x += dx; l.svg_texts[i].y += dy; }
+                        for source in l.image_sources.iter_mut().filter(|s| s.node == l.boxes[box_idx].node.unwrap_or(usize::MAX)) {
+                            source.x += dx; source.y += dy;
+                        }
                     }
                     InlineItem::Break => {}
                 }
@@ -2831,6 +2873,15 @@ fn layout_children(
                     }));
                 }
 
+                let bg_raw = resolve_vars(&style.background_image, &css_variables(sheets));
+                if bg_raw.starts_with("image-set(") {
+                    let candidates = parse_image_candidates(&bg_raw);
+                    let chosen = choose_source(&candidates, l.width);
+                    l.image_sources.push(ImageSourceRequest {
+                        node: child, x: box_x, y: box_y, width: box_width, height: 1.0,
+                        candidates, chosen,
+                    });
+                }
                 let gradient = parse_gradient(&resolve_vars(&style.background_image,
                     &css_variables(sheets))).map(|(horizontal, stops)| {
                     let i = l.gradients.len();
@@ -2889,6 +2940,9 @@ fn layout_children(
                 let dashed = matches!(border_style.as_str(), "dashed" | "dotted");
                 if dashed { l.boxes[idx].style.border_width = Edge::default(); }
                 if let Some(i) = bg_index { l.background_images[i].height = final_h; }
+                for source in l.image_sources.iter_mut().filter(|s| s.node == child && s.height <= 1.0) {
+                    source.height = final_h;
+                }
                 if let Some((i, horizontal, stops)) = &gradient {
                     l.gradients[*i].height = final_h;
                     let pixels = if *horizontal { box_width.ceil() as usize } else { final_h.ceil() as usize };
@@ -3253,6 +3307,33 @@ fn alpha_marker(n: usize, upper: bool) -> String {
     if upper { text.to_uppercase() } else { text }
 }
 
+fn parse_image_candidates(raw: &str) -> Vec<(String, Option<f32>)> {
+    raw.split(',').filter_map(|part| {
+        let part = part.trim();
+        let part = part.strip_prefix("image-set(").unwrap_or(part);
+        let mut tokens = part.split_whitespace();
+        let url = tokens.next()?.trim_matches('"').trim_matches('\'').trim_matches(')').to_string();
+        if url.is_empty() || url == "image-set(" { return None; }
+        let descriptor = tokens.next().and_then(|v| v.trim_end_matches("x").trim_end_matches("w").parse::<f32>().ok());
+        Some((url, descriptor))
+    }).collect()
+}
+
+fn choose_source(candidates: &[(String, Option<f32>)], viewport: f32) -> String {
+    let width_sources: Vec<&(String, Option<f32>)> = candidates.iter()
+        .filter(|(_, d)| d.is_some_and(|v| v > 10.0)).collect();
+    if !width_sources.is_empty() {
+        let mut best = width_sources[0];
+        for candidate in &width_sources {
+            if candidate.1.unwrap_or(0.0) >= viewport && best.1.unwrap_or(0.0) < viewport {
+                best = candidate;
+            }
+        }
+        return best.0.clone();
+    }
+    candidates.first().map(|(u, _)| u.clone()).unwrap_or_default()
+}
+
 fn collect_inline(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], node: NodeId,
     inherited: &ComputedStyle, items: &mut Vec<InlineItem>, available: f32,
@@ -3326,6 +3407,16 @@ fn collect_inline(
                 });
             }
             let (w, h) = atomic_size(dom, sheets, node, &style, available);
+            if dom.tag(node) == Some("img") {
+                if let Some(srcset) = dom.attr(node, "srcset") {
+                    let candidates = parse_image_candidates(srcset);
+                    let chosen = choose_source(&candidates, l.width);
+                    l.image_sources.push(ImageSourceRequest {
+                        node, x: 0.0, y: 0.0, width: w, height: h,
+                        candidates, chosen,
+                    });
+                }
+            }
             let mut image_off_y = 0.0f32;
             if dom.tag(node) == Some("img")
                 && declared_string(dom, sheets, node, "object-fit").as_deref() == Some("contain") {
@@ -4048,6 +4139,81 @@ mod tests {
         let img = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.tag(n) == Some("img"))).unwrap();
         assert!((img.width - 60.0).abs() < 1.0 && (img.height - 45.0).abs() < 1.0,
             "scale-down should keep intrinsic size: {:?}", (img.width, img.height));
+    }
+
+    #[test]
+    fn grid_auto_flow_column_and_template_shorthand() {
+        let sheets = vec![ferrum_css::parse(
+            ".g{display:grid;grid-template-columns:repeat(2,80px);grid-template-rows:repeat(2,20px);grid-auto-flow:column}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='g'><div>1</div><div>2</div><div>3</div><div>4</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let items: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("div") && dom.attr(n, "class").is_none()))
+            .collect();
+        assert_eq!(items.len(), 4);
+        assert!(items[1].y > items[0].y && items[1].x == items[0].x, "column flow should fill rows first");
+        assert!(items[2].x > items[0].x, "third item should start a new column");
+    }
+
+    #[test]
+    fn subgrid_inherits_parent_columns() {
+        let sheets = vec![ferrum_css::parse(
+            ".g{display:grid;grid-template-columns:repeat(2,100px)}\
+             .sub{grid-column:1/-1;grid-template-columns:subgrid}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='g'><div class='sub'><div>A</div><div>B</div></div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let inner: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("div")
+                && matches!(dom.text_content(n).trim(), "A" | "B")))
+            .collect();
+        assert_eq!(inner.len(), 2);
+        assert!(inner[0].x != inner[1].x, "subgrid children should use inherited tracks");
+    }
+
+    #[test]
+    fn grid_template_shorthand_defines_areas() {
+        let sheets = vec![ferrum_css::parse(
+            ".g{display:grid;grid-template:'a a' 30px 'b b' 30px / 100px 100px}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='g'><div style='grid-area:a'>A</div><div style='grid-area:b'>B</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let a = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.text_content(n).trim() == "A")).unwrap();
+        let b = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.text_content(n).trim() == "B")).unwrap();
+        assert!(b.y > a.y, "shorthand areas should place B below A");
+        assert!(a.width > 150.0, "A should span both columns");
+    }
+
+    #[test]
+    fn text_box_trim_lifts_heading() {
+        let sheets = vec![ferrum_css::parse("h1{text-box-trim:trim-both;font-size:32px}")];
+        let dom = ferrum_html::parse("<html><body><h1>Заголовок</h1></body></html>");
+        let plain = layout(&dom, &[], 400.0);
+        let trimmed = layout(&dom, &sheets, 400.0);
+        assert!(trimmed.runs[0].y < plain.runs[0].y - 2.0,
+            "text-box-trim should reduce leading: {} vs {}", trimmed.runs[0].y, plain.runs[0].y);
+    }
+
+    #[test]
+    fn image_sources_are_recorded() {
+        let sheets = vec![ferrum_css::parse(
+            ".bg{width:100px;height:40px;background-image:image-set('a.png' 1x, 'b.png' 2x)}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='bg'>x</div><img src='x.png' srcset='small.png 320w, large.png 800w'></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        assert_eq!(l.image_sources.len(), 2);
+        assert!(l.image_sources.iter().any(|s| s.candidates.len() == 2
+            && s.candidates.iter().any(|(u, _)| u == "a.png")));
+        assert!(l.image_sources.iter().any(|s| s.chosen == "large.png"));
     }
 
     #[test]

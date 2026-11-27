@@ -59,6 +59,7 @@ struct Page {
     layout: Layout,
     images: HashMap<usize, Image>,
     bg_images: HashMap<usize, Image>,
+    svg_images: HashMap<usize, Image>,
     html: String,
 }
 
@@ -80,7 +81,7 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     Page {
         url: Url::parse(url).unwrap_or_else(|_| Url::parse("about:blank").unwrap()),
         title, dom, scripts: Vec::new(), sheets: Vec::new(), layout,
-        images: HashMap::new(), bg_images: HashMap::new(), html: html.to_string(),
+        images: HashMap::new(), bg_images: HashMap::new(), svg_images: HashMap::new(), html: html.to_string(),
     }
 }
 
@@ -194,9 +195,26 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
             }
         }
     }
+    let mut svg_images = HashMap::new();
+    let mut svg_handles = Vec::new();
+    for img in &layout.svg_images {
+        if let Ok(u) = base.join(&img.href) {
+            let mut img_client = client.clone();
+            let text = u.to_string();
+            let node = img.node;
+            svg_handles.push((node, std::thread::spawn(move || img_client.get(&text))));
+        }
+    }
+    for (node, handle) in svg_handles {
+        if let Ok(Ok(r)) = handle.join() {
+            if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
+                svg_images.insert(node, img);
+            }
+        }
+    }
     let title = interp.dom.title();
     Ok(Page {
-        url: base, title, dom: interp.dom, scripts, sheets, layout, images, bg_images, html,
+        url: base, title, dom: interp.dom, scripts, sheets, layout, images, bg_images, svg_images, html,
     })
 }
 
@@ -267,6 +285,19 @@ fn render_page(page: &Page, width: usize, height: usize, address: &str, browser:
             }
         }
     }
+    for img in &page.layout.svg_images {
+        if let Some(data) = page.svg_images.get(&img.node) {
+            r.image_smooth(img.x as i32, img.y as i32 + oy, data, img.width.max(1.0) as usize, img.height.max(1.0) as usize);
+        }
+    }
+    for wm in &page.layout.writing_modes {
+        if wm.mode.starts_with("vertical") {
+            let text = page.dom.text_content(wm.node);
+            if !text.trim().is_empty() {
+                r.text_vertical(wm.x as i32, wm.y as i32 + oy, &text, 0xff111111, 14.0, false, false);
+            }
+        }
+    }
     for (idx, bg) in page.layout.background_images.iter().enumerate() {
         if let Some(img) = page.bg_images.get(&idx) {
             let w = bg.width.max(1.0) as usize;
@@ -275,6 +306,7 @@ fn render_page(page: &Page, width: usize, height: usize, address: &str, browser:
         }
     }
     for run in &page.layout.runs {
+        if page.layout.writing_modes.iter().any(|w| w.node == run.node) { continue; }
         let color = run.style.color;
         let alpha = (color >> 24) & 0xff;
         let c = if alpha == 0 { 0xff000000 } else { color };
@@ -393,6 +425,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         cursor: (f32, f32),
         mods: ModifiersState,
         focused_input: Option<usize>,
+        anim_clock: std::time::Instant,
         history: Vec<String>,
         hist_idx: usize,
         tx: std::sync::mpsc::Sender<Result<Page, String>>,
@@ -589,7 +622,26 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
             }
         }
         fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-            el.set_control_flow(if self.pending { ControlFlow::Poll } else { ControlFlow::Wait });
+            let now = std::time::Instant::now();
+            let dt = now.duration_since(self.anim_clock).as_secs_f32();
+            self.anim_clock = now;
+            let animating = !self.page.layout.animations.is_empty();
+            if animating {
+                for (node, prop, value) in self.page.layout.advance_animations(dt) {
+                    for b in &mut self.page.layout.boxes {
+                        if b.node == Some(node) {
+                            match prop.as_str() {
+                                "opacity" => if let Some(v) = value.as_number() { b.style.opacity = v; },
+                                "color" => if let Some(c) = value.as_color() { b.style.color = c; },
+                                "background-color" => if let Some(c) = value.as_color() { b.style.background = c; },
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            el.set_control_flow(if self.pending || animating { ControlFlow::Poll } else { ControlFlow::Wait });
             if self.pending {
                 if let Ok(result) = self.rx.try_recv() {
                     self.pending = false;
@@ -633,7 +685,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut app = App {
         client, page, opts, window: None, surface: None, context: None,
-        address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0), mods: ModifiersState::empty(), focused_input: None,
+        address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0), mods: ModifiersState::empty(), focused_input: None, anim_clock: std::time::Instant::now(),
         history, hist_idx: 0, tx, rx, pending: false,
     };
     event_loop.run_app(&mut app).unwrap();

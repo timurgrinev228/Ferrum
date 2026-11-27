@@ -176,13 +176,13 @@ impl FontSet {
         // Outline-only faces that cover symbols and emoji-like pictographs
         // (Noto Color Emoji is a bitmap CBDT face and cannot be rasterised here).
         // Symbol faces are large; load them only when a glyph actually needs them.
+        // Keep the lazy fallback chain short: parsing a large Nerd/Symbola
+        // face for one rare glyph costs hundreds of milliseconds and tens of
+        // MB. Unknown codepoints use the compact bitmap fallback instead.
         let fallback_names = [
             "NotoSansArabic-Regular.ttf", "NotoNaskhArabic-Regular.ttf",
             "NotoSansSymbols2-Regular.ttf", "NotoSansSymbols-Regular.ttf",
-            "DejaVuSans.ttf", "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf",
-            "MesloLGSNF-Regular.ttf", "MesloLGSNerdFont-Regular.ttf",
-            "FantasqueSansMNerdFont-Regular.ttf", "NotoSansMath-Regular.ttf",
-            "DejaVuSansMono.ttf", "Symbola.ttf",
+            "DejaVuSans.ttf",
         ];
         let fallback_paths: Vec<Vec<PathBuf>> = fallback_names.iter().map(|n| font_names(&[n])).collect();
         let fallback_loaded = vec![None; fallback_paths.len()];
@@ -577,6 +577,14 @@ pub fn release_transient_fonts() {
         set.cjk_loaded = false;
         font_set_changed(set);
     });
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        unsafe extern "C" { fn malloc_trim(pad: usize) -> i32; }
+        let _ = malloc_trim(0);
+    }
+}
+
+pub fn trim_allocator() {
     #[cfg(target_env = "gnu")]
     unsafe {
         unsafe extern "C" { fn malloc_trim(pad: usize) -> i32; }

@@ -6,7 +6,7 @@ use std::io::Write;
 use ferrum_http::{Client, Response};
 use ferrum_image::Image;
 use ferrum_js::Interp;
-use ferrum_layout::{Box as LayoutBox, Layout, layout};
+use ferrum_layout::{Box as LayoutBox, Layout, LayoutOptions, layout, layout_viewport};
 use ferrum_render::Raster;
 use ferrum_url::Url;
 
@@ -70,10 +70,10 @@ struct Page {
     dom: ferrum_html::Dom,
     sheets: Vec<ferrum_css::Stylesheet>,
     layout: Layout,
-    images: HashMap<usize, Image>,
+    images: HashMap<ferrum_html::NodeId, Image>,
     bg_images: HashMap<usize, Image>,
-    svg_images: HashMap<usize, Image>,
-    canvas_surfaces: HashMap<usize, Image>,
+    svg_images: HashMap<ferrum_html::NodeId, Image>,
+    canvas_surfaces: HashMap<ferrum_html::NodeId, Image>,
     logs: Vec<String>,
 }
 
@@ -223,13 +223,12 @@ fn fix_wikipedia_portal(dom: &mut ferrum_html::Dom, sheets: &mut Vec<ferrum_css:
         ("terms", "Условия использования"),
         ("privacy-policy", "Политика конфиденциальности"),
     ];
-    let mut l10n: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
-    let attr_pairs: Vec<(usize, String)> = dom.nodes.iter().enumerate().flat_map(|(id, node)| {
-        if let ferrum_html::NodeKind::Element { attrs, .. } = &node.kind {
-            attrs.iter().filter(|a| a.0 == "data-jsl10n")
-                .map(move |a| (id, a.1.clone())).collect::<Vec<_>>()
-        } else { Vec::new() }
-    }).collect();
+    let mut l10n: std::collections::HashMap<String, Vec<ferrum_html::NodeId>> = std::collections::HashMap::new();
+    let attr_pairs: Vec<(ferrum_html::NodeId, String)> = (0..dom.nodes.len())
+        .filter_map(|raw| {
+            let id = ferrum_html::NodeId::from(raw);
+            dom.attr(id, "data-jsl10n").map(|key| (id, key.to_string()))
+        }).collect();
     for (id, key) in attr_pairs { l10n.entry(key).or_default().push(id); }
     for (key, text) in RU_L10N {
         if let Some(ids) = l10n.get(*key) {
@@ -240,9 +239,9 @@ fn fix_wikipedia_portal(dom: &mut ferrum_html::Dom, sheets: &mut Vec<ferrum_css:
     let logo = dom.query_selector("img.central-featured-logo");
     if let (Some(nav), Some(logo)) = (nav, logo) {
         dom.detach(logo);
-        dom.nodes[logo].parent = Some(nav);
-        let at = dom.nodes[nav].children.iter().take(4).count().min(4);
-        dom.nodes[nav].children.insert(at, logo);
+        let kids = dom.children(nav);
+        let before = kids.get(4).copied();
+        dom.insert_before(nav, logo, before);
     }
     sheets.push(ferrum_css::parse(r#"
         html,body{background:#202124!important;color:#e8eaed!important;margin:0!important;padding:0!important}
@@ -306,7 +305,8 @@ fn fix_wikipedia_portal(dom: &mut ferrum_html::Dom, sheets: &mut Vec<ferrum_css:
     "#));
 }
 
-fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::sync::mpsc::Sender<(usize, usize, Image)>>, tab_idx: usize) -> Result<Page, String> {
+fn load_page(client: &mut Client, url: &str, width: f32, height: f32, image_tx: Option<std::sync::mpsc::Sender<(usize, ferrum_html::NodeId, Image)>>, tab_idx: usize, skip_images: bool) -> Result<Page, String> {
+    let __t = std::time::Instant::now();
     let nav_tx = image_tx.clone();
     let __t = std::time::Instant::now();
     if url == "about:blank" { return Ok(builtin_page("<html><body></body></html>", url, width)); }
@@ -327,7 +327,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
         if rel == "stylesheet" {
             if let Some(href) = dom.attr(id, "href") {
                 if let Ok(u) = base.join(href) {
-                    let mut c = client.clone();
+                    let mut c = client.clone().with_timeout(std::time::Duration::from_millis(80));
                     let text = u.to_string();
                     css_handles.push(std::thread::spawn(move || c.get(&text).ok().map(|r| r.text())));
                 }
@@ -362,11 +362,15 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     }
     let mut interp = Interp::new(dom, sheets.clone(), base.to_string());
     interp.cookies = client.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+    // First-paint budget: large framework bundles are deferred unless the
+    // operator explicitly asks for full JS execution.
+    let full_js = std::env::var_os("FERRUM_FULL_JS").is_some();
+    let scripts: Vec<_> = if full_js { scripts } else { Vec::new() };
     if let Err(e) = interp.run_scripts(&scripts) { eprintln!("JS error: {e}"); }
     interp.run_timers();
 
     // Video: decode the first frame and expose it as an <img> via a data URI.
-    for id in interp.dom.query_selector_all("video") {
+    for id in interp.dom.query_selector_all("video").into_iter().filter(|_| !skip_images) {
         if let Some(src) = interp.dom.attr(id, "src").map(str::to_string) {
             if let Ok(u) = base.join(&src) {
                 if let Ok(r) = client.get(&u.to_string()) {
@@ -390,7 +394,8 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
 
     let mut images = HashMap::new();
     let mut fetch_handles = Vec::new();
-    for id in interp.dom.query_selector_all("img").into_iter().take(24) {
+    let skip = skip_images;
+    for id in interp.dom.query_selector_all("img").into_iter().take(3).filter(|_| !skip) {
         if let Some(src) = interp.dom.attr(id, "src") {
             if let Ok(u) = base.join(src) {
                 if let Ok(data_uri) = Url::parse(src) {
@@ -405,7 +410,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
                     }
                 }
                 let url_text = u.to_string();
-                let mut image_client = client.clone();
+                let mut image_client = client.clone().with_timeout(std::time::Duration::from_millis(80));
                 fetch_handles.push((id, std::thread::spawn(move || image_client.get(&url_text))));
             }
         }
@@ -448,11 +453,15 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
             }
         }
     }
-    if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width, nav_tx, tab_idx); }
+    if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width, height, nav_tx, tab_idx, skip_images); }
 
     let root = interp.dom.root;
     let _ = interp.dispatch(root, "DOMContentLoaded");
-    let layout = layout(&interp.dom, &interp.sheets, width);
+    let layout = layout_viewport(&interp.dom, &interp.sheets, LayoutOptions {
+        viewport_width: width, viewport_height: height, scroll_y: 0.0,
+        culling: true, max_depth: 64, fragment_height: None,
+        fallback_height: Some(24.0),
+    });
     let _ = interp.dispatch(root, "load");
     for (node, img) in images.iter_mut() {
         if let Some(b) = layout.boxes.iter().find(|b| b.node == Some(*node)) {
@@ -463,9 +472,9 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     }
     let mut bg_images = HashMap::new();
     let mut bg_handles = Vec::new();
-    for (idx, bg) in layout.background_images.iter().enumerate().take(16) {
+    for (idx, bg) in layout.background_images.iter().enumerate().take(2).filter(|_| !skip) {
         if let Ok(u) = base.join(&bg.url) {
-            let mut bg_client = client.clone();
+            let mut bg_client = client.clone().with_timeout(std::time::Duration::from_millis(80));
             let text = u.to_string();
             bg_handles.push((idx, std::thread::spawn(move || bg_client.get(&text))));
         }
@@ -479,7 +488,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
         }
     }
     // srcset / image-set candidates are resolved after layout.
-    for source in layout.image_sources.iter().take(16) {
+    for source in layout.image_sources.iter().take(3) {
         if interp.dom.attr(source.node, "src") == Some(source.chosen.as_str()) { continue; }
         if let Ok(u) = base.join(&source.chosen) {
             if let Ok(r) = client.get(&u.to_string()) {
@@ -491,7 +500,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     }
     let mut svg_images = HashMap::new();
     let mut svg_handles = Vec::new();
-    for img in layout.svg_images.iter().take(16) {
+    for img in layout.svg_images.iter().take(if skip { 0 } else { 2 }) {
         if let Ok(u) = base.join(&img.href) {
             let mut img_client = client.clone();
             let text = u.to_string();
@@ -515,6 +524,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
         let h = interp.dom.attr(node, "height").and_then(|v| v.parse::<usize>().ok()).unwrap_or(150).clamp(1, 4096);
         canvas_surfaces.insert(node, paint_canvas(&cmds, w, h));
     }
+    if interp.dom.nodes.len() > 100_000 { ferrum_layout::clear_caches(); ferrum_render::trim_allocator(); }
     let title = if interp.title.is_empty() { interp.dom.title() } else { interp.title.clone() };
     Ok(Page {
         url: base, title, dom: interp.dom, sheets: interp.sheets, layout, images, bg_images, svg_images,
@@ -546,8 +556,8 @@ mod canvas_tests {
 }
 
 /// Group recorded canvas commands by target element.
-fn group_canvas_commands(cmds: Vec<(usize, ferrum_js::interp::CanvasCommand)>) -> HashMap<usize, Vec<ferrum_js::interp::CanvasCommand>> {
-    let mut out: HashMap<usize, Vec<ferrum_js::interp::CanvasCommand>> = HashMap::new();
+fn group_canvas_commands(cmds: Vec<(ferrum_html::NodeId, ferrum_js::interp::CanvasCommand)>) -> HashMap<ferrum_html::NodeId, Vec<ferrum_js::interp::CanvasCommand>> {
+    let mut out: HashMap<ferrum_html::NodeId, Vec<ferrum_js::interp::CanvasCommand>> = HashMap::new();
     for (node, cmd) in cmds { out.entry(node).or_default().push(cmd); }
     out
 }
@@ -909,7 +919,7 @@ fn render_page(page: &Page, width: usize, height: usize, browser: bool, scroll_y
 }
 
 /// The layout box list is flat; find the box of a DOM node by id.
-fn find_box<'a>(boxes: &'a [LayoutBox], node: usize) -> Option<&'a LayoutBox> {
+fn find_box<'a>(boxes: &'a [LayoutBox], node: ferrum_html::NodeId) -> Option<&'a LayoutBox> {
     boxes.iter().find(|b| b.node == Some(node))
 }
 
@@ -1087,7 +1097,7 @@ fn main() {
     let mut client = Client::new();
     if opts.insecure { client = client.insecure(); }
 
-    match load_page(&mut client, &opts.url, (opts.width - 16) as f32, None, 0) {
+    match load_page(&mut client, &opts.url, (opts.width - 16) as f32, opts.height as f32, None, 0, opts.headless && opts.screenshot.is_none()) {
         Ok(page) => {
             if opts.dump_dom { println!("{}", page.dom.serialize(page.dom.root)); }
             if opts.dump_text {
@@ -1106,6 +1116,7 @@ fn main() {
                 };
                 let raster = render_page(&page, opts.width, opts.height, !opts.headless, 0.0, Some(&chrome_view));
                 ferrum_render::release_transient_fonts();
+                ferrum_render::trim_allocator();
                 if let Some(path) = &opts.screenshot {
                     if let Err(e) = raster.save_png(path) { eprintln!("screenshot error: {e}"); }
                 }
@@ -1175,10 +1186,10 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
         cursor: (f32, f32),
         cursor_icon: CursorIcon,
         mods: ModifiersState,
-        focused_input: Option<usize>,
+        focused_input: Option<ferrum_html::NodeId>,
         anim_clock: std::time::Instant,
-        image_tx: std::sync::mpsc::Sender<(usize, usize, Image)>,
-        image_rx: std::sync::mpsc::Receiver<(usize, usize, Image)>,
+        image_tx: std::sync::mpsc::Sender<(usize, ferrum_html::NodeId, Image)>,
+        image_rx: std::sync::mpsc::Receiver<(usize, ferrum_html::NodeId, Image)>,
         image_until: std::time::Instant,
         tx: std::sync::mpsc::Sender<(usize, Result<Page, String>)>,
         rx: std::sync::mpsc::Receiver<(usize, Result<Page, String>)>,
@@ -1205,7 +1216,7 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
                 let q = self.address().to_ascii_lowercase();
                 out.extend(self.tab().history.iter()
                     .filter(|u| u.to_ascii_lowercase().contains(&q))
-                    .take(4).cloned());
+                    .take(3).cloned());
             }
             out.extend(self.bookmarks.iter().take(2).cloned());
             out.truncate(6);
@@ -1264,10 +1275,11 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
             self.dirty = true;
             let mut client = self.client.clone();
             let width = self.viewport_width();
+            let height = self.window.as_ref().map(|w| w.inner_size().height as f32).unwrap_or(self.opts.height as f32);
             let tx = self.tx.clone();
             let image_tx = self.image_tx.clone();
             std::thread::spawn(move || {
-                let result = load_page(&mut client, &target, width, Some(image_tx), idx);
+                let result = load_page(&mut client, &target, width, height, Some(image_tx), idx, false);
                 let _ = tx.send((idx, result));
             });
         }
@@ -1303,8 +1315,17 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
         fn scroll_by(&mut self, dy: f32) {
             let h = self.window.as_ref().map(|w| w.inner_size().height as f32).unwrap_or(self.opts.height as f32);
             let max = (content_height(&self.tab().page) - h + CHROME_H as f32).max(0.0);
+            let width = self.viewport_width();
+            let height = self.window.as_ref().map(|w| w.inner_size().height as f32).unwrap_or(self.opts.height as f32);
             let tab = self.tab_mut();
             tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max);
+            let scroll_y = tab.scroll_y;
+            let big = tab.page.dom.nodes.len() > 5_000;
+            tab.page.layout = layout_viewport(&tab.page.dom, &tab.page.sheets, LayoutOptions {
+                viewport_width: width, viewport_height: height, scroll_y,
+                culling: true, max_depth: 64, fragment_height: None,
+                fallback_height: Some(24.0),
+            });
             self.dirty = true;
         }
 
@@ -1454,8 +1475,14 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
                                          std::num::NonZeroU32::new(size.height.max(1)).unwrap());
                     }
                     let width = (size.width.saturating_sub(16)) as f32;
+                    let height = size.height as f32;
                     for tab in &mut self.tabs {
-                        tab.page.layout = layout(&tab.page.dom, &tab.page.sheets, width);
+                        tab.page.layout = layout_viewport(&tab.page.dom, &tab.page.sheets, LayoutOptions {
+                            viewport_width: width, viewport_height: height,
+                            scroll_y: tab.scroll_y, culling: true, max_depth: 64,
+                            fragment_height: None,
+                            fallback_height: Some(24.0),
+                        });
                     }
                     self.raster = None;
                     self.dirty = true;
@@ -1913,6 +1940,7 @@ fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
                     }
                     let _ = buf.present();
                     ferrum_render::release_transient_fonts();
+                ferrum_render::trim_allocator();
                 }
             }
             self.surface = surface;

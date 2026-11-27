@@ -3912,6 +3912,7 @@ fn collect_inline(
                 });
                 return;
             }
+            if style.display == Display::None { return; }
             if is_control(dom.tag(node)) {
                 let (w, h) = control_size(dom, sheets, node, &style, available);
                 let (control_idx, runs) = make_control_box(l, dom, sheets, node, &style, 0.0, 0.0, w, h);

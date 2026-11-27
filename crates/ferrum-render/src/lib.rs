@@ -571,6 +571,236 @@ pub fn has_ttf_font() -> bool {
     })
 }
 
+/// Stroke width used by the compact 16x16 Chrome-style icons.
+const UI_ICON_STROKE: f32 = 1.5;
+
+/// Signed-distance coverage of a one-pixel transition. `distance` is measured
+/// from the ideal edge in pixels, with negative values inside the shape.
+fn coverage_from_sd(distance: f32) -> u8 {
+    if !distance.is_finite() { return 0; }
+    ((0.5 - distance).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Exact signed distance to a rounded rectangle centred at `(cx, cy)`.
+fn sd_rounded_rect(
+    px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, radius: f32,
+) -> f32 {
+    let qx = (px - cx).abs() - (hw - radius);
+    let qy = (py - cy).abs() - (hh - radius);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+}
+
+/// Signed distance to the ring between an outer rounded rectangle and its
+/// inward offset. Used for both chrome borders and icon outlines.
+fn sd_stroke_rounded_rect(
+    px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, radius: f32, thickness: f32,
+) -> f32 {
+    let outer = sd_rounded_rect(px, py, cx, cy, hw, hh, radius);
+    let half = thickness * 0.5;
+    let inner_hw = (hw - half).max(0.0);
+    let inner_hh = (hh - half).max(0.0);
+    let inner_radius = (radius - half).max(0.0).min(inner_hw.min(inner_hh));
+    let inner = sd_rounded_rect(px, py, cx, cy, inner_hw, inner_hh, inner_radius);
+    outer.max(-inner)
+}
+
+/// Small per-icon coverage buffer. Overlapping strokes keep the maximum
+/// coverage instead of double-blending dark seams at joints.
+struct Coverage {
+    x0: i32,
+    y0: i32,
+    w: usize,
+    h: usize,
+    data: Vec<u8>,
+}
+
+impl Coverage {
+    fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        let w = (x1 - x0).max(0) as usize;
+        let h = (y1 - y0).max(0) as usize;
+        Self { x0, y0, w, h, data: vec![0; w * h] }
+    }
+
+    fn add(&mut self, x: i32, y: i32, coverage: u8) {
+        if coverage == 0 || x < self.x0 || y < self.y0 { return; }
+        let col = (x - self.x0) as usize;
+        let row = (y - self.y0) as usize;
+        if col >= self.w || row >= self.h { return; }
+        let slot = &mut self.data[row * self.w + col];
+        if coverage > *slot { *slot = coverage; }
+    }
+
+    fn blend(&self, raster: &mut Raster, color: u32) {
+        for row in 0..self.h {
+            for col in 0..self.w {
+                let coverage = self.data[row * self.w + col];
+                if coverage > 0 {
+                    raster.blend_coverage(self.x0 + col as i32, self.y0 + row as i32, color, coverage);
+                }
+            }
+        }
+    }
+}
+
+fn stroke_segment_coverage(
+    cov: &mut Coverage, p0: (f32, f32), p1: (f32, f32), thickness: f32,
+) {
+    if thickness <= 0.0 { return; }
+    let half = thickness * 0.5;
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let len2 = dx * dx + dy * dy;
+    let x0 = (p0.0.min(p1.0) - half - 1.0).floor() as i32;
+    let x1 = (p0.0.max(p1.0) + half + 1.0).ceil() as i32;
+    let y0 = (p0.1.min(p1.1) - half - 1.0).floor() as i32;
+    let y1 = (p0.1.max(p1.1) + half + 1.0).ceil() as i32;
+    for yy in y0..y1 {
+        let py = yy as f32 + 0.5;
+        for xx in x0..x1 {
+            let px = xx as f32 + 0.5;
+            let t = if len2 > 1e-6 {
+                (((px - p0.0) * dx + (py - p0.1) * dy) / len2).clamp(0.0, 1.0)
+            } else { 0.0 };
+            let distance = (px - (p0.0 + t * dx)).hypot(py - (p0.1 + t * dy)) - half;
+            let coverage = coverage_from_sd(distance);
+            if coverage > 0 { cov.add(xx, yy, coverage); }
+        }
+    }
+}
+
+fn stroke_polyline_coverage(
+    cov: &mut Coverage, points: &[(f32, f32)], thickness: f32, closed: bool,
+) {
+    if points.len() < 2 { return; }
+    for pair in points.windows(2) {
+        stroke_segment_coverage(cov, pair[0], pair[1], thickness);
+    }
+    if closed && points.len() > 2 {
+        stroke_segment_coverage(cov, points[points.len() - 1], points[0], thickness);
+    }
+}
+
+fn stroke_arc_coverage(
+    cov: &mut Coverage, cx: f32, cy: f32, radius: f32, start: f32, end: f32, thickness: f32,
+) {
+    let steps = ((end - start).abs() / 0.16).ceil().max(2.0) as usize;
+    let mut prev = (cx + radius * start.cos(), cy + radius * start.sin());
+    for i in 1..=steps {
+        let angle = start + (end - start) * i as f32 / steps as f32;
+        let next = (cx + radius * angle.cos(), cy + radius * angle.sin());
+        stroke_segment_coverage(cov, prev, next, thickness);
+        prev = next;
+    }
+}
+
+fn stroke_circle_coverage(
+    cov: &mut Coverage, cx: f32, cy: f32, radius: f32, thickness: f32,
+) {
+    if thickness <= 0.0 { return; }
+    let reach = radius + thickness * 0.5 + 1.0;
+    let x0 = (cx - reach).floor() as i32;
+    let x1 = (cx + reach).ceil() as i32;
+    let y0 = (cy - reach).floor() as i32;
+    let y1 = (cy + reach).ceil() as i32;
+    for yy in y0..y1 {
+        let py = yy as f32 + 0.5;
+        for xx in x0..x1 {
+            let px = xx as f32 + 0.5;
+            let distance = ((px - cx).hypot(py - cy) - radius).abs() - thickness * 0.5;
+            let coverage = coverage_from_sd(distance);
+            if coverage > 0 { cov.add(xx, yy, coverage); }
+        }
+    }
+}
+
+fn fill_circle_coverage(cov: &mut Coverage, cx: f32, cy: f32, radius: f32) {
+    if radius <= 0.0 { return; }
+    let reach = radius + 1.0;
+    let x0 = (cx - reach).floor() as i32;
+    let x1 = (cx + reach).ceil() as i32;
+    let y0 = (cy - reach).floor() as i32;
+    let y1 = (cy + reach).ceil() as i32;
+    for yy in y0..y1 {
+        let py = yy as f32 + 0.5;
+        for xx in x0..x1 {
+            let px = xx as f32 + 0.5;
+            let coverage = coverage_from_sd((px - cx).hypot(py - cy) - radius);
+            if coverage > 0 { cov.add(xx, yy, coverage); }
+        }
+    }
+}
+
+fn stroke_rounded_rect_coverage(
+    cov: &mut Coverage, x: f32, y: f32, w: f32, h: f32, radius: f32, thickness: f32,
+) {
+    if thickness <= 0.0 { return; }
+    let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let radius = if radius.is_finite() { radius.max(0.0).min(hw.min(hh)) } else { 0.0 };
+    let margin = thickness * 0.5 + 1.0;
+    let x0 = (x - margin).floor() as i32;
+    let x1 = (x + w + margin).ceil() as i32;
+    let y0 = (y - margin).floor() as i32;
+    let y1 = (y + h + margin).ceil() as i32;
+    for yy in y0..y1 {
+        let py = yy as f32 + 0.5;
+        for xx in x0..x1 {
+            let px = xx as f32 + 0.5;
+            let distance = sd_stroke_rounded_rect(
+                px, py, cx, cy, hw, hh, radius, thickness,
+            );
+            let coverage = coverage_from_sd(distance);
+            if coverage > 0 { cov.add(xx, yy, coverage); }
+        }
+    }
+}
+
+fn point_in_polygon(x: f32, y: f32, points: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let mut j = points.len() - 1;
+    for i in 0..points.len() {
+        let (xi, yi) = points[i];
+        let (xj, yj) = points[j];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn fill_polygon_coverage(cov: &mut Coverage, points: &[(f32, f32)]) {
+    if points.len() < 3 { return; }
+    let x0 = points.iter().map(|p| p.0.floor() as i32).min().unwrap() - 1;
+    let x1 = points.iter().map(|p| p.0.ceil() as i32).max().unwrap() + 1;
+    let y0 = points.iter().map(|p| p.1.floor() as i32).min().unwrap() - 1;
+    let y1 = points.iter().map(|p| p.1.ceil() as i32).max().unwrap() + 1;
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let mut hits = 0u32;
+            for sy in 0..4 {
+                let py = yy as f32 + (sy as f32 + 0.5) * 0.25;
+                for sx in 0..4 {
+                    let px = xx as f32 + (sx as f32 + 0.5) * 0.25;
+                    if point_in_polygon(px, py, points) { hits += 1; }
+                }
+            }
+            if hits > 0 { cov.add(xx, yy, (hits * 255 / 16) as u8); }
+        }
+    }
+}
+
+fn star_points(cx: f32, cy: f32, outer: f32, inner: f32) -> [(f32, f32); 10] {
+    let mut points = [(0.0f32, 0.0f32); 10];
+    for (i, point) in points.iter_mut().enumerate() {
+        let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        let radius = if i % 2 == 0 { outer } else { inner };
+        *point = (cx + radius * angle.cos(), cy + radius * angle.sin());
+    }
+    points
+}
+
 pub struct Raster { pub width: usize, pub height: usize, pub pixels: Vec<u8> }
 impl Raster {
     pub fn new(width: usize, height: usize, background: u32) -> Self {
@@ -597,6 +827,191 @@ impl Raster {
         self.rect(x, y, thickness, h, color);
         self.rect(x + w - thickness, y, thickness, h, color);
     }
+
+    /// Composite a colour with an explicit pixel coverage (0..255). Used by
+    /// the SDF and icon paths where alpha must be scaled *after* blending.
+    fn blend_coverage(&mut self, x: i32, y: i32, color: u32, coverage: u8) {
+        if coverage == 0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let src = rgba(color);
+        let alpha = (src[3] as u16 * coverage as u16 / 255) as u16;
+        if alpha == 0 { return; }
+        let i = ((y as usize) * self.width + x as usize) * 4;
+        let dst = &mut self.pixels[i..i + 4];
+        for ch in 0..3 {
+            dst[ch] = ((src[ch] as u16 * alpha + dst[ch] as u16 * (255 - alpha)) / 255) as u8;
+        }
+        dst[3] = ((255 * alpha + dst[3] as u16 * (255 - alpha)) / 255) as u8;
+    }
+
+    /// Fill a rounded rectangle with signed-distance antialiased edges.
+    /// The radius applies to all four corners and is clamped to half the
+    /// smaller side; interior pixels receive full coverage.
+    pub fn fill_rounded_rect(
+        &mut self, x: i32, y: i32, w: i32, h: i32, radius: f32, color: u32,
+    ) {
+        if w <= 0 || h <= 0 || (color >> 24) == 0 { return; }
+        let hw = w as f32 * 0.5;
+        let hh = h as f32 * 0.5;
+        let radius = if radius.is_finite() { radius.max(0.0).min(hw.min(hh)) } else { 0.0 };
+        let (cx, cy) = (x as f32 + hw, y as f32 + hh);
+        for yy in y..y + h {
+            let py = yy as f32 + 0.5;
+            for xx in x..x + w {
+                let px = xx as f32 + 0.5;
+                let coverage = coverage_from_sd(sd_rounded_rect(
+                    px, py, cx, cy, hw, hh, radius,
+                ));
+                if coverage > 0 { self.blend_coverage(xx, yy, color, coverage); }
+            }
+        }
+    }
+
+    /// Draw a thin antialiased outline of a rounded rectangle. `thickness` is
+    /// in pixels and the inner edge is offset inward by half of it.
+    pub fn stroke_rounded_rect(
+        &mut self, x: i32, y: i32, w: i32, h: i32, radius: f32, thickness: f32, color: u32,
+    ) {
+        if w <= 0 || h <= 0 || thickness <= 0.0 || !thickness.is_finite() || (color >> 24) == 0 {
+            return;
+        }
+        let hw = w as f32 * 0.5;
+        let hh = h as f32 * 0.5;
+        let radius = if radius.is_finite() { radius.max(0.0).min(hw.min(hh)) } else { 0.0 };
+        let (cx, cy) = (x as f32 + hw, y as f32 + hh);
+        for yy in y..y + h {
+            let py = yy as f32 + 0.5;
+            for xx in x..x + w {
+                let px = xx as f32 + 0.5;
+                let distance = sd_stroke_rounded_rect(
+                    px, py, cx, cy, hw, hh, radius, thickness,
+                );
+                let coverage = coverage_from_sd(distance);
+                if coverage > 0 { self.blend_coverage(xx, yy, color, coverage); }
+            }
+        }
+    }
+
+    /// Fill a circle with a one-pixel signed-distance transition.
+    pub fn fill_circle_aa(&mut self, cx: i32, cy: i32, r: f32, color: u32) {
+        if !r.is_finite() || r <= 0.0 || (color >> 24) == 0 { return; }
+        let x0 = (cx as f32 - r - 1.0).floor() as i32;
+        let x1 = (cx as f32 + r + 1.0).ceil() as i32;
+        let y0 = (cy as f32 - r - 1.0).floor() as i32;
+        let y1 = (cy as f32 + r + 1.0).ceil() as i32;
+        for yy in y0..y1 {
+            let py = yy as f32 + 0.5;
+            for xx in x0..x1 {
+                let px = xx as f32 + 0.5;
+                let coverage = coverage_from_sd((px - cx as f32).hypot(py - cy as f32) - r);
+                if coverage > 0 { self.blend_coverage(xx, yy, color, coverage); }
+            }
+        }
+    }
+
+    /// Right-pointing navigation arrow in a 16x16 cell.
+    pub fn icon_arrow_right(&mut self, x: i32, y: i32, color: u32) {
+        let mut cov = Coverage::new(x, y, x + 16, y + 16);
+        let (ox, oy) = (x as f32, y as f32);
+        stroke_segment_coverage(&mut cov, (ox + 3.0, oy + 8.0), (ox + 13.0, oy + 8.0), UI_ICON_STROKE);
+        stroke_polyline_coverage(&mut cov, &[
+            (ox + 8.5, oy + 3.5), (ox + 13.0, oy + 8.0), (ox + 8.5, oy + 12.5),
+        ], UI_ICON_STROKE, false);
+        cov.blend(self, color);
+    }
+
+    /// Left-pointing navigation arrow in a 16x16 cell.
+    pub fn icon_arrow_left(&mut self, x: i32, y: i32, color: u32) {
+        let mut cov = Coverage::new(x, y, x + 16, y + 16);
+        let (ox, oy) = (x as f32, y as f32);
+        stroke_segment_coverage(&mut cov, (ox + 13.0, oy + 8.0), (ox + 3.0, oy + 8.0), UI_ICON_STROKE);
+        stroke_polyline_coverage(&mut cov, &[
+            (ox + 7.5, oy + 3.5), (ox + 3.0, oy + 8.0), (ox + 7.5, oy + 12.5),
+        ], UI_ICON_STROKE, false);
+        cov.blend(self, color);
+    }
+
+    /// Circular reload arrow: an arc with a gap and a two-segment head.
+    pub fn icon_reload(&mut self, x: i32, y: i32, color: u32) {
+        let mut cov = Coverage::new(x, y, x + 16, y + 16);
+        let (ox, oy) = (x as f32, y as f32);
+        let (cx, cy, radius) = (ox + 8.0, oy + 8.0, 5.2);
+        let start = 0.70;
+        let end = std::f32::consts::TAU - 0.70;
+        stroke_arc_coverage(&mut cov, cx, cy, radius, start, end, UI_ICON_STROKE);
+        let tip = (cx + radius * end.cos(), cy + radius * end.sin());
+        let dir = (-end.sin(), end.cos());
+        for &side in &[-1.0f32, 1.0] {
+            let angle = side * 0.55;
+            let rx = dir.0 * angle.cos() - dir.1 * angle.sin();
+            let ry = dir.0 * angle.sin() + dir.1 * angle.cos();
+            let base = (tip.0 - rx * 3.0, tip.1 - ry * 3.0);
+            stroke_segment_coverage(&mut cov, base, tip, UI_ICON_STROKE);
+        }
+        cov.blend(self, color);
+    }
+
+    /// Diagonal cross in a 16x16 cell.
+    pub fn icon_close(&mut self, x: i32, y: i32, color: u32) {
+        let mut cov = Coverage::new(x, y, x + 16, y + 16);
+        let (ox, oy) = (x as f32, y as f32);
+        stroke_segment_coverage(&mut cov, (ox + 4.0, oy + 4.0), (ox + 12.0, oy + 12.0), UI_ICON_STROKE);
+        stroke_segment_coverage(&mut cov, (ox + 12.0, oy + 4.0), (ox + 4.0, oy + 12.0), UI_ICON_STROKE);
+        cov.blend(self, color);
+    }
+
+    /// Plus sign in a 16x16 cell.
+    pub fn icon_plus(&mut self, x: i32, y: i32, color: u32) {
+        let mut cov = Coverage::new(x, y, x + 16, y + 16);
+        let (ox, oy) = (x as f32, y as f32);
+        stroke_segment_coverage(&mut cov, (ox + 8.0, oy + 3.0), (ox + 8.0, oy + 13.0), UI_ICON_STROKE);
+        stroke_segment_coverage(&mut cov, (ox + 3.0, oy + 8.0), (ox + 13.0, oy + 8.0), UI_ICON_STROKE);
+        cov.blend(self, color);
+    }
+
+    /// Padlock: rounded body plus a half-circle shackle, in a 16x16 cell.
+    pub fn icon_lock(&mut self, x: i32, y: i32, color: u32) {
+        let mut cov = Coverage::new(x, y, x + 16, y + 16);
+        let (ox, oy) = (x as f32, y as f32);
+        stroke_rounded_rect_coverage(&mut cov, ox + 4.0, oy + 7.0, 8.0, 6.0, 1.5, UI_ICON_STROKE);
+        stroke_arc_coverage(&mut cov, ox + 8.0, oy + 7.0, 3.0,
+            std::f32::consts::PI, std::f32::consts::TAU, UI_ICON_STROKE);
+        cov.blend(self, color);
+    }
+
+    /// Magnifying glass with a diagonal handle, in a 16x16 cell.
+    pub fn icon_search(&mut self, x: i32, y: i32, color: u32) {
+        let mut cov = Coverage::new(x, y, x + 16, y + 16);
+        let (ox, oy) = (x as f32, y as f32);
+        stroke_circle_coverage(&mut cov, ox + 7.0, oy + 7.0, 3.75, UI_ICON_STROKE);
+        stroke_segment_coverage(&mut cov, (ox + 9.7, oy + 9.7), (ox + 13.0, oy + 13.0), UI_ICON_STROKE);
+        cov.blend(self, color);
+    }
+
+    /// Five-point star, outlined or filled, in a 16x16 cell.
+    pub fn icon_star(&mut self, x: i32, y: i32, color: u32, filled: bool) {
+        let mut cov = Coverage::new(x, y, x + 16, y + 16);
+        let (ox, oy) = (x as f32, y as f32);
+        let points = star_points(ox + 8.0, oy + 8.3, 6.2, 2.7);
+        if filled {
+            fill_polygon_coverage(&mut cov, &points);
+        } else {
+            stroke_polyline_coverage(&mut cov, &points, UI_ICON_STROKE, true);
+        }
+        cov.blend(self, color);
+    }
+
+    /// Three-dot overflow menu (vertical), in a 16x16 cell.
+    pub fn icon_menu_dots(&mut self, x: i32, y: i32, color: u32) {
+        let mut cov = Coverage::new(x, y, x + 16, y + 16);
+        let (ox, oy) = (x as f32, y as f32);
+        for &cy in &[3.5f32, 8.0, 12.5] {
+            fill_circle_coverage(&mut cov, ox + 8.0, oy + cy, 1.35);
+        }
+        cov.blend(self, color);
+    }
+
     pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
         let mut x = x0; let mut y = y0;
         let dx = (x1 - x0).abs(); let dy = -(y1 - y0).abs();
@@ -1440,5 +1855,101 @@ mod tests {
         assert!(two_lines < two);
         assert_eq!(shape_text("a\nb", 16.0, false, true).placements.iter()
             .map(|p| p.line).max().unwrap_or(0), 1);
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    fn red(r: &Raster, x: i32, y: i32) -> u8 {
+        r.pixels[((y as usize) * r.width + x as usize) * 4]
+    }
+
+    fn alpha(r: &Raster, x: i32, y: i32) -> u8 {
+        r.pixels[((y as usize) * r.width + x as usize) * 4 + 3]
+    }
+
+    #[test]
+    fn sdf_rounded_rect_has_soft_corners_and_full_interior() {
+        let mut r = Raster::new(40, 40, 0xffff_ffff);
+        r.fill_rounded_rect(4, 4, 32, 32, 8.0, 0xff00_0000);
+        assert_eq!(red(&r, 20, 20), 0, "interior must be fully covered");
+        assert_eq!(red(&r, 4, 4), 255, "corner outside the arc must stay empty");
+        let edge = red(&r, 6, 6);
+        assert!(edge > 0 && edge < 255, "arc pixel should be partially covered: {edge}");
+        // All four corners use the same distance field.
+        assert_eq!(red(&r, 35, 4), red(&r, 4, 4));
+        assert_eq!(red(&r, 4, 35), red(&r, 4, 4));
+        assert_eq!(red(&r, 35, 35), red(&r, 4, 4));
+    }
+
+    #[test]
+    fn sdf_stroke_rounded_rect_is_thin_and_hollow() {
+        let mut r = Raster::new(40, 40, 0xffff_ffff);
+        r.stroke_rounded_rect(4, 4, 32, 32, 8.0, 1.5, 0xff00_0000);
+        assert_eq!(red(&r, 20, 20), 255, "stroke must not fill the centre");
+        let left = red(&r, 4, 20);
+        let top = red(&r, 20, 4);
+        assert!(left > 0 && left < 200, "thin edge should be antialiased: {left}");
+        assert_eq!(left, top);
+        assert_eq!(red(&r, 8, 20), 255, "stroke must stay inside the border band");
+    }
+
+    #[test]
+    fn sdf_circle_has_partial_diagonal_edge() {
+        let mut r = Raster::new(40, 40, 0xffff_ffff);
+        r.fill_circle_aa(20, 20, 8.0, 0xff00_0000);
+        assert_eq!(red(&r, 20, 20), 0);
+        assert_eq!(red(&r, 11, 20), 255, "pixel beyond the radius must be empty");
+        let diagonal = red(&r, 14, 14);
+        assert!(diagonal > 0 && diagonal < 255, "diagonal edge should be soft: {diagonal}");
+    }
+
+    #[test]
+    fn coverage_from_sd_clamps_and_handles_nan() {
+        assert_eq!(coverage_from_sd(-1.0), 255);
+        assert_eq!(coverage_from_sd(0.0), 128);
+        assert_eq!(coverage_from_sd(1.0), 0);
+        assert_eq!(coverage_from_sd(f32::NAN), 0);
+    }
+
+    #[test]
+    fn icons_stay_inside_their_16px_cell() {
+        let icons: [(&str, fn(&mut Raster, i32, i32, u32)); 8] = [
+            ("left", Raster::icon_arrow_left),
+            ("right", Raster::icon_arrow_right),
+            ("reload", Raster::icon_reload),
+            ("close", Raster::icon_close),
+            ("plus", Raster::icon_plus),
+            ("lock", Raster::icon_lock),
+            ("search", Raster::icon_search),
+            ("menu", Raster::icon_menu_dots),
+        ];
+        for (name, draw) in icons {
+            let mut r = Raster::new(24, 24, 0);
+            draw(&mut r, 4, 4, 0xff00_0000);
+            let mut inside = 0;
+            for yy in 0..24 {
+                for xx in 0..24 {
+                    let a = alpha(&r, xx, yy);
+                    let within = (4..20).contains(&xx) && (4..20).contains(&yy);
+                    assert!(!(a > 0 && !within), "{name} escaped its cell at ({xx}, {yy})");
+                    if a > 0 { inside += 1; }
+                }
+            }
+            assert!(inside > 10, "{name} did not draw anything");
+        }
+    }
+
+    #[test]
+    fn filled_star_covers_center_unlike_outline() {
+        let mut outline = Raster::new(16, 16, 0);
+        let mut filled = Raster::new(16, 16, 0);
+        outline.icon_star(0, 0, 0xff00_0000, false);
+        filled.icon_star(0, 0, 0xff00_0000, true);
+        assert_eq!(alpha(&outline, 8, 8), 0, "outline star should be hollow at its centre");
+        assert!(alpha(&filled, 8, 8) > 0, "filled star should cover its centre");
+        assert!(filled.pixels.chunks_exact(4).any(|p| p[3] > 0));
     }
 }

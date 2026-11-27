@@ -922,6 +922,9 @@ pub fn compute(dom: &Dom, id: NodeId, sheets: &[Stylesheet], parent: Option<&Com
         }
     }
     if dom.attr(id, "hidden").is_some() { style.display = Display::None; }
+    if dom.tag(id) == Some("input")
+        && dom.attr(id, "type").is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+    { style.display = Display::None; }
     if matches!(dom.tag(id), Some("head" | "style" | "script" | "title" | "meta" | "link" | "base")) {
         style.display = Display::None;
     }

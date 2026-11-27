@@ -10,9 +10,22 @@ use ferrum_layout::{Box as LayoutBox, Layout, layout};
 use ferrum_render::Raster;
 use ferrum_url::Url;
 
-const TAB_H: i32 = 36;
-const TOOLBAR_H: i32 = 48;
-const CHROME_H: i32 = TAB_H + TOOLBAR_H;
+const TAB_STRIP_H: i32 = 38;
+const TOOLBAR_H: i32 = 44;
+const CHROME_H: i32 = TAB_STRIP_H + TOOLBAR_H;
+const C_TAB: u32 = 0xff1f2020;
+const C_ACTIVE: u32 = 0xff292a2d;
+const C_TOOLBAR: u32 = 0xff292a2d;
+const C_HOVER: u32 = 0xff2c2d30;
+const C_BORDER: u32 = 0xff3c4043;
+const C_TEXT: u32 = 0xffe8eaed;
+const C_MUTED: u32 = 0xff9aa0a6;
+const C_DISABLED: u32 = 0xff5f6368;
+const C_ACCENT: u32 = 0xff8ab4f8;
+const C_SELECTION: u32 = 0xff2a5fcc;
+const C_OMNIBOX: u32 = 0xff1c1d1f;
+const C_OMNIBOX_HOVER: u32 = 0xff232427;
+const C_LOCK: u32 = 0xff81c995;
 
 struct Options {
     url: String,
@@ -55,6 +68,7 @@ struct Page {
     url: Url,
     title: String,
     dom: ferrum_html::Dom,
+    sheets: Vec<ferrum_css::Stylesheet>,
     layout: Layout,
     images: HashMap<usize, Image>,
     bg_images: HashMap<usize, Image>,
@@ -62,16 +76,75 @@ struct Page {
     logs: Vec<String>,
 }
 
-const HOME_HTML: &str = "<html><head><title>Ferrum</title><style>
-body{font-size:16px;background:#202124;color:#e8eaed}h1{font-size:34px;color:#f1f3f4}
-#card{width:620px;background:#292a2d;padding:24px;border-radius:12px;box-shadow:0 2px 16px #171717;border:1px solid #3c4043}
-a{color:#8ab4f8;text-decoration:underline}
-.tag{display:inline-block;background:#e8f0fe;color:#244c8a;padding:2px 8px;border-radius:6px;font-size:12px}
-</style></head><body><div id='card'><h1>Ferrum</h1><p><span class='tag'>Rust</span> <span class='tag'>from scratch</span></p>
-<p>Браузер, написанный с нуля на Rust: свой TLS, HTML, CSS, JavaScript и рендер.</p>
-<p>Введите адрес в строке сверху и нажмите Enter. Попробуйте <a href='https://example.com'>example.com</a> или локальный сервер.</p>
-<p>Горячие клавиши: Ctrl+L — адрес, Ctrl+R — обновить, Alt+←/→ — история.</p>
-</div></body></html>";
+struct Tab {
+    page: Page,
+    history: Vec<String>,
+    hist_idx: usize,
+    scroll_y: f32,
+    address: String,
+}
+
+struct TabInfo {
+    title: String,
+    hist_idx: usize,
+    history_len: usize,
+}
+
+struct ChromeView<'a> {
+    address: &'a str,
+    editing: bool,
+    selected: bool,
+    loading: bool,
+    suggestions: &'a [String],
+    menu_open: bool,
+    tabs: Vec<TabInfo>,
+    active: usize,
+    bookmarks: &'a [String],
+    home_search: Option<&'a str>,
+    hover: (f32, f32),
+    autoscroll: Option<(f32, f32, f32, f32)>,
+}
+
+fn home_html(bookmarks: &[String]) -> String {
+    let defaults = [
+        ("https://wikipedia.org", "Wikipedia", "W"),
+        ("https://github.com", "GitHub", "G"),
+        ("https://example.com", "Example", "E"),
+        ("https://lite.duckduckgo.com", "DuckDuckGo", "D"),
+    ];
+    let mut dial = String::new();
+    for (url, label, letter) in defaults {
+        dial.push_str(&format!(
+            "<a class='dial' href='{url}'><span class='bubble'>{letter}</span><span class='label'>{label}</span></a>"
+        ));
+    }
+    for url in bookmarks.iter().take(10) {
+        let label = url.trim_start_matches("https://").trim_start_matches("http://")
+            .split('/').next().unwrap_or("Bookmark");
+        let letter = label.chars().next().unwrap_or('?').to_ascii_uppercase();
+        dial.push_str(&format!(
+            "<a class='dial' href='{url}'><span class='bubble'>{letter}</span><span class='label'>{label}</span></a>"
+        ));
+    }
+    format!(r#"<html><head><title>New Tab</title><style>
+html,body{{margin:0;padding:0;height:100%;background:#292a2d;color:#e8eaed;font-family:Arial,sans-serif}}
+body{{display:flex;flex-direction:column;align-items:center;justify-content:center}}
+.logo{{font-size:64px;color:#ffffff;font-weight:400;letter-spacing:1px;margin-bottom:28px}}
+.search{{width:560px;height:44px;background:#ffffff;border-radius:22px;display:flex;align-items:center;padding:0 18px;gap:12px;margin-bottom:36px}}
+.search input{{width:500px;height:40px;border:0;background:transparent;color:#202124;font-size:15px;outline:0}}
+.search .hint{{color:#9aa0a6;font-size:14px}}
+.dials{{width:600px;display:flex;flex-wrap:wrap;justify-content:center;gap:18px}}
+.dial{{width:88px;display:flex;flex-direction:column;align-items:center;text-decoration:none;color:#e8eaed}}
+.bubble{{width:48px;height:48px;border-radius:24px;background:#3c4043;display:flex;align-items:center;justify-content:center;font-size:22px;color:#ffffff}}
+.label{{margin-top:8px;font-size:12px;color:#c8ccd1;white-space:nowrap}}
+.tip{{margin-top:28px;font-size:12px;color:#9aa0a6}}
+</style></head><body>
+<h1 class='logo'>Ferrum</h1>
+<div class='search'><span class='hint'>+</span><input id='ntp-search' type='search' placeholder='Введите поисковый запрос или URL'></div>
+<div class='dials'>{dial}</div>
+<div class='tip'>Ctrl+L — адрес · Ctrl+R — обновить · Alt+←/→ — история</div>
+</body></html>"#)
+}
 
 fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     let dom = ferrum_html::parse(html);
@@ -81,7 +154,7 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     let layout = layout(&dom, &sheets, width);
     Page {
         url: Url::parse(url).unwrap_or_else(|_| Url::parse("about:blank").unwrap()),
-        title, dom, layout,
+        title, dom, sheets, layout,
         images: HashMap::new(), bg_images: HashMap::new(), svg_images: HashMap::new(), logs: Vec::new(),
     }
 }
@@ -89,6 +162,9 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
 /// wikipedia.org portal uses absolute positioning that the engine does not
 /// support yet; replace it with an equivalent grid so the page looks right.
 fn fix_wikipedia_portal(dom: &mut ferrum_html::Dom, sheets: &mut Vec<ferrum_css::Stylesheet>) {
+    for id in dom.query_selector_all(".central-featured-lang, .link-box") {
+        dom.set_attr(id, "style", "border-width:0;border:0;border-color:transparent");
+    }
     let nav = dom.query_selector("nav.central-featured");
     let logo = dom.query_selector("img.central-featured-logo");
     if let (Some(nav), Some(logo)) = (nav, logo) {
@@ -118,36 +194,31 @@ fn fix_wikipedia_portal(dom: &mut ferrum_html::Dom, sheets: &mut Vec<ferrum_css:
         .lang10{grid-area:r5!important}
         .central-featured-logo{position:static!important;grid-area:globe!important;width:200px!important;height:183px!important;display:block!important;margin:auto!important;border:0!important}
         .central-featured-lang,.central-featured-lang .link-box{display:block!important;border-width:0!important;border:0!important;background:transparent!important;outline:0!important;padding:2px 4px!important;text-decoration:none!important}
-        a{background:transparent!important;text-decoration:none!important}
+        a{background:transparent!important;text-decoration:none!important;border-width:0!important;border:0!important;border-color:transparent!important}
         .screen-reader-text,.styled-select-active-helper,.styled-select,.hide-arrow,select,option{display:none!important}
         .search-input::after{content:"RU";color:#202124!important;font-size:14px!important;font-weight:700!important}
         .central-featured-lang strong{display:inline!important;font-size:15px!important;color:#8ab4f8!important}
         .central-featured-lang small{display:inline!important;margin-left:5px!important;font-size:12px!important;color:#9aa0a6!important}
         .search-container{float:none!important;width:540px!important;max-width:none!important;margin:10px auto!important;text-align:center!important}
         form.pure-form,fieldset,.search-input{display:block!important;width:100%!important;margin:0!important;padding:0!important;border:0!important}
-        #searchInput{width:430px!important;height:38px!important;background:#ffffff!important;color:#202124!important;border:1px solid #5f6368!important;padding:0 10px!important;font-size:15px!important}
+        #searchInput{width:430px!important;height:38px!important;background:#202124!important;color:#e8eaed!important;border:1px solid #5f6368!important;padding:0 10px!important;font-size:15px!important}
         button.pure-button{height:38px!important;background:#3366cc!important;color:#ffffff!important;border:0!important}
+        .lang-list-button-wrapper{width:394px!important;margin:12px auto!important}
+        button.lang-list-button{width:394px!important;height:38px!important;background:#292a2d!important;color:#e8eaed!important;border:1px solid #5f6368!important}
         footer{color:#9aa0a6!important;background:transparent!important;margin-top:10px!important;border-top:1px solid #3c4043!important}
         footer a{color:#8ab4f8!important}
     "#));
 }
 
-fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::sync::mpsc::Sender<(usize, Image)>>) -> Result<Page, String> {
+fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::sync::mpsc::Sender<(usize, usize, Image)>>, tab_idx: usize) -> Result<Page, String> {
     let nav_tx = image_tx.clone();
     let __t = std::time::Instant::now();
     if url == "about:blank" { return Ok(builtin_page("<html><body></body></html>", url, width)); }
-    if url.starts_with("ferrum://") { return Ok(builtin_page(HOME_HTML, url, width)); }
+    if url.starts_with("ferrum://") { return Ok(builtin_page(&home_html(&[]), url, width)); }
     let response: Response = client.get(url).map_err(|e| e.to_string())?;
     let base = response.url.clone();
     let html = response.text();
     let mut dom = ferrum_html::parse(&html);
-    // Safety valve for very large pages: cap the DOM so layout stays interactive.
-    if dom.nodes.len() > 1200 {
-        let limit = 1200;
-        dom.nodes.truncate(limit);
-        for node in &mut dom.nodes { node.children.retain(|&c| c < limit); }
-        dom.nodes[dom.root].children.truncate(120);
-    }
 
     let mut sheets = Vec::new();
     for id in dom.query_selector_all("style") {
@@ -155,7 +226,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     }
     // Fetch external stylesheets concurrently, then append in DOM order.
     let mut css_handles = Vec::new();
-    for id in dom.query_selector_all("link").into_iter().take(4) {
+    for id in dom.query_selector_all("link") {
         let rel = dom.attr(id, "rel").unwrap_or("").to_ascii_lowercase();
         if rel == "stylesheet" {
             if let Some(href) = dom.attr(id, "href") {
@@ -173,7 +244,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
 
     let mut scripts: Vec<(String, String)> = Vec::new();
     let mut js_handles = Vec::new();
-    for id in dom.query_selector_all("script").into_iter().take(4) {
+    for id in dom.query_selector_all("script") {
         let code = dom.text_content(id);
         if let Some(src) = dom.attr(id, "src") {
             if let Ok(u) = base.join(src) {
@@ -267,7 +338,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
                 if let Ok(Ok(r)) = handle.join() {
                     if r.headers.get("content-length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) > 2_000_000 { return; }
                     if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
-                        let _ = tx.send((id, img));
+                        let _ = tx.send((tab_idx, id, img));
                     }
                 }
             });
@@ -281,7 +352,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
             }
         }
     }
-    if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width, nav_tx); }
+    if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width, nav_tx, tab_idx); }
 
     let root = interp.dom.root;
     let _ = interp.dispatch(root, "DOMContentLoaded");
@@ -342,171 +413,365 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     }
     let title = if interp.title.is_empty() { interp.dom.title() } else { interp.title.clone() };
     Ok(Page {
-        url: base, title, dom: interp.dom, layout, images, bg_images, svg_images, logs: interp.logs,
+        url: base, title, dom: interp.dom, sheets: interp.sheets, layout, images, bg_images, svg_images, logs: interp.logs,
     })
 }
 
-fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing: bool, selected: bool, loading: bool, suggestions: &[String], menu_open: bool) {
-    let w = width as i32;
+fn ntp_search_rect(w: usize, top: i32) -> (i32, i32, i32, i32) {
+    let sw = 560.min(w.saturating_sub(48)) as i32;
+    ((w as i32 - sw) / 2, top + 132, sw, 44)
+}
+
+fn ntp_dial_data(bookmarks: &[String]) -> Vec<(String, String)> {
+    let mut out = vec![
+        ("https://wikipedia.org".to_string(), "Wikipedia".to_string()),
+        ("https://github.com".to_string(), "GitHub".to_string()),
+        ("https://example.com".to_string(), "Example".to_string()),
+        ("https://lite.duckduckgo.com".to_string(), "DuckDuckGo".to_string()),
+    ];
+    for url in bookmarks.iter().take(8) {
+        let label = url.trim_start_matches("https://").trim_start_matches("http://")
+            .split('/').next().unwrap_or("Bookmark").to_string();
+        out.push((url.clone(), label));
+    }
+    out
+}
+
+fn ntp_dial_rects(w: usize, top: i32, count: usize) -> Vec<(i32, i32)> {
+    let cols: usize = 4;
+    let cw = 96;
+    let gap = 12;
+    let total = (cols * cw as usize + (cols - 1) * gap as usize) as i32;
+    let start_x = (w as i32 - total) / 2;
+    let start_y = top + 232;
+    (0..count).map(|i| {
+        let col = i % cols;
+        let row = i / cols;
+        (start_x + col as i32 * (cw + gap), start_y + row as i32 * 92)
+    }).collect()
+}
+
+fn draw_new_tab(r: &mut Raster, top: i32, search_value: Option<&str>, bookmarks: &[String]) {
+    let w = r.width as i32;
+    let title = "Ferrum";
+    let tw = r.text_width(title, 64.0);
+    let tx = (w - tw) / 2;
+    r.text(tx, top + 56, title, 0xffffffff, 64.0, false);
+    let (sx, sy, sw, sh) = ntp_search_rect(r.width, top);
+    r.fill_rounded_rect(sx, sy, sw, sh, 22.0, 0xffffffff);
+    r.icon_search(sx + 14, sy + 14, C_MUTED);
+    let value = search_value.unwrap_or("Введите поисковый запрос или URL");
+    let color = if search_value.is_some() { 0xff202124 } else { C_MUTED };
+    r.text(sx + 40, sy + 14, value, color, 15.0, false);
+    let dials = ntp_dial_data(bookmarks);
+    for ((url, label), (dx, dy)) in dials.iter().zip(ntp_dial_rects(r.width, top, dials.len())) {
+        r.fill_circle_aa(dx + 48, dy + 24, 24.0, C_BORDER);
+        let letter = label.chars().next().unwrap_or('?').to_ascii_uppercase().to_string();
+        let lw = r.text_width(&letter, 22.0);
+        r.text(dx + 48 - lw / 2, dy + 16, &letter, 0xffffffff, 22.0, true);
+        let lw = r.text_width(label, 12.0);
+        r.text(dx + 48 - lw / 2, dy + 58, label, 0xffc8ccd1, 12.0, false);
+        let _ = url;
+    }
+    let tip = "Ctrl+L — адрес · Ctrl+R — обновить · Alt+←/→ — история";
+    let tw = r.text_width(tip, 12.0);
+    let ty = (top + r.height as i32 - 60).max(top + 380);
+    r.text((w - tw) / 2, ty, tip, C_MUTED, 12.0, false);
+}
+
+fn inside(hover: (f32, f32), x: i32, y: i32, w: i32, h: i32) -> bool {
+    hover.0 >= x as f32 && hover.0 < (x + w) as f32
+        && hover.1 >= y as f32 && hover.1 < (y + h) as f32
+}
+
+fn ellipsize(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars { return text.to_string(); }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn draw_chrome(r: &mut Raster, v: &ChromeView) {
+    let w = r.width as i32;
+    let hov = v.hover;
     // Tab strip
-    r.rect(0, 0, w, TAB_H, 0xff202124);
-    r.rect(8, 2, 236, 33, 0xff35363a);
-    r.border(8, 2, 236, 33, 0xff202124, 1);
-    r.rect(16, 12, 11, 11, 0xff8ab4f8);
-    let mut title = page.title.clone();
-    if title.chars().count() > 28 { title = title.chars().take(27).collect::<String>() + "…"; }
-    r.text(33, 11, &title, 0xffe8eaed, 12.0, false);
-    r.line(228, 14, 236, 22, 0xff9aa0a6);
-    r.line(236, 14, 228, 22, 0xff9aa0a6);
-    r.text(254, 9, "+", 0xffe8eaed, 16.0, false);
-    r.line(0, TAB_H, w, TAB_H, 0xff202124);
+    r.rect(0, 0, w, TAB_STRIP_H, C_TAB);
+    let count = v.tabs.len().max(1);
+    let tab_w = ((w - 96) / count as i32).clamp(120, 220);
+    for (i, tab) in v.tabs.iter().enumerate() {
+        let x = 8 + i as i32 * (tab_w + 2);
+        let y = 6;
+        let th = 32;
+        let active = i == v.active;
+        let color = if active { C_ACTIVE }
+            else if inside(hov, x, y, tab_w, th) { C_HOVER }
+            else { C_TAB };
+        r.fill_rounded_rect(x, y, tab_w, th, 10.0, color);
+        r.rect(x, y + 20, tab_w, 12, color);
+        if !active && i + 1 < v.tabs.len() {
+            r.rect(x + tab_w, y + 11, 1, 16, C_BORDER);
+        }
+        // Favicon placeholder
+        r.fill_rounded_rect(x + 10, y + 10, 14, 14, 3.0, C_ACCENT);
+        let max = ((tab_w - 58) / 7).max(4) as usize;
+        let title = ellipsize(&tab.title, max);
+        r.text(x + 30, y + 11, &title, C_TEXT, 11.0, false);
+        let close_x = x + tab_w - 20;
+        let close_y = y + 8;
+        if inside(hov, close_x, close_y, 16, 16) {
+            r.fill_circle_aa(close_x + 8, close_y + 8, 8.0, C_BORDER);
+        }
+        r.icon_close(close_x + 4, close_y + 4, C_MUTED);
+    }
+    let plus_x = 8 + count as i32 * (tab_w + 2);
+    let plus_y = 11;
+    if inside(hov, plus_x, plus_y, 28, 28) {
+        r.fill_circle_aa(plus_x + 14, plus_y + 14, 14.0, C_BORDER);
+    }
+    r.icon_plus(plus_x + 6, plus_y + 6, C_TEXT);
+    r.rect(0, TAB_STRIP_H, w, 1, C_BORDER);
+
     // Toolbar
-    r.rect(0, TAB_H, w, TOOLBAR_H, 0xff35363a);
-    // Back / forward / reload icons
-    r.line(26, 58, 14, 58, 0xffe8eaed);
-    r.line(14, 58, 20, 52, 0xffe8eaed);
-    r.line(14, 58, 20, 64, 0xffe8eaed);
-    r.line(42, 58, 54, 58, 0xffe8eaed);
-    r.line(54, 58, 48, 52, 0xffe8eaed);
-    r.line(54, 58, 48, 64, 0xffe8eaed);
-    r.draw_circle(84, 58, 9, 0xffe8eaed);
-    r.draw_circle(84, 58, 6, 0xff35363a);
-    r.rect(88, 50, 5, 4, 0xffe8eaed);
-    // Address bar
-    let field_x = 110;
-    let field_w = (w - 260).max(40);
-    r.rect(field_x, TAB_H + 8, field_w, 30, 0xff202124);
-    r.border(field_x, TAB_H + 8, field_w, 30, 0xff5f6368, 1);
-    r.draw_circle(field_x + 16, TAB_H + 23, 5, 0xff81c995);
-    let text_x = field_x + 30;
-    let raw_shown = if address.is_empty() && editing && !selected { "Search or enter address" } else { address };
-    let max_chars = ((field_w - 42) / 8).max(8) as usize;
-    let owned;
-    let shown = if raw_shown.chars().count() > max_chars {
-        owned = raw_shown.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…";
-        owned.as_str()
-    } else { raw_shown };
-    if selected && !address.is_empty() {
-        let tw = r.text_width(shown, 13.0);
-        r.rect(text_x - 2, TAB_H + 11, tw + 6, 24, 0xff2a5fcc);
-        r.text(text_x, TAB_H + 14, shown, 0xffffffff, 13.0, false);
+    r.rect(0, TAB_STRIP_H, w, TOOLBAR_H, C_TOOLBAR);
+    let nav_y = TAB_STRIP_H + 7;
+    let back_disabled = v.tabs.get(v.active).map(|t| t.hist_idx == 0).unwrap_or(true);
+    let fwd_disabled = v.tabs.get(v.active)
+        .map(|t| t.hist_idx + 1 >= t.history_len).unwrap_or(true);
+    let nav_buttons = [
+        (22, !back_disabled, 0u8),
+        (58, !fwd_disabled, 1u8),
+        (94, true, 2u8),
+    ];
+    for (cx, enabled, kind) in nav_buttons {
+        let bx = cx - 15;
+        if inside(hov, bx, nav_y, 30, 30) {
+            r.fill_circle_aa(cx, nav_y + 15, 15.0, C_BORDER);
+        }
+        let color = if enabled { C_TEXT } else { C_DISABLED };
+        match kind {
+            0 => r.icon_arrow_left(cx - 8, nav_y + 7, color),
+            1 => r.icon_arrow_right(cx - 8, nav_y + 7, color),
+            _ => r.icon_reload(cx - 8, nav_y + 7, color),
+        }
+    }
+
+    // Omnibox pill
+    let ox = 116;
+    let ow = (w - 86 - ox).max(80);
+    let oy = TAB_STRIP_H + 6;
+    let oh = 32;
+    let focused = v.editing;
+    let bg = if focused { C_TAB }
+        else if inside(hov, ox, oy, ow, oh) { C_OMNIBOX_HOVER }
+        else { C_OMNIBOX };
+    r.fill_rounded_rect(ox, oy, ow, oh, 16.0, bg);
+    if focused { r.stroke_rounded_rect(ox, oy, ow, oh, 16.0, 2.0, C_ACCENT); }
+    // Origin badge
+    let badge_cx = ox + 16;
+    let badge_cy = oy + 16;
+    r.fill_circle_aa(badge_cx, badge_cy, 11.0, C_ACTIVE);
+    let secure = v.address.starts_with("https://");
+    if secure { r.icon_lock(badge_cx - 8, badge_cy - 8, C_LOCK); }
+    else { r.icon_search(badge_cx - 8, badge_cy - 8, C_MUTED); }
+    // Address text
+    let text_x = ox + 34;
+    let shown_raw = if v.address.is_empty() && focused && !v.selected {
+        "Search or enter address"
+    } else { v.address };
+    let shown = ellipsize(shown_raw, ((ow - 70) / 8).max(8) as usize);
+    if v.selected && !v.address.is_empty() {
+        let tw = r.text_width(&shown, 13.0).min(ow - 70);
+        r.fill_rounded_rect(text_x - 3, oy + 4, tw as i32 + 6, 24, 4.0, C_SELECTION);
+        r.text(text_x, oy + 9, &shown, 0xffffffff, 13.0, false);
     } else {
-        r.text(text_x, TAB_H + 14, shown, if address.is_empty() { 0xff9aa0a6 } else { 0xffe8eaed }, 13.0, false);
+        let color = if v.address.is_empty() { C_MUTED } else { C_TEXT };
+        r.text(text_x, oy + 9, &shown, color, 13.0, false);
     }
-    if editing && !selected {
-        let caret = text_x + r.text_width(shown, 13.0).min(field_w - 36);
-        r.rect(caret, TAB_H + 12, 2, 22, 0xff8ab4f8);
+    if focused && !v.selected {
+        let caret = text_x + r.text_width(&shown, 13.0).min(ow - 72);
+        r.rect(caret, oy + 5, 2, 22, C_ACCENT);
     }
-    // Go / star / menu
-    let go_x = w - 140;
-    r.rect(go_x, TAB_H + 8, 42, 30, 0xff8ab4f8);
-    r.text(go_x + 11, TAB_H + 14, "GO", 0xff202124, 12.0, true);
-    r.text(w - 82, TAB_H + 13, "*", 0xffe8eaed, 16.0, false);
-    for x in [w - 42, w - 32, w - 22] { r.draw_circle(x, TAB_H + 22, 2, 0xffe8eaed); }
-    if loading { r.rect(0, CHROME_H - 2, (w as f32 * 0.35) as i32, 2, 0xff8ab4f8); }
-    if menu_open {
+    // Bookmark star inside omnibox
+    let star_x = ox + ow - 34;
+    let star_y = oy + 8;
+    let bookmarked = v.bookmarks.iter().any(|b| b == v.address);
+    if inside(hov, star_x - 4, star_y - 4, 24, 24) {
+        r.fill_circle_aa(star_x + 8, star_y + 8, 12.0, C_BORDER);
+    }
+    r.icon_star(star_x, star_y, if bookmarked { C_ACCENT } else { C_MUTED }, bookmarked);
+    // Profile and menu
+    let profile_cx = w - 56;
+    let profile_y = nav_y;
+    if inside(hov, profile_cx - 15, nav_y, 30, 30) {
+        r.fill_circle_aa(profile_cx, nav_y + 15, 15.0, C_BORDER);
+    }
+    r.fill_circle_aa(profile_cx, nav_y + 15, 13.0, 0xff5b6b8a);
+    r.text(profile_cx - 4, nav_y + 10, "F", 0xffffffff, 13.0, true);
+    let menu_x = w - 30;
+    if inside(hov, menu_x - 15, nav_y, 30, 30) {
+        r.fill_circle_aa(menu_x, nav_y + 15, 15.0, C_BORDER);
+    }
+    r.icon_menu_dots(menu_x - 8, nav_y + 7, C_TEXT);
+
+    // Loading progress
+    if v.loading {
+        r.rect(0, CHROME_H - 2, (w as f32 * 0.35) as i32, 2, C_ACCENT);
+    }
+
+    if v.menu_open {
         let mw = 196;
         let mx = w - mw - 8;
         let my = CHROME_H;
         let mh = 5 * 30 + 8;
-        r.rect(mx, my, mw, mh, 0xff292a2d);
-        r.border(mx, my, mw, mh, 0xff5f6368, 1);
+        r.fill_rounded_rect(mx, my, mw, mh, 8.0, C_ACTIVE);
+        r.stroke_rounded_rect(mx, my, mw, mh, 8.0, 1.0, C_BORDER);
         let items = ["New tab", "Home", "Reload", "View source", "About Ferrum"];
         for (i, item) in items.iter().enumerate() {
             let iy = my + 4 + i as i32 * 30;
-            r.rect(mx + 2, iy, mw - 4, 28, 0xff292a2d);
-            r.text(mx + 12, iy + 8, item, 0xffe8eaed, 12.0, false);
+            if inside(hov, mx + 2, iy, mw - 4, 28) {
+                r.fill_rounded_rect(mx + 2, iy, mw - 4, 28, 4.0, C_HOVER);
+            }
+            r.text(mx + 12, iy + 8, item, C_TEXT, 12.0, false);
         }
     }
-    if editing && !suggestions.is_empty() {
+    if v.editing && !v.suggestions.is_empty() {
         let sy = CHROME_H;
-        let sh = (suggestions.len() * 26).min(200) as i32;
-        r.rect(field_x, sy, field_w, sh, 0xff292a2d);
-        r.border(field_x, sy, field_w, sh, 0xff5f6368, 1);
-        for (i, item) in suggestions.iter().take(sh as usize / 26).enumerate() {
-            r.rect(field_x + 2, sy + i as i32 * 26 + 2, field_w - 4, 24, if i == 0 { 0xff3c4043 } else { 0xff292a2d });
-            r.text(field_x + 12, sy + i as i32 * 26 + 7, item, 0xffe8eaed, 12.0, false);
+        let sh = (v.suggestions.len() * 26).min(200) as i32;
+        r.fill_rounded_rect(ox, sy, ow, sh, 8.0, C_ACTIVE);
+        r.stroke_rounded_rect(ox, sy, ow, sh, 8.0, 1.0, C_BORDER);
+        for (i, item) in v.suggestions.iter().take(sh as usize / 26).enumerate() {
+            let iy = sy + i as i32 * 26 + 2;
+            if inside(hov, ox + 2, iy, ow - 4, 24) {
+                r.fill_rounded_rect(ox + 2, iy, ow - 4, 24, 4.0, C_HOVER);
+            }
+            r.text(ox + 12, iy + 6, item, C_TEXT, 12.0, false);
         }
+    }
+    if let Some((ax, ay, cx, cy)) = v.autoscroll {
+        r.fill_circle_aa(ax as i32, ay as i32, 14.0, 0xcc3c4043);
+        r.stroke_rounded_rect(ax as i32 - 14, ay as i32 - 14, 28, 28, 14.0, 1.0, C_ACCENT);
+        r.line(ax as i32, ay as i32, cx as i32, cy as i32, C_ACCENT);
+        r.icon_plus(ax as i32 - 8, ay as i32 - 8, C_TEXT);
     }
 }
 
-fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool, selected: bool, loading: bool, suggestions: &[String], menu_open: bool) -> Raster {
-    let bg = if page.url.scheme == "ferrum" { 0xff202124 } else { 0xfff5f5f5 };
-    let mut r = Raster::new(width, height, bg);
-    if browser { draw_chrome(&mut r, page, width, address, editing, selected, loading, suggestions, menu_open); }
-    let oy = if browser { CHROME_H } else { 0 };
+fn render_page(page: &Page, width: usize, height: usize, browser: bool, scroll_y: f32, chrome: Option<&ChromeView>) -> Raster {
+    let mut r = Raster::new(width, height, if page.url.scheme == "ferrum" { C_ACTIVE } else { 0xfff5f5f5 });
+    paint_into(page, &mut r, browser, scroll_y, chrome);
+    r
+}
+
+fn paint_into(page: &Page, r: &mut Raster, browser: bool, scroll_y: f32, chrome: Option<&ChromeView>) {
+    let width = r.width;
+    let height = r.height;
+    let base = if browser { CHROME_H as f32 } else { 0.0 } - scroll_y;
+    let oy = base as i32;
+    let visible = |y: f32, h: f32| -> bool { y + h >= 0.0 && y <= height as f32 };
+
+    if page.url.scheme == "ferrum" && page.title == "New Tab" {
+        let empty: Vec<String> = Vec::new();
+        let (top, search, marks) = match chrome {
+            Some(c) => (CHROME_H, c.home_search, c.bookmarks),
+            None => (0, None, empty.as_slice()),
+        };
+        draw_new_tab(r, top, search, marks);
+        if browser { if let Some(c) = chrome { draw_chrome(r, c); } }
+        return;
+    }
+
     for b in &page.layout.boxes {
-        draw_box(&mut r, page, b, oy);
+        let sy = b.y + base;
+        if !visible(sy, b.height) { continue; }
+        draw_box(r, page, b, oy);
     }
     for g in &page.layout.gradients {
-        r.draw_gradient(g.x as i32, g.y as i32 + oy, g.width.max(1.0) as i32, g.height.max(1.0) as i32, &g.stops, g.horizontal);
+        let sy = g.y + base;
+        if !visible(sy, g.height) { continue; }
+        r.draw_gradient(g.x as i32, sy as i32, g.width.max(1.0) as i32, g.height.max(1.0) as i32, &g.stops, g.horizontal);
     }
     for shape in &page.layout.svg_shapes {
         use ferrum_layout::SvgPrimitive as P;
         let ox = shape.x;
-        let oy2 = shape.y + oy as f32;
+        let sy = shape.y + base;
+        if !visible(sy, 1.0) { continue; }
         let sx = shape.scale_x;
-        let sy = shape.scale_y;
+        let sy_scale = shape.scale_y;
         match &shape.primitive {
             P::Rect { x, y, width, height, rx: _, ry: _, fill, stroke, stroke_width } => {
-                let px = ox + x * sx; let py = oy2 + y * sy;
-                let w = width * sx; let h = height * sy;
+                let px = ox + x * sx; let py = sy + y * sy_scale;
+                let w = width * sx; let h = height * sy_scale;
                 r.rect(px as i32, py as i32, w as i32, h as i32, *fill);
                 if *stroke_width > 0.0 { r.border(px as i32, py as i32, w as i32, h as i32, *stroke, stroke_width.ceil() as i32); }
             }
             P::Circle { cx, cy, r: radius, fill, stroke, stroke_width } => {
-                let px = (ox + cx * sx) as i32; let py = (oy2 + cy * sy) as i32; let rad = (radius * sx) as i32;
+                let px = (ox + cx * sx) as i32; let py = (sy + cy * sy_scale) as i32; let rad = (radius * sx) as i32;
                 r.draw_circle(px, py, rad, *fill);
                 if *stroke_width > 0.0 { r.draw_circle(px, py, rad, *stroke); }
             }
-            P::Ellipse { cx, cy, rx, ry, fill, .. } => r.draw_ellipse((ox + cx * sx) as i32, (oy2 + cy * sy) as i32, (rx * sx) as i32, (ry * sy) as i32, *fill),
-            P::Line { x1, y1, x2, y2, stroke, stroke_width } => r.draw_line((ox + x1 * sx) as i32, (oy2 + y1 * sy) as i32, (ox + x2 * sx) as i32, (oy2 + y2 * sy) as i32, *stroke, stroke_width.max(1.0) as i32),
+            P::Ellipse { cx, cy, rx, ry, fill, .. } => r.draw_ellipse((ox + cx * sx) as i32, (sy + cy * sy_scale) as i32, (rx * sx) as i32, (ry * sy_scale) as i32, *fill),
+            P::Line { x1, y1, x2, y2, stroke, stroke_width } => r.draw_line((ox + x1 * sx) as i32, (sy + y1 * sy_scale) as i32, (ox + x2 * sx) as i32, (sy + y2 * sy_scale) as i32, *stroke, stroke_width.max(1.0) as i32),
             P::Polyline { points, stroke, .. } | P::Polygon { points, stroke, .. } => {
-                let pts: Vec<(f32, f32)> = points.iter().map(|(x, y)| (ox + x * sx, oy2 + y * sy)).collect();
+                let pts: Vec<(f32, f32)> = points.iter().map(|(x, y)| (ox + x * sx, sy + y * sy_scale)).collect();
                 r.draw_polygon(&pts, *stroke);
             }
             P::Path { d, fill, .. } => {
                 let mut pts = Vec::new();
                 for tok in d.split_whitespace() {
-                    if let Ok(v) = tok.parse::<f32>() { pts.push((ox + v * sx, oy2)); }
+                    if let Ok(v) = tok.parse::<f32>() { pts.push((ox + v * sx, sy)); }
                 }
                 if !pts.is_empty() { r.draw_polygon(&pts, *fill); }
             }
         }
     }
     for img in &page.layout.svg_images {
+        let sy = img.y + base;
+        if !visible(sy, img.height) { continue; }
         if let Some(data) = page.svg_images.get(&img.node) {
-            r.image_smooth(img.x as i32, img.y as i32 + oy, data, img.width.max(1.0) as usize, img.height.max(1.0) as usize);
+            r.image_smooth(img.x as i32, sy as i32, data, img.width.max(1.0) as usize, img.height.max(1.0) as usize);
         }
     }
     for wm in &page.layout.writing_modes {
         if wm.mode.starts_with("vertical") {
+            let sy = wm.y + base;
+            if !visible(sy, 20.0) { continue; }
             let text = page.dom.text_content(wm.node);
             if !text.trim().is_empty() {
-                r.text_vertical(wm.x as i32, wm.y as i32 + oy, &text, 0xff111111, 14.0, false, false);
+                r.text_vertical(wm.x as i32, sy as i32, &text, C_TEXT, 14.0, false, false);
             }
         }
     }
     for (idx, bg) in page.layout.background_images.iter().enumerate() {
+        let sy = bg.y + base;
+        if !visible(sy, bg.height) { continue; }
         if let Some(img) = page.bg_images.get(&idx) {
             let w = bg.width.max(1.0) as usize;
             let h = bg.height.max(1.0) as usize;
-            r.image_smooth(bg.x as i32, bg.y as i32 + oy, img, w, h);
+            r.image_smooth(bg.x as i32, sy as i32, img, w, h);
         }
     }
     for run in &page.layout.runs {
         if page.layout.writing_modes.iter().any(|w| w.node == run.node) { continue; }
+        let sy = run.y + base;
+        if !visible(sy, run.height.max(run.style.font_size)) { continue; }
         let color = run.style.color;
         let alpha = (color >> 24) & 0xff;
         let c = if alpha == 0 { 0xff000000 } else { color };
-        let y = (run.y as i32) + oy;
-        r.text(run.x as i32, y, &run.text, c, run.style.font_size, run.style.font_weight >= 600);
+        r.text(run.x as i32, sy as i32, &run.text, c, run.style.font_size, run.style.font_weight >= 600);
         if run.style.text_decoration == "underline" {
-            let w = r.text_width(&run.text, run.style.font_size);
-            r.line(run.x as i32, y + run.style.font_size as i32, run.x as i32 + w, y + run.style.font_size as i32, c);
+            let tw = r.text_width(&run.text, run.style.font_size);
+            r.line(run.x as i32, sy as i32 + run.style.font_size as i32, run.x as i32 + tw as i32, sy as i32 + run.style.font_size as i32, c);
         }
     }
-    r
+    // Chrome is painted last so scrolled content never overlaps the toolbar.
+    if browser {
+        if let Some(chrome) = chrome { draw_chrome(r, chrome); }
+    }
+}
+
+fn content_height(page: &Page) -> f32 {
+    page.layout.boxes.iter()
+        .map(|b| b.y + b.height)
+        .fold(0.0f32, f32::max)
 }
 
 fn draw_box(r: &mut Raster, page: &Page, b: &LayoutBox, oy: i32) {
@@ -555,7 +820,7 @@ fn main() {
     let mut client = Client::new();
     if opts.insecure { client = client.insecure(); }
 
-    match load_page(&mut client, &opts.url, (opts.width - 16) as f32, None) {
+    match load_page(&mut client, &opts.url, (opts.width - 16) as f32, None, 0) {
         Ok(mut page) => {
             if opts.dump_dom { println!("{}", page.dom.serialize(page.dom.root)); }
             if opts.dump_text {
@@ -565,7 +830,14 @@ fn main() {
                 println!();
             }
             if opts.headless || opts.screenshot.is_some() {
-                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false, false, false, &[], false);
+                let chrome_view = ChromeView {
+                    address: &opts.url,
+                    editing: false, selected: false, loading: false,
+                    suggestions: &[], menu_open: false,
+                    tabs: vec![TabInfo { title: page.title.clone(), hist_idx: 0, history_len: 1 }],
+                    active: 0, bookmarks: &[], home_search: None, hover: (-1.0, -1.0), autoscroll: None,
+                };
+                let raster = render_page(&page, opts.width, opts.height, !opts.headless, 0.0, Some(&chrome_view));
                 ferrum_render::release_transient_fonts();
                 if let Some(path) = &opts.screenshot {
                     if let Err(e) = raster.save_png(path) { eprintln!("screenshot error: {e}"); }
@@ -580,92 +852,254 @@ fn main() {
                 if !opts.screenshot.is_some() { let _ = std::io::stdout().flush(); }
                 return;
             }
-            run_gui(&mut client, &mut page, &opts);
+            let tab = Tab {
+                page, history: vec![opts.url.clone()], hist_idx: 0,
+                scroll_y: 0.0, address: opts.url.clone(),
+            };
+            run_gui(&mut client, &opts, tab);
         }
         Err(e) => {
             eprintln!("load failed: {e}");
             if opts.headless || opts.screenshot.is_some() { std::process::exit(1); }
             let html = format!("<html><head><title>Error</title><style>body{{font-size:16px}}</style></head><body><h1>Could not load page</h1><p>{e}</p></body></html>");
-            let mut page = builtin_page(&html, "ferrum://error", (opts.width - 16) as f32);
-            run_gui(&mut client, &mut page, &opts);
+            let page = builtin_page(&html, "ferrum://error", (opts.width - 16) as f32);
+            let tab = Tab {
+                page, history: vec!["ferrum://error".into()], hist_idx: 0,
+                scroll_y: 0.0, address: "ferrum://error".into(),
+            };
+            run_gui(&mut client, &opts, tab);
         }
     }
 }
 
-fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
+fn run_gui(client: &mut Client, opts: &Options, initial: Tab) {
+    use std::collections::HashSet;
     use winit::application::ApplicationHandler;
     use winit::dpi::PhysicalSize;
-    use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+    use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
     use winit::keyboard::ModifiersState;
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
     use winit::keyboard::{Key, NamedKey};
-    use winit::window::{Window, WindowId};
+    use winit::window::{CursorIcon, Window, WindowId};
+
+    fn pct(s: &str) -> String {
+        let mut out = String::new();
+        for &b in s.as_bytes() {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+        out
+    }
 
     struct App<'a> {
         client: &'a mut Client,
-        page: &'a mut Page,
         opts: &'a Options,
         window: Option<std::sync::Arc<Window>>,
         surface: Option<softbuffer::Surface<std::sync::Arc<Window>, std::sync::Arc<Window>>>,
         context: Option<softbuffer::Context<std::sync::Arc<Window>>>,
-        address: String,
+        tabs: Vec<Tab>,
+        active: usize,
         editing: bool,
         selection: bool,
         dirty: bool,
         cursor: (f32, f32),
+        cursor_icon: CursorIcon,
         mods: ModifiersState,
         focused_input: Option<usize>,
         anim_clock: std::time::Instant,
-        image_tx: std::sync::mpsc::Sender<(usize, Image)>,
-        image_rx: std::sync::mpsc::Receiver<(usize, Image)>,
+        image_tx: std::sync::mpsc::Sender<(usize, usize, Image)>,
+        image_rx: std::sync::mpsc::Receiver<(usize, usize, Image)>,
         image_until: std::time::Instant,
-        history: Vec<String>,
-        hist_idx: usize,
-        tx: std::sync::mpsc::Sender<Result<Page, String>>,
-        rx: std::sync::mpsc::Receiver<Result<Page, String>>,
-        pending: bool,
+        tx: std::sync::mpsc::Sender<(usize, Result<Page, String>)>,
+        rx: std::sync::mpsc::Receiver<(usize, Result<Page, String>)>,
+        pending_tabs: HashSet<usize>,
         menu_open: bool,
+        bookmarks: Vec<String>,
+        raster: Option<Raster>,
+        autoscroll: Option<(f32, f32, f32, f32)>,
+        middle_held: bool,
     }
     impl<'a> App<'a> {
-        fn suggestions(&self) -> Vec<String> {
-            if !self.editing || self.address.is_empty() { return Vec::new(); }
-            let q = self.address.to_ascii_lowercase();
-            self.history.iter().filter(|u| u.to_ascii_lowercase().contains(&q)).take(5).cloned().collect()
+        fn tab(&self) -> &Tab { &self.tabs[self.active] }
+        fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
+        fn viewport_width(&self) -> f32 { (self.opts.width.saturating_sub(16)) as f32 }
+
+        fn home_tab(&self) -> Tab {
+            let page = builtin_page(&home_html(&self.bookmarks), "ferrum://home", self.viewport_width());
+            make_tab(page, "ferrum://home")
         }
+
+        fn suggestions(&self) -> Vec<String> {
+            let mut out = Vec::new();
+            if self.editing && !self.address().is_empty() {
+                let q = self.address().to_ascii_lowercase();
+                out.extend(self.tab().history.iter()
+                    .filter(|u| u.to_ascii_lowercase().contains(&q))
+                    .take(4).cloned());
+            }
+            out.extend(self.bookmarks.iter().take(2).cloned());
+            out.truncate(6);
+            out
+        }
+
+        fn address(&self) -> &str { &self.tab().address }
+
+        fn home_search_value(&self) -> Option<&str> {
+            if self.tab().page.title != "New Tab" { return None; }
+            let id = self.tab().page.dom.by_id("ntp-search")?;
+            self.tab().page.dom.attr(id, "value").filter(|s| !s.is_empty())
+        }
+
         fn submit_address(&mut self) {
-            let mut target = self.address.trim().to_string();
+            let address = self.address().to_string();
+            if let Some(id) = self.tab().page.dom.by_id("ntp-search") {
+                if self.focused_input == Some(id) {
+                    let q = self.tab().page.dom.attr(id, "value").unwrap_or("").trim().to_string();
+                    self.focused_input = None;
+                    if !q.is_empty() {
+                        let target = if q.contains("://") || (q.contains('.') && !q.contains(' ')) {
+                            if q.starts_with("http") { q } else { format!("https://{q}") }
+                        } else {
+                            format!("https://lite.duckduckgo.com/lite/?q={}", pct(&q))
+                        };
+                        self.navigate(target, true);
+                    }
+                    return;
+                }
+            }
+            let mut target = address.trim().to_string();
             if !target.is_empty() && !target.contains("://") { target = format!("http://{target}"); }
             self.selection = false;
             self.navigate(target, true);
         }
-        fn navigate(&mut self, target: String, push: bool) {
+
+        fn navigate_in(&mut self, idx: usize, target: String, push: bool) {
+            if idx >= self.tabs.len() { return; }
             if push {
-                self.history.truncate(self.hist_idx + 1);
-                self.history.push(target.clone());
-                self.hist_idx = self.history.len() - 1;
+                let tab = &mut self.tabs[idx];
+                tab.history.truncate(tab.hist_idx + 1);
+                tab.history.push(target.clone());
+                tab.hist_idx = tab.history.len() - 1;
             }
-            self.address = target.clone();
-            self.selection = false;
-            self.focused_input = None;
-            self.editing = true;
-            self.pending = true;
+            let tab = &mut self.tabs[idx];
+            tab.address = target.clone();
+            tab.scroll_y = 0.0;
+            if idx == self.active {
+                self.editing = false;
+                self.selection = false;
+                self.focused_input = None;
+            }
+            self.pending_tabs.insert(idx);
             self.image_until = std::time::Instant::now() + std::time::Duration::from_secs(6);
             self.dirty = true;
             let mut client = self.client.clone();
-            let width = (self.opts.width - 16) as f32;
+            let width = self.viewport_width();
             let tx = self.tx.clone();
             let image_tx = self.image_tx.clone();
             std::thread::spawn(move || {
-                let result = load_page(&mut client, &target, width, Some(image_tx));
-                let _ = tx.send(result);
+                let result = load_page(&mut client, &target, width, Some(image_tx), idx);
+                let _ = tx.send((idx, result));
             });
+        }
+
+        fn navigate(&mut self, target: String, push: bool) {
+            let idx = self.active;
+            self.navigate_in(idx, target, push);
+        }
+
+        fn add_tab(&mut self) {
+            let tab = self.home_tab();
+            self.tabs.insert(self.active + 1, tab);
+            self.active += 1;
+            self.focused_input = None;
+            self.editing = false;
+            self.selection = false;
+            self.dirty = true;
+        }
+
+        fn close_tab(&mut self, idx: usize) {
+            if self.tabs.len() <= 1 {
+                self.tabs[0] = self.home_tab();
+            } else {
+                self.pending_tabs.remove(&idx);
+                self.tabs.remove(idx);
+                if self.active >= self.tabs.len() { self.active = self.tabs.len() - 1; }
+                else if self.active > idx { self.active -= 1; }
+            }
+            self.focused_input = None;
+            self.dirty = true;
+        }
+
+        fn scroll_by(&mut self, dy: f32) {
+            let h = self.window.as_ref().map(|w| w.inner_size().height as f32).unwrap_or(self.opts.height as f32);
+            let max = (content_height(&self.tab().page) - h + CHROME_H as f32).max(0.0);
+            let tab = self.tab_mut();
+            tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max);
+            self.dirty = true;
+        }
+
+        fn toggle_bookmark(&mut self) {
+            let url = self.address().to_string();
+            if let Some(pos) = self.bookmarks.iter().position(|b| b == &url) {
+                self.bookmarks.remove(pos);
+            } else {
+                self.bookmarks.push(url);
+            }
+            self.dirty = true;
+        }
+
+        fn update_cursor_icon(&mut self) {
+            let (mx, my) = self.cursor;
+            let w = self.window.as_ref().map(|win| win.inner_size().width as f32).unwrap_or(self.opts.width as f32);
+            let h = self.window.as_ref().map(|win| win.inner_size().height as f32).unwrap_or(self.opts.height as f32);
+            let icon = if my < TAB_STRIP_H as f32 || my < CHROME_H as f32 {
+                if my >= TAB_STRIP_H as f32 && mx >= 116.0 && mx < w - 86.0 {
+                    CursorIcon::Text
+                } else { CursorIcon::Pointer }
+            } else if self.tab().page.title == "New Tab" {
+                let (sx, sy, sw, sh) = ntp_search_rect(w as usize, CHROME_H);
+                if mx >= sx as f32 && mx < (sx + sw) as f32 && my >= sy as f32 && my < (sy + sh) as f32 {
+                    CursorIcon::Text
+                } else {
+                    let dials = ntp_dial_data(&self.bookmarks);
+                    let mut pointer = false;
+                    for (_, (dx, dy)) in dials.iter().zip(ntp_dial_rects(w as usize, CHROME_H, dials.len())) {
+                        let cx = dx + 48;
+                        let cy = dy + 24;
+                        if ((mx - cx as f32).powi(2) + (my - cy as f32).powi(2)).sqrt() <= 24.0 { pointer = true; }
+                    }
+                    if pointer { CursorIcon::Pointer } else { CursorIcon::Default }
+                }
+            } else {
+                let py = my - CHROME_H as f32 + self.tab().scroll_y;
+                let mut icon = CursorIcon::Default;
+                for b in &self.tab().page.layout.boxes {
+                    if let Some(id) = b.node {
+                        if matches!(self.tab().page.dom.tag(id), Some("input" | "textarea"))
+                            && mx >= b.x && mx <= b.x + b.width && py >= b.y && py <= b.y + b.height
+                        { icon = CursorIcon::Text; break; }
+                    }
+                }
+                if icon == CursorIcon::Default && link_at(&self.tab().page, mx, py).is_some() {
+                    icon = CursorIcon::Pointer;
+                }
+                icon
+            };
+            let _ = h;
+            if self.cursor_icon != icon {
+                if let Some(win) = &self.window { win.set_cursor_icon(icon); }
+                self.cursor_icon = icon;
+            }
         }
     }
     impl<'a> ApplicationHandler for App<'a> {
         fn resumed(&mut self, el: &ActiveEventLoop) {
             if self.window.is_some() { return; }
             let win = std::sync::Arc::new(el.create_window(Window::default_attributes()
-                .with_title(format!("Ferrum — {}", self.page.title))
+                .with_title(format!("Ferrum — {}", self.tab().page.title))
                 .with_inner_size(PhysicalSize::new(self.opts.width as u32, self.opts.height as u32))).unwrap());
             let context = softbuffer::Context::new(win.clone()).unwrap();
             let surface = softbuffer::Surface::new(&context, win.clone()).unwrap();
@@ -680,122 +1114,71 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
             match event {
                 WindowEvent::CloseRequested => std::process::exit(0),
                 WindowEvent::Resized(size) => {
-                    if let Some(s) = &mut self.surface { let _ = s.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap()); }
+                    if let Some(s) = &mut self.surface {
+                        let _ = s.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(),
+                                         std::num::NonZeroU32::new(size.height.max(1)).unwrap());
+                    }
+                    let width = (size.width.saturating_sub(16)) as f32;
+                    for tab in &mut self.tabs {
+                        tab.page.layout = layout(&tab.page.dom, &tab.page.sheets, width);
+                    }
+                    self.raster = None;
                     self.dirty = true;
                 }
                 WindowEvent::ModifiersChanged(m) => { self.mods = m.state(); }
-                WindowEvent::KeyboardInput { event: KeyEvent { state: ElementState::Pressed, logical_key, text, .. }, .. } => {
-                    if self.mods.contains(ModifiersState::CONTROL) {
-                        match &logical_key {
-                            Key::Character(c) if c.eq_ignore_ascii_case("l") => {
-                                self.editing = true; self.selection = true; self.dirty = true;
-                                if let Some(win) = &self.window { win.focus_window(); }
-                                return;
-                            }
-                            Key::Character(c) if c.eq_ignore_ascii_case("r") => {
-                                let target = self.address.clone();
-                                self.navigate(target, false);
-                                return;
-                            }
-                            Key::Character(c) if c.eq_ignore_ascii_case("a") && self.focused_input.is_none() => {
-                                self.editing = true;
-                                self.selection = true;
-                                self.dirty = true;
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if self.mods.contains(ModifiersState::ALT) {
-                        match logical_key {
-                            Key::Named(NamedKey::ArrowLeft) => {
-                                if self.hist_idx > 0 { self.hist_idx -= 1; let t = self.history[self.hist_idx].clone(); self.navigate(t, false); }
-                                return;
-                            }
-                            Key::Named(NamedKey::ArrowRight) => {
-                                if self.hist_idx + 1 < self.history.len() { self.hist_idx += 1; let t = self.history[self.hist_idx].clone(); self.navigate(t, false); }
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if matches!(logical_key, Key::Named(NamedKey::Escape)) && self.menu_open {
-                        self.menu_open = false;
-                        self.dirty = true;
-                        return;
-                    }
-                    let mut consumed = false;
-                    if self.editing {
-                        if let Some(t) = text {
-                            // Some X11 backends deliver Enter as text "\r".
-                            if t.contains('\r') || t.contains('\n') {
-                                if self.focused_input.is_none() { self.submit_address(); }
-                                consumed = true;
-                            } else if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
-                                if let Some(id) = self.focused_input {
-                                    let v = self.page.dom.attr(id, "value").unwrap_or("").to_string();
-                                    self.page.dom.set_attr(id, "value", &format!("{v}{t}"));
-                                } else {
-                                    if self.selection { self.address.clear(); self.selection = false; }
-                                    self.address.push_str(&t);
-                                }
-                                self.dirty = true;
-                                consumed = true;
-                            }
-                        }
-                    }
-                    if consumed { return; }
-                    match logical_key {
-                        Key::Named(NamedKey::Enter) => {
-                            self.submit_address();
-                        }
-                        Key::Character(ref c) if c == "\r" || c == "\n" => {
-                            self.submit_address();
-                        }
-                        Key::Named(NamedKey::Escape) => {
-                            self.editing = true;
-                            self.address = self.page.url.to_string();
-                            self.selection = false;
-                            self.dirty = true;
-                        }
-                        Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => {
-                            if let Some(id) = self.focused_input {
-                                let mut v = self.page.dom.attr(id, "value").unwrap_or("").to_string();
-                                v.pop();
-                                self.page.dom.set_attr(id, "value", &v);
-                            } else if self.editing {
-                                if self.selection { self.address.clear(); self.selection = false; }
-                                else { self.address.pop(); }
-                            }
-                            self.dirty = true;
-                        }
-                        Key::Character(c) => {
-                            if !c.chars().any(|ch| ch.is_control()) {
-                                if let Some(id) = self.focused_input {
-                                    let v = self.page.dom.attr(id, "value").unwrap_or("").to_string();
-                                    self.page.dom.set_attr(id, "value", &format!("{v}{c}"));
-                                } else if self.editing {
-                                    if self.selection { self.address.clear(); self.selection = false; }
-                                    self.address.push_str(&c);
-                                }
-                                self.dirty = true;
-                            }
-                        }
-                        _ => {}
-                    }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y * 100.0,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                    };
+                    self.scroll_by(dy);
                 }
-                WindowEvent::CursorMoved { position, .. } => { self.cursor = (position.x as f32, position.y as f32); }
-                WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.cursor = (position.x as f32, position.y as f32);
+                    if self.middle_held {
+                        if let Some((ax, ay, _, _)) = self.autoscroll {
+                            let dy = (position.y as f32 - ay) * 1.4;
+                            self.autoscroll = Some((ax, ay, position.x as f32, position.y as f32));
+                            self.scroll_by(dy);
+                        }
+                    }
+                    self.update_cursor_icon();
+                    self.dirty = true;
+                }
+                WindowEvent::CursorLeft { .. } => { self.cursor = (-1.0, -1.0); self.dirty = true; }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let pressed = state == ElementState::Pressed;
                     let (mx, my) = self.cursor;
                     let win_w = self.window.as_ref().map(|w| w.inner_size().width as f32).unwrap_or(self.opts.width as f32);
+                    if button == MouseButton::Middle {
+                        if pressed {
+                            self.middle_held = true;
+                            let py = my - CHROME_H as f32 + self.tab().scroll_y;
+                            if let Some(href) = link_at(&self.tab().page, mx, py) {
+                                let target = self.tab().page.url.join(&href).map(|u| u.to_string()).unwrap_or(href);
+                                let idx = self.tabs.len();
+                                let home = self.home_tab();
+                                self.tabs.push(home);
+                                self.navigate_in(idx, target, true);
+                            } else {
+                                self.autoscroll = Some((mx, my, mx, my));
+                            }
+                        } else {
+                            self.middle_held = false;
+                            self.autoscroll = None;
+                            self.dirty = true;
+                        }
+                        return;
+                    }
+                    if !pressed { return; }
                     if self.menu_open {
                         let mx0 = win_w - 204.0;
                         if mx >= mx0 && mx < win_w && my >= CHROME_H as f32 && my < CHROME_H as f32 + 158.0 {
                             let idx = ((my - CHROME_H as f32 - 4.0) / 30.0) as usize;
                             let t = match idx {
                                 0 | 1 => Some("ferrum://home".to_string()),
-                                2 => Some(self.address.clone()),
-                                3 => Some(format!("view-source:{}", self.page.url)),
+                                2 => Some(self.address().to_string()),
+                                3 => Some(format!("view-source:{}", self.tab().page.url)),
                                 4 => Some("ferrum://home".to_string()),
                                 _ => None,
                             };
@@ -806,64 +1189,250 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                         self.menu_open = false;
                         self.dirty = true;
                     }
-                    if my < TAB_H as f32 {
-                        if (mx > 224.0 && mx < 245.0) || (mx > 246.0 && mx < 274.0) {
-                            self.navigate("ferrum://home".into(), true);
+                    if my < TAB_STRIP_H as f32 {
+                        let count = self.tabs.len();
+                        let tw = ((win_w as i32 - 96) / count as i32).clamp(120, 220);
+                        for i in 0..count {
+                            let x = 8 + i as i32 * (tw + 2);
+                            let close_x = x + tw - 20;
+                            if mx >= close_x as f32 && mx < (close_x + 16) as f32 {
+                                self.close_tab(i);
+                                return;
+                            }
+                            if mx >= x as f32 && mx < (x + tw) as f32 {
+                                self.active = i;
+                                self.focused_input = None;
+                                self.editing = false;
+                                self.selection = false;
+                                self.dirty = true;
+                                return;
+                            }
                         }
-                    } else if my < CHROME_H as f32 {
+                        let plus_x = 8 + count as i32 * (tw + 2);
+                        if mx >= plus_x as f32 && mx < (plus_x + 28) as f32 {
+                            self.add_tab();
+                        }
+                        return;
+                    }
+                    if my < CHROME_H as f32 {
                         self.focused_input = None;
-                        if mx > win_w - 24.0 {
+                        let nav_y = TAB_STRIP_H + 7;
+                        if my >= nav_y as f32 && my < (nav_y + 30) as f32 {
+                            if mx >= 7.0 && mx < 37.0 {
+                                if self.tab().hist_idx > 0 {
+                                    let idx = self.active;
+                                    self.tabs[idx].hist_idx -= 1;
+                                    let t = self.tabs[idx].history[self.tabs[idx].hist_idx].clone();
+                                    self.navigate_in(idx, t, false);
+                                }
+                                return;
+                            }
+                            if mx >= 43.0 && mx < 73.0 {
+                                let idx = self.active;
+                                if self.tabs[idx].hist_idx + 1 < self.tabs[idx].history.len() {
+                                    self.tabs[idx].hist_idx += 1;
+                                    let t = self.tabs[idx].history[self.tabs[idx].hist_idx].clone();
+                                    self.navigate_in(idx, t, false);
+                                }
+                                return;
+                            }
+                            if mx >= 79.0 && mx < 109.0 {
+                                let t = self.address().to_string();
+                                self.navigate(t, false);
+                                return;
+                            }
+                        }
+                        let ox = 116.0;
+                        let ow = win_w - 86.0 - ox;
+                        if my >= (TAB_STRIP_H + 6) as f32 && my < (TAB_STRIP_H + 38) as f32 {
+                            if mx >= ox + ow - 40.0 && mx < ox + ow - 8.0 {
+                                self.toggle_bookmark();
+                                return;
+                            }
+                            if mx >= ox && mx < ox + ow {
+                                if let Some(win) = &self.window { win.focus_window(); }
+                                self.editing = true;
+                                self.selection = false;
+                                self.dirty = true;
+                                return;
+                            }
+                        }
+                        if mx >= win_w - 74.0 && mx < win_w - 40.0 {
+                            self.toggle_bookmark();
+                            return;
+                        }
+                        if mx >= win_w - 45.0 {
                             self.menu_open = !self.menu_open;
                             self.dirty = true;
                             return;
                         }
-                        if mx > win_w - 140.0 && mx < win_w - 98.0 {
+                        return;
+                    }
+                    if self.editing && my < CHROME_H as f32 + 200.0 {
+                        let ox = 116.0;
+                        let ow = win_w - 86.0 - ox;
+                        if mx >= ox && mx < ox + ow {
+                            let items = self.suggestions();
+                            let idx = ((my - CHROME_H as f32) / 26.0) as usize;
+                            if let Some(target) = items.get(idx) { self.navigate(target.clone(), true); }
+                            return;
+                        }
+                    }
+                    if self.tab().page.title == "New Tab" {
+                        let (sx, sy, sw, sh) = ntp_search_rect(win_w as usize, CHROME_H);
+                        if mx >= sx as f32 && mx < (sx + sw) as f32
+                            && my >= sy as f32 && my < (sy + sh) as f32 {
+                            if let Some(id) = self.tab().page.dom.by_id("ntp-search") {
+                                self.focused_input = Some(id);
+                                self.editing = true;
+                                self.selection = false;
+                                self.dirty = true;
+                            }
+                            return;
+                        }
+                        let dials = ntp_dial_data(&self.bookmarks);
+                        for ((url, _), (dx, dy)) in dials.iter().zip(ntp_dial_rects(win_w as usize, CHROME_H, dials.len())) {
+                            let cx = dx + 48;
+                            let cy = dy + 24;
+                            if ((mx - cx as f32).powi(2) + (my - cy as f32).powi(2)).sqrt() <= 24.0 {
+                                self.navigate(url.clone(), true);
+                                return;
+                            }
+                        }
+                        return;
+                    }
+                    let py = my - CHROME_H as f32 + self.tab().scroll_y;
+                    let mut clicked_input = None;
+                    for b in &self.tab().page.layout.boxes {
+                        if let Some(id) = b.node {
+                            if matches!(self.tab().page.dom.tag(id), Some("input" | "textarea"))
+                                && mx >= b.x && mx <= b.x + b.width && py >= b.y && py <= b.y + b.height
+                            { clicked_input = Some(id); }
+                        }
+                    }
+                    if let Some(id) = clicked_input {
+                        self.focused_input = Some(id);
+                        self.editing = self.tab().page.dom.by_id("ntp-search") == Some(id);
+                        self.selection = false;
+                        self.dirty = true;
+                        return;
+                    }
+                    if let Some(href) = link_at(&self.tab().page, mx, py) {
+                        let target = self.tab().page.url.join(&href).map(|u| u.to_string()).unwrap_or(href);
+                        self.focused_input = None;
+                        self.navigate(target, true);
+                    }
+                }
+                WindowEvent::KeyboardInput { event: KeyEvent { state: ElementState::Pressed, logical_key, text, .. }, .. } => {
+                    if self.mods.contains(ModifiersState::CONTROL) {
+                        match &logical_key {
+                            Key::Character(c) if c.eq_ignore_ascii_case("l") => {
+                                self.editing = true; self.selection = true; self.focused_input = None; self.dirty = true;
+                                if let Some(win) = &self.window { win.focus_window(); }
+                                return;
+                            }
+                            Key::Character(c) if c.eq_ignore_ascii_case("t") => { self.add_tab(); return; }
+                            Key::Character(c) if c.eq_ignore_ascii_case("w") => { let i = self.active; self.close_tab(i); return; }
+                            Key::Character(c) if c.eq_ignore_ascii_case("r") => {
+                                let t = self.address().to_string(); self.navigate(t, false); return;
+                            }
+                            Key::Character(c) if c.eq_ignore_ascii_case("a") && self.focused_input.is_none() => {
+                                self.editing = true; self.selection = true; self.dirty = true; return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if self.mods.contains(ModifiersState::ALT) {
+                        match logical_key {
+                            Key::Named(NamedKey::ArrowLeft) => {
+                                let idx = self.active;
+                                if self.tabs[idx].hist_idx > 0 {
+                                    self.tabs[idx].hist_idx -= 1;
+                                    let t = self.tabs[idx].history[self.tabs[idx].hist_idx].clone();
+                                    self.navigate_in(idx, t, false);
+                                }
+                                return;
+                            }
+                            Key::Named(NamedKey::ArrowRight) => {
+                                let idx = self.active;
+                                if self.tabs[idx].hist_idx + 1 < self.tabs[idx].history.len() {
+                                    self.tabs[idx].hist_idx += 1;
+                                    let t = self.tabs[idx].history[self.tabs[idx].hist_idx].clone();
+                                    self.navigate_in(idx, t, false);
+                                }
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if matches!(logical_key, Key::Named(NamedKey::Escape)) && self.menu_open {
+                        self.menu_open = false; self.dirty = true; return;
+                    }
+                    if let Some(t) = text.as_ref() {
+                        if t.contains('\r') || t.contains('\n') {
                             self.submit_address();
-                        } else if mx < 38.0 {
-                            if self.hist_idx > 0 {
-                                self.hist_idx -= 1;
-                                let target = self.history[self.hist_idx].clone();
-                                self.navigate(target, false);
-                            }
-                        } else if mx < 74.0 {
-                            if self.hist_idx + 1 < self.history.len() {
-                                self.hist_idx += 1;
-                                let target = self.history[self.hist_idx].clone();
-                                self.navigate(target, false);
-                            }
-                        } else if mx < 110.0 {
-                            let target = self.address.clone();
-                            self.navigate(target, false);
-                        } else if mx > 110.0 && mx < win_w - 160.0 {
-                            if let Some(win) = &self.window { win.focus_window(); }
+                            return;
+                        }
+                    }
+                    match logical_key {
+                        Key::Named(NamedKey::Enter) => { self.submit_address(); return; }
+                        Key::Character(ref c) if c == "\r" || c == "\n" => { self.submit_address(); return; }
+                        Key::Named(NamedKey::Escape) => {
                             self.editing = true;
-                            self.selection = true;
-                            self.dirty = true;
-                        }
-                    } else if self.editing && my < CHROME_H as f32 + 200.0 && mx > 110.0 && mx < win_w - 160.0 {
-                        let items = self.suggestions();
-                        let idx = ((my - CHROME_H as f32) / 26.0) as usize;
-                        if let Some(target) = items.get(idx) { self.navigate(target.clone(), true); }
-                    } else {
-                        let px = mx;
-                        let py = my - CHROME_H as f32;
-                        let mut clicked_input = None;
-                        for b in &self.page.layout.boxes {
-                            if let Some(id) = b.node {
-                                if matches!(self.page.dom.tag(id), Some("input" | "textarea"))
-                                    && px >= b.x && px <= b.x + b.width && py >= b.y && py <= b.y + b.height
-                                { clicked_input = Some(id); }
-                            }
-                        }
-                        if let Some(id) = clicked_input {
-                            self.focused_input = Some(id);
-                            self.editing = false;
+                            self.tabs[self.active].address = self.tabs[self.active].page.url.to_string();
                             self.selection = false;
                             self.dirty = true;
-                        } else if let Some(href) = link_at(self.page, px, py) {
-                            let target = self.page.url.join(&href).map(|u| u.to_string()).unwrap_or(href);
-                            self.focused_input = None;
-                            self.navigate(target, true);
+                            return;
+                        }
+                        Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => {
+                            if let Some(id) = self.focused_input {
+                                let v = self.tabs[self.active].page.dom.attr(id, "value").unwrap_or("").to_string();
+                                let mut v = v; v.pop();
+                                self.tabs[self.active].page.dom.set_attr(id, "value", &v);
+                            } else if self.editing {
+                                if self.selection {
+                                    self.tabs[self.active].address.clear(); self.selection = false;
+                                } else { self.tabs[self.active].address.pop(); }
+                            }
+                            self.dirty = true;
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowDown) => { self.scroll_by(120.0); return; }
+                        Key::Named(NamedKey::ArrowUp) => { self.scroll_by(-120.0); return; }
+                        Key::Named(NamedKey::PageDown) => { self.scroll_by(420.0); return; }
+                        Key::Named(NamedKey::PageUp) => { self.scroll_by(-420.0); return; }
+                        Key::Named(NamedKey::Space) if !self.editing && self.focused_input.is_none() => {
+                            self.scroll_by(420.0); return;
+                        }
+                        _ => {}
+                    }
+                    if self.focused_input.is_some() || self.editing {
+                        if let Some(t) = text {
+                            if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
+                                if let Some(id) = self.focused_input {
+                                    let v = self.tabs[self.active].page.dom.attr(id, "value").unwrap_or("").to_string();
+                                    self.tabs[self.active].page.dom.set_attr(id, "value", &format!("{v}{t}"));
+                                } else {
+                                    if self.selection {
+                                        self.tabs[self.active].address.clear(); self.selection = false;
+                                    }
+                                    self.tabs[self.active].address.push_str(&t);
+                                }
+                                self.dirty = true;
+                            }
+                        } else if let Key::Character(c) = &logical_key {
+                            if !c.chars().any(|ch| ch.is_control()) {
+                                if let Some(id) = self.focused_input {
+                                    let v = self.tabs[self.active].page.dom.attr(id, "value").unwrap_or("").to_string();
+                                    self.tabs[self.active].page.dom.set_attr(id, "value", &format!("{v}{c}"));
+                                } else if self.editing {
+                                    if self.selection {
+                                        self.tabs[self.active].address.clear(); self.selection = false;
+                                    }
+                                    self.tabs[self.active].address.push_str(c);
+                                }
+                                self.dirty = true;
+                            }
                         }
                     }
                 }
@@ -871,17 +1440,19 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
             }
         }
         fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-            while let Ok((node, img)) = self.image_rx.try_recv() {
-                self.page.images.insert(node, img);
-                self.dirty = true;
+            while let Ok((idx, node, img)) = self.image_rx.try_recv() {
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.page.images.insert(node, img);
+                    self.dirty = true;
+                }
             }
             let now = std::time::Instant::now();
             let dt = now.duration_since(self.anim_clock).as_secs_f32();
             self.anim_clock = now;
-            let animating = !self.page.layout.animations.is_empty();
+            let animating = !self.tab().page.layout.animations.is_empty();
             if animating {
-                for (node, prop, value) in self.page.layout.advance_animations(dt) {
-                    for b in &mut self.page.layout.boxes {
+                for (node, prop, value) in self.tab_mut().page.layout.advance_animations(dt) {
+                    for b in &mut self.tab_mut().page.layout.boxes {
                         if b.node == Some(node) {
                             match prop.as_str() {
                                 "opacity" => if let Some(v) = value.as_number() { b.style.opacity = v; },
@@ -895,57 +1466,115 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 self.dirty = true;
             }
             let images_pending = std::time::Instant::now() < self.image_until;
-            el.set_control_flow(if self.pending || animating || images_pending { ControlFlow::Poll } else { ControlFlow::Wait });
-            if self.pending {
-                if let Ok(result) = self.rx.try_recv() {
-                    self.pending = false;
-                    match result {
-                        Ok(p) => {
-                            self.address = p.url.to_string();
-                            if let Some(win) = &self.window { win.set_title(&format!("Ferrum — {}", p.title)); }
-                            *self.page = p;
+            if !self.pending_tabs.is_empty() || animating || images_pending {
+                el.set_control_flow(ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(16)));
+            } else {
+                el.set_control_flow(ControlFlow::Wait);
+            }
+            while let Ok((idx, result)) = self.rx.try_recv() {
+                self.pending_tabs.remove(&idx);
+                match result {
+                    Ok(p) => {
+                        if let Some(tab) = self.tabs.get_mut(idx) {
+                            tab.address = p.url.to_string();
+                            tab.page = p;
                         }
-                        Err(e) => {
-                            let html = format!("<html><body><h1>Could not load page</h1><p>{e}</p></body></html>");
-                            *self.page = builtin_page(&html, "ferrum://error", (self.opts.width - 16) as f32);
+                        if idx == self.active {
+                            if let Some(win) = &self.window {
+                                win.set_title(&format!("Ferrum — {}", self.tab().page.title));
+                            }
+                            self.selection = false;
                         }
                     }
-                    self.selection = false;
-                    self.dirty = true;
+                    Err(e) => {
+                        let html = format!("<html><body><h1>Could not load page</h1><p>{e}</p></body></html>");
+                        let p = builtin_page(&html, "ferrum://error", self.viewport_width());
+                        if let Some(tab) = self.tabs.get_mut(idx) { tab.page = p; }
+                    }
                 }
+                self.dirty = true;
             }
             if !self.dirty { return; }
             self.dirty = false;
             let suggestions = self.suggestions();
-            if let (Some(win), Some(surface)) = (&self.window, &mut self.surface) {
+            let bookmarks = self.bookmarks.clone();
+            let win = self.window.clone();
+            let mut surface = self.surface.take();
+            let mut raster = self.raster.take();
+            let view = ChromeView {
+                address: &self.tabs[self.active].address,
+                editing: self.editing,
+                selected: self.selection,
+                loading: !self.pending_tabs.is_empty(),
+                suggestions: &suggestions,
+                menu_open: self.menu_open,
+                tabs: self.tabs.iter().map(|t| TabInfo {
+                    title: t.page.title.clone(), hist_idx: t.hist_idx,
+                    history_len: t.history.len(),
+                }).collect(),
+                active: self.active,
+                bookmarks: &bookmarks,
+                home_search: self.home_search_value(),
+                hover: self.cursor,
+                autoscroll: self.autoscroll,
+            };
+            let active_page = &self.tabs[self.active].page;
+            if let (Some(win), Some(surface)) = (win.as_ref(), surface.as_mut()) {
                 let size = win.inner_size();
-                let _ = surface.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap());
+                let _ = surface.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(),
+                                       std::num::NonZeroU32::new(size.height.max(1)).unwrap());
                 if let Ok(mut buf) = surface.buffer_mut() {
                     let bw = buf.width().get() as usize;
                     let bh = buf.height().get() as usize;
-                    let raster = render_page(self.page, bw, bh, &self.address, true, self.editing, self.selection, self.pending, &suggestions, self.menu_open);
+                    let bg = if active_page.url.scheme == "ferrum" { C_ACTIVE } else { 0xfff5f5f5 };
+                    let br = ((bg >> 16) & 0xff) as u8;
+                    let bgc = ((bg >> 8) & 0xff) as u8;
+                    let bbb = (bg & 0xff) as u8;
+                    let raster = raster.get_or_insert_with(|| Raster::new(bw, bh, bg));
+                    if raster.width != bw || raster.height != bh { *raster = Raster::new(bw, bh, bg); }
+                    for px in raster.pixels.chunks_exact_mut(4) {
+                        px[0] = br; px[1] = bgc; px[2] = bbb; px[3] = 255;
+                    }
+                    paint_into(active_page, raster, true, self.tabs[self.active].scroll_y, Some(&view));
                     for (dst, src) in buf.iter_mut().zip(raster.pixels.chunks_exact(4)) {
-                        *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16 | (src[1] as u32) << 8 | src[2] as u32;
+                        *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16
+                            | (src[1] as u32) << 8 | src[2] as u32;
                     }
                     let _ = buf.present();
                     ferrum_render::release_transient_fonts();
                 }
             }
+            self.surface = surface;
+            self.raster = raster;
         }
     }
 
-    // Native Wayland is preferred: lower latency and no XWayland round-trip.
-    // FERRUM_X11=1 is an escape hatch for compositors that do not focus new windows.
+    fn make_tab(page: Page, address: &str) -> Tab {
+        Tab {
+            history: vec![address.to_string()],
+            hist_idx: 0,
+            scroll_y: 0.0,
+            address: address.to_string(),
+            page,
+        }
+    }
+
     if std::env::var_os("FERRUM_X11").is_some() { unsafe { std::env::remove_var("WAYLAND_DISPLAY"); } }
     let event_loop = EventLoop::new().unwrap();
-    let address = page.url.to_string();
-    let history = vec![address.clone()];
     let (tx, rx) = std::sync::mpsc::channel();
     let (image_tx, image_rx) = std::sync::mpsc::channel();
     let mut app = App {
-        client, page, opts, window: None, surface: None, context: None,
-        address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0), mods: ModifiersState::empty(), focused_input: None, anim_clock: std::time::Instant::now(),
-        image_tx, image_rx, image_until: std::time::Instant::now(), history, hist_idx: 0, tx, rx, pending: false, menu_open: false,
+        client, opts,
+        window: None, surface: None, context: None,
+        tabs: vec![initial], active: 0,
+        editing: false, selection: false, dirty: true,
+        cursor: (0.0, 0.0), cursor_icon: CursorIcon::Default,
+        mods: ModifiersState::empty(), focused_input: None,
+        anim_clock: std::time::Instant::now(),
+        image_tx, image_rx, image_until: std::time::Instant::now(),
+        tx, rx, pending_tabs: std::collections::HashSet::new(),
+        menu_open: false, bookmarks: Vec::new(), raster: None,
+        autoscroll: None, middle_held: false,
     };
     event_loop.run_app(&mut app).unwrap();
 }

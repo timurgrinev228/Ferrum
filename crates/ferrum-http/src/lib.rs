@@ -813,7 +813,8 @@ impl Client {
     }
 
     fn request_once_inner(&mut self, req: &Request, retry_stale: bool, allow_h2: bool) -> Result<Response, HttpError> {
-        if allow_h2 && req.url.is_secure() && self.proxy.is_none() {
+        if allow_h2 && req.url.is_secure() && self.proxy.is_none()
+            && std::env::var_os("FERRUM_NO_H2").is_none() {
             // QUIC is opt-in; when enabled try it first, then ALPN h2, then h1.
             if self.quic {
                 if let Ok(response) = self.request_h3(req) {
@@ -824,7 +825,6 @@ impl Client {
             }
             if self.tls.alpn.iter().any(|p| p == "h2") {
                 if let Ok(response) = self.request_h2(req) {
-                    if std::env::var_os("FERRUM_HTTP_TRACE").is_some() { eprintln!("TRACE h2 used for {}", req.url.as_str()); }
                     self.store_cookies(&response);
                     self.note_response_meta(&response);
                     return Ok(response);

@@ -165,6 +165,13 @@ struct FontSet {
 
 impl FontSet {
     fn load() -> Self {
+        if std::env::var_os("FERRUM_FAST_METRICS").is_some() {
+            return Self {
+                regular: None, bold: None, fallback_paths: Vec::new(),
+                fallback_loaded: Vec::new(), fallback_tried: Vec::new(),
+                cjk_paths: Vec::new(), cjk_loaded: true, cjk_slot: None, generation: 0,
+            };
+        }
         let regular = load_font(&font_names(&[
             "DejaVuSans.ttf", "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf",
             "AdwaitaSans-Regular.ttf", "FreeSans.ttf", "Arial.ttf",

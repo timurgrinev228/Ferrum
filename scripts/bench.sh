@@ -8,6 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export CARGO_TARGET_DIR=/tmp/target-agent-L
+export FERRUM_FAST_METRICS=1
 BIN=${BENCH_BIN:-}
 if [[ -z "$BIN" ]]; then
   if [[ -x "$CARGO_TARGET_DIR/release/ferrum" ]]; then

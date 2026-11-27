@@ -271,6 +271,21 @@ pub struct FilterRequest {
 }
 
 #[derive(Clone, Debug)]
+pub struct ScrollRequest {
+    pub node: NodeId,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+    pub behavior: String,
+    pub margin_top: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SvgPaintRequest {
+    pub node: NodeId,
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct BlendRequest {
     pub node: NodeId,
     pub x: f32, pub y: f32, pub width: f32, pub height: f32,
@@ -293,6 +308,8 @@ pub struct Layout {
     pub clips: Vec<ClipRequest>,
     pub masks: Vec<MaskRequest>,
     pub blends: Vec<BlendRequest>,
+    pub scrolls: Vec<ScrollRequest>,
+    pub svg_paints: Vec<SvgPaintRequest>,
     pub animations: Vec<AnimationRequest>,
     pub animation_states: Vec<AnimationState>,
     pub scroll_snaps: Vec<ScrollSnapRequest>,
@@ -604,6 +621,7 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
         rules: sheet.rules.iter()
             .filter(|r| r.container.as_deref().map_or(true, |c|
                 container_matches(c, ACTIVE_CONTAINER_WIDTH.get())))
+            .filter(|r| r.supports.as_deref().map_or(true, ferrum_css::supports_ok))
             .filter(|r| {
                 if advanced_selector(&r.selector) { selector_matches(dom, node, &r.selector) }
                 else { dom.matches(node, &r.selector) }
@@ -612,10 +630,11 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
                 selector: if advanced_selector(&r.selector) { tag_selector.clone() } else { r.selector.clone() },
                 declarations: r.declarations.clone(),
                 origin: r.origin, order: r.order, media: r.media.clone(),
-                container: r.container.clone(),
+                container: r.container.clone(), supports: r.supports.clone(), layer: r.layer.clone(),
             })
             .collect(),
         keyframes: sheet.keyframes.clone(),
+        layer_order: sheet.layer_order.clone(),
     }).collect();
     let mut style = compute(dom, node, &matching, Some(parent));
     reset_if_inherited(&mut style.width, &parent.width, None);
@@ -656,6 +675,7 @@ fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, 
     for sheet in sheets {
         for rule in &sheet.rules {
             if rule.container.as_deref().map_or(true, |c| container_matches(c, ACTIVE_CONTAINER_WIDTH.get()))
+                && rule.supports.as_deref().map_or(true, ferrum_css::supports_ok)
                 && (if advanced_selector(&rule.selector) { selector_matches(dom, node, &rule.selector) }
                     else { dom.matches(node, &rule.selector) }) {
                 out.extend(rule.declarations.iter().cloned());
@@ -1208,6 +1228,14 @@ fn collect_svg_nodes(l: &mut Layout, dom: &Dom, node: NodeId, ctx: &SvgCtx) {
     for child in dom.nodes[node].children.clone() {
         let ferrum_html::NodeKind::Element { tag, .. } = &dom.nodes[child].kind else { continue };
         if tag == "defs" || tag == "symbol" {
+            collect_svg_nodes(l, dom, child, ctx);
+            continue;
+        }
+        if matches!(tag.to_ascii_lowercase().as_str(), "pattern" | "mask" | "filter") {
+            l.svg_paints.push(SvgPaintRequest {
+                node: child, kind: tag.to_ascii_lowercase(),
+                id: svg_attr(dom, child, "id").unwrap_or("").to_string(),
+            });
             collect_svg_nodes(l, dom, child, ctx);
             continue;
         }
@@ -1819,6 +1847,11 @@ fn control_text(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> (String, bool
     if tag == Some("button") {
         return (transform_text(dom, sheets, node, collapse_ws(&dom.text_content(node))), false);
     }
+    if tag == Some("input")
+        && dom.attr(node, "type").unwrap_or("text").eq_ignore_ascii_case("date")
+        && dom.attr(node, "value").unwrap_or("").is_empty() {
+        return ("гггг-мм-дд".into(), true);
+    }
     if let Some(value) = dom.attr(node, "value") {
         if !value.is_empty() {
             let kind = dom.attr(node, "type").unwrap_or("text").to_ascii_lowercase();
@@ -1837,6 +1870,15 @@ fn control_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &Computed
     let kind = dom.attr(node, "type").unwrap_or("text").to_ascii_lowercase();
     if tag == Some("input") && (kind == "checkbox" || kind == "radio") {
         return (16.0, 16.0);
+    }
+    if tag == Some("input") {
+        match kind.as_str() {
+            "range" => return (160.0, 24.0),
+            "color" => return (36.0, 28.0),
+            "date" => return (140.0, 28.0),
+            "number" => return (120.0, 28.0),
+            _ => {}
+        }
     }
     let (text, _) = control_text(dom, sheets, node);
     let fs = style.font_size.max(1.0);
@@ -1874,6 +1916,16 @@ fn control_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &Computed
 
 /// Push a control box plus its value/placeholder text. Returns the box index
 /// and the range of runs created, so inline placement can shift them together.
+fn push_decor(l: &mut Layout, bx: f32, by: f32, bw: f32, bh: f32, color: u32) {
+    let mut ds = ComputedStyle::default();
+    ds.display = Display::None;
+    ds.background = color;
+    l.push_box(Box {
+        node: None, x: bx, y: by, width: bw, height: bh,
+        style: ds, children: Vec::new(), runs: Vec::new(), z_index: 0,
+    });
+}
+
 fn make_control_box(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedStyle,
     x: f32, y: f32, w: f32, h: f32,
@@ -1914,6 +1966,21 @@ fn make_control_box(
         return (idx, run_start..l.runs.len());
     }
 
+    if tag == Some("input") && kind == "range" {
+        push_decor(l, x + 8.0, y + h * 0.5 - 2.0, w - 16.0, 4.0, 0xffbbbbbb);
+        let value = dom.attr(node, "value").and_then(|v| v.parse::<f32>().ok()).unwrap_or(50.0);
+        let min = dom.attr(node, "min").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        let max = dom.attr(node, "max").and_then(|v| v.parse::<f32>().ok()).unwrap_or(100.0);
+        let fraction = ((value - min) / (max - min).max(0.001)).clamp(0.0, 1.0);
+        push_decor(l, x + 8.0 + (w - 28.0) * fraction, y + h * 0.5 - 6.0, 12.0, 12.0, 0xff2a5fcc);
+        return (idx, run_start..l.runs.len());
+    }
+    if tag == Some("input") && kind == "color" {
+        let color = dom.attr(node, "value").and_then(parse_css_color).unwrap_or(0xff0000ff);
+        push_decor(l, x + 4.0, y + 4.0, w - 8.0, h - 8.0, color);
+        return (idx, run_start..l.runs.len());
+    }
+
     let (text, placeholder) = control_text(dom, sheets, node);
     if text.is_empty() { return (idx, run_start..l.runs.len()); }
     let fs = cs.font_size.max(1.0);
@@ -1931,6 +1998,13 @@ fn make_control_box(
         let run_idx = l.runs.len();
         l.runs.push(Run { text: line.to_string(), x: rx, y: ry, width: tw, height: lh, style: rs, node });
         l.boxes[idx].runs.push(run_idx);
+    }
+    if tag == Some("input") && kind == "date" {
+        push_decor(l, x + w - 20.0, y + 7.0, 11.0, 11.0, 0xff667788);
+    }
+    if tag == Some("input") && kind == "number" {
+        push_decor(l, x + w - 16.0, y + 5.0, 9.0, 5.0, 0xff556677);
+        push_decor(l, x + w - 16.0, y + h - 10.0, 9.0, 5.0, 0xff556677);
     }
     (idx, run_start..l.runs.len())
 }
@@ -1974,6 +2048,7 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
             .cloned()
             .collect(),
         keyframes: sheet.keyframes.clone(),
+        layer_order: sheet.layer_order.clone(),
     }).collect();
     let mut l = Layout {
         boxes: Vec::new(), runs: Vec::new(), width: viewport_width,
@@ -1981,7 +2056,8 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         gradients: Vec::new(), svg_shapes: Vec::new(), svg_texts: Vec::new(),
         transforms: Vec::new(),
         filters: Vec::new(), sticky: Vec::new(),
-        clips: Vec::new(), masks: Vec::new(), blends: Vec::new(), animations: Vec::new(),
+        clips: Vec::new(), masks: Vec::new(), blends: Vec::new(),
+        scrolls: Vec::new(), svg_paints: Vec::new(), animations: Vec::new(),
         animation_states: Vec::new(), scroll_snaps: Vec::new(),
         writing_modes: Vec::new(), svg_images: Vec::new(), svg_uses: Vec::new(),
         svg_gradients: Vec::new(), svg_fill_links: Vec::new(),
@@ -2913,6 +2989,15 @@ fn layout_children(
                             width: box_width, height: final_h, mode,
                         });
                     }
+                }
+                let behavior = declared_string(dom, sheets, child, "scroll-behavior").unwrap_or_default();
+                let margin_top = declared_len(dom, sheets, child, "scroll-margin-top", style.font_size)
+                    .unwrap_or(0.0);
+                if !behavior.is_empty() || margin_top > 0.0 {
+                    l.scrolls.push(ScrollRequest {
+                        node: child, x: box_x, y: box_y,
+                        width: box_width, height: final_h, behavior, margin_top,
+                    });
                 }
                 let snap_type = declared_string(dom, sheets, child, "scroll-snap-type").unwrap_or_default();
                 let snap_align = declared_string(dom, sheets, child, "scroll-snap-align").unwrap_or_default();
@@ -4151,6 +4236,49 @@ mod tests {
         assert!(a.start.iter().any(|(k, v)| k == "opacity" && v == "0"));
         assert!(a.end.iter().any(|(k, v)| k == "opacity" && v == "1"));
         assert!(!a.is_transition);
+    }
+
+    #[test]
+    fn range_color_date_number_controls() {
+        let dom = ferrum_html::parse(
+            "<html><body><input type='range' min='0' max='100' value='75'>\
+             <input type='color' value='#ff0000'>\
+             <input type='date'>\
+             <input type='number' value='42'></body></html>",
+        );
+        let l = layout(&dom, &[], 500.0);
+        let controls: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("input"))).collect();
+        assert_eq!(controls.len(), 4);
+        assert_eq!((controls[0].width, controls[0].height), (160.0, 24.0));
+        assert_eq!((controls[1].width, controls[1].height), (36.0, 28.0));
+        assert!(l.runs.iter().any(|r| r.text.contains("гггг-мм-дд")));
+        assert!(l.runs.iter().any(|r| r.text.contains("42")));
+        assert!(l.boxes.iter().any(|b| b.node.is_none() && b.style.background == 0xffff_0000));
+    }
+
+    #[test]
+    fn scroll_behavior_and_margin_records() {
+        let sheets = vec![ferrum_css::parse(
+            ".s{scroll-behavior:smooth;scroll-margin-top:24px;overflow:auto}",
+        )];
+        let dom = ferrum_html::parse("<html><body><div class='s'>прокрутка</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        assert_eq!(l.scrolls.len(), 1);
+        assert_eq!(l.scrolls[0].behavior, "smooth");
+        assert_eq!(l.scrolls[0].margin_top, 24.0);
+    }
+
+    #[test]
+    fn svg_pattern_mask_filter_records() {
+        let dom = ferrum_html::parse(
+            "<html><body><svg width='100' height='100' viewBox='0 0 100 100'><defs>\
+             <pattern id='p'/><mask id='m'/><filter id='f'/></defs></svg></body></html>",
+        );
+        let l = layout(&dom, &[], 300.0);
+        let kinds: Vec<&str> = l.svg_paints.iter().map(|p| p.kind.as_str()).collect();
+        assert!(kinds.contains(&"pattern") && kinds.contains(&"mask") && kinds.contains(&"filter"));
+        assert!(l.svg_paints.iter().all(|p| !p.id.is_empty()));
     }
 
     #[test]

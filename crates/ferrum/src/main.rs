@@ -60,6 +60,7 @@ struct Page {
     images: HashMap<usize, Image>,
     bg_images: HashMap<usize, Image>,
     svg_images: HashMap<usize, Image>,
+    logs: Vec<String>,
     html: String,
 }
 
@@ -81,7 +82,7 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     Page {
         url: Url::parse(url).unwrap_or_else(|_| Url::parse("about:blank").unwrap()),
         title, dom, scripts: Vec::new(), sheets: Vec::new(), layout,
-        images: HashMap::new(), bg_images: HashMap::new(), svg_images: HashMap::new(), html: html.to_string(),
+        images: HashMap::new(), bg_images: HashMap::new(), svg_images: HashMap::new(), logs: Vec::new(), html: html.to_string(),
     }
 }
 
@@ -214,7 +215,8 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     }
     let title = if interp.title.is_empty() { interp.dom.title() } else { interp.title.clone() };
     Ok(Page {
-        url: base, title, dom: interp.dom, scripts, sheets, layout, images, bg_images, svg_images, html,
+        url: base, title, dom: interp.dom, scripts, sheets, layout, images, bg_images, svg_images,
+        logs: interp.logs, html,
     })
 }
 
@@ -385,7 +387,7 @@ fn main() {
                     println!("url: {}", page.url);
                     println!("boxes: {} text runs: {}", page.layout.boxes.len(), page.layout.runs.len());
                     for run in page.layout.runs.iter().take(20) { println!("  {} @({:.0},{:.0})", run.text, run.x, run.y); }
-                    for log in &[] as &[String] { println!("{log}"); }
+                    for log in &page.logs { println!("{log}"); }
                 }
                 if !opts.screenshot.is_some() { let _ = std::io::stdout().flush(); }
                 return;

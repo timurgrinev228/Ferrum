@@ -6,6 +6,7 @@ use ferrum_html::{Dom, NodeId};
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
     pub keyframes: Vec<Keyframes>,
+    pub layer_order: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -24,12 +25,16 @@ pub struct Rule {
     pub media: Option<String>,
     /// Raw `@container` condition, if this rule came from a container block.
     pub container: Option<String>,
+    /// Raw `@supports` condition, if this rule came from a support block.
+    pub supports: Option<String>,
+    /// Layer name from `@layer`.
+    pub layer: Option<String>,
 }
 
 pub fn parse(css: &str) -> Stylesheet {
     let clean = strip_comments(css);
     let mut sheet = Stylesheet::default();
-    parse_scope(&clean, None, None, &mut sheet);
+    parse_scope(&clean, None, None, None, None, &mut sheet);
     sheet
 }
 
@@ -117,7 +122,8 @@ fn split_body(css: &str) -> (String, Vec<(String, String)>) {
 
 fn emit_rule(
     selector: &str, declarations: &[(String, String)],
-    media: &Option<String>, container: &Option<String>, sheet: &mut Stylesheet,
+    media: &Option<String>, container: &Option<String>,
+    supports: &Option<String>, layer: &Option<String>, sheet: &mut Stylesheet,
 ) {
     if declarations.is_empty() { return; }
     for selector in split_top_level(selector) {
@@ -127,15 +133,17 @@ fn emit_rule(
             selector: selector.to_string(), declarations: declarations.to_vec(),
             origin: 0, order: sheet.rules.len(),
             media: media.clone(), container: container.clone(),
+            supports: supports.clone(), layer: layer.clone(),
         });
     }
 }
 
 fn expand_nested(
-    parent: &str, body: &str, media: &Option<String>, container: &Option<String>, sheet: &mut Stylesheet,
+    parent: &str, body: &str, media: &Option<String>, container: &Option<String>,
+    supports: &Option<String>, layer: &Option<String>, sheet: &mut Stylesheet,
 ) {
     let (decl_text, nested) = split_body(body);
-    emit_rule(parent, &parse_declarations(&decl_text), media, container, sheet);
+    emit_rule(parent, &parse_declarations(&decl_text), media, container, supports, layer, sheet);
     for (child, child_body) in nested {
         for selector in split_top_level(&child) {
             let selector = selector.trim();
@@ -144,12 +152,32 @@ fn expand_nested(
             } else {
                 format!("{parent} {selector}")
             };
-            expand_nested(&expanded, &child_body, media, container, sheet);
+            expand_nested(&expanded, &child_body, media, container, supports, layer, sheet);
         }
     }
 }
 
-fn parse_scope(css: &str, media: Option<String>, container: Option<String>, sheet: &mut Stylesheet) {
+pub fn supports_ok(condition: &str) -> bool {
+    let condition = condition.trim();
+    let (negate, inner) = if let Some(rest) = condition.strip_prefix("not ") { (true, rest.trim()) } else { (false, condition) };
+    let inner = inner.trim_matches(|c| c == '(' || c == ')');
+    let Some((property, value)) = inner.split_once(':') else { return negate; };
+    let property = property.trim().to_ascii_lowercase();
+    const KNOWN: &[&str] = &[
+        "color", "background", "background-color", "background-image", "border", "border-color",
+        "border-width", "border-radius", "display", "width", "height", "max-width", "min-width",
+        "margin", "padding", "font", "font-size", "font-weight", "font-family", "opacity",
+        "transform", "filter", "animation", "transition", "flex", "grid", "gap", "overflow",
+        "position", "z-index", "text-align", "object-fit", "image-rendering",
+    ];
+    let ok = KNOWN.contains(&property.as_str()) && !value.trim().is_empty();
+    if negate { !ok } else { ok }
+}
+
+fn parse_scope(
+    css: &str, media: Option<String>, container: Option<String>,
+    supports: Option<String>, layer: Option<String>, sheet: &mut Stylesheet,
+) {
     let bytes = css.as_bytes();
     let mut i = 0;
     let mut start = 0;
@@ -169,15 +197,35 @@ fn parse_scope(css: &str, media: Option<String>, container: Option<String>, shee
         if depth > 0 { break; }
         let body = &css[i + 1..end - 1];
         if let Some(condition) = head.strip_prefix("@media") {
-            parse_scope(body, Some(condition.trim().to_string()), container.clone(), sheet);
+            parse_scope(body, Some(condition.trim().to_string()), container.clone(), supports.clone(), layer.clone(), sheet);
         } else if let Some(condition) = head.strip_prefix("@container") {
-            parse_scope(body, media.clone(), Some(condition.trim().to_string()), sheet);
+            parse_scope(body, media.clone(), Some(condition.trim().to_string()), supports.clone(), layer.clone(), sheet);
         } else if let Some(name) = head.strip_prefix("@keyframes") {
             parse_keyframes(name.trim(), body, sheet);
         } else if let Some(name) = head.strip_prefix("@-webkit-keyframes") {
             parse_keyframes(name.trim(), body, sheet);
+        } else if let Some(condition) = head.strip_prefix("@supports") {
+            if supports_ok(condition.trim()) {
+                parse_scope(body, media.clone(), container.clone(), Some(condition.trim().to_string()), layer.clone(), sheet);
+            }
+        } else if let Some(name) = head.strip_prefix("@layer") {
+            let name = name.trim();
+            if name.is_empty() {
+                // `@layer a, b;` only declares order.
+                for part in name.split(',') {
+                    let part = part.trim();
+                    if !part.is_empty() && !sheet.layer_order.iter().any(|l| l == part) {
+                        sheet.layer_order.push(part.to_string());
+                    }
+                }
+            } else {
+                if !sheet.layer_order.iter().any(|l| l == name) {
+                    sheet.layer_order.push(name.to_string());
+                }
+                parse_scope(body, media.clone(), container.clone(), supports.clone(), Some(name.to_string()), sheet);
+            }
         } else if !head.starts_with('@') {
-            expand_nested(head, body, &media, &container, sheet);
+            expand_nested(head, body, &media, &container, &supports, &layer, sheet);
         }
         i = end;
         start = end;
@@ -298,10 +346,34 @@ pub fn matches_selector(dom: &Dom, id: NodeId, selector: &str) -> bool {
     false
 }
 
+fn is_important(value: &str) -> bool {
+    value.trim_end().to_ascii_lowercase().ends_with("!important")
+}
+
+fn clean_value(value: &str) -> &str {
+    let value = value.trim();
+    let value = value.trim_end_matches(|c: char| c.is_ascii_whitespace() || c == ';');
+    if is_important(value) {
+        value[..value.len() - "!important".len()].trim()
+    } else { value }
+}
+
 pub fn compute(dom: &Dom, id: NodeId, sheets: &[Stylesheet], parent: Option<&ComputedStyle>) -> ComputedStyle {
     let mut style = parent.cloned().unwrap_or_default();
     // `display` is never inherited.
     style.display = if parent.is_none() { Display::Block } else { Display::Inline };
+    let mut layers: Vec<String> = Vec::new();
+    for sheet in sheets {
+        for name in &sheet.layer_order {
+            if !layers.iter().any(|l| l == name) { layers.push(name.clone()); }
+        }
+    }
+    let layer_rank = |rule: &Rule| -> usize {
+        rule.layer.as_ref()
+            .and_then(|name| layers.iter().position(|l| l == name))
+            .map(|i| i + 1)
+            .unwrap_or(layers.len() + 1)
+    };
     let mut candidates: Vec<(usize, (u32, u32, u32), &Rule)> = Vec::new();
     for (si, sheet) in sheets.iter().enumerate() {
         for rule in &sheet.rules {
@@ -310,12 +382,20 @@ pub fn compute(dom: &Dom, id: NodeId, sheets: &[Stylesheet], parent: Option<&Com
             }
         }
     }
-    candidates.sort_by_key(|(si, sp, r)| (*si, *sp, r.order));
-    for (_, _, rule) in candidates {
-        for (k, v) in &rule.declarations { apply(&mut style, k, v, parent, None); }
-    }
-    if let Some(inline) = dom.attr(id, "style") {
-        for (k, v) in parse_declarations(inline) { apply(&mut style, &k, &v, parent, Some(id)); }
+    candidates.sort_by_key(|(si, sp, r)| (layer_rank(r), *si, *sp, r.order));
+    for important in [false, true] {
+        for (_, _, rule) in &candidates {
+            for (k, v) in &rule.declarations {
+                if is_important(v) != important { continue; }
+                apply(&mut style, k, clean_value(v), parent, None);
+            }
+        }
+        if let Some(inline) = dom.attr(id, "style") {
+            for (k, v) in parse_declarations(inline) {
+                if is_important(&v) != important { continue; }
+                apply(&mut style, &k, clean_value(&v), parent, Some(id));
+            }
+        }
     }
     if dom.attr(id, "hidden").is_some() { style.display = Display::None; }
     if matches!(dom.tag(id), Some("head" | "style" | "script" | "title" | "meta" | "link" | "base")) {
@@ -590,6 +670,28 @@ pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supports_and_layers_and_important() {
+        let sheets = vec![parse(
+            "@supports (color: red){div{color:#ff0000}}\
+             @supports (unknown-prop: x){div{color:#0000ff}}\
+             @layer base{div{background:#00ff00}}\
+             @layer theme{div{background:#0000ff}}\
+             div{color:#000000}",
+        )];
+        let dom = ferrum_html::parse("<html><body><div>x</div></body></html>");
+        let id = dom.query_selector("div").unwrap();
+        let style = compute(&dom, id, &sheets, None);
+        assert_eq!(style.color, 0xff00_0000);
+        assert_eq!(style.background, 0xff00_00ff, "later layer should win");
+
+        let important = vec![parse("div{color:#ff0000!important}#x{color:#0000ff}")];
+        let dom = ferrum_html::parse("<div id='x'>x</div>");
+        let id = dom.by_id("x").unwrap();
+        let style = compute(&dom, id, &important, None);
+        assert_eq!(style.color, 0xffff_0000, "!important should beat id specificity");
+    }
+
     #[test]
     fn nested_rules_are_flattened() {
         let sheet = parse(".card{color:red;&:hover{color:blue}& > .child{padding:4px}}");

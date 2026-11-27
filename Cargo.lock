@@ -496,6 +496,7 @@ version = "0.1.0"
 dependencies = [
  "ferrum-css",
  "ferrum-html",
+ "ferrum-http",
  "ferrum-url",
 ]
 

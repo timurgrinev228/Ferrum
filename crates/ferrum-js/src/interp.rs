@@ -166,6 +166,39 @@ impl Interp {
                 Ok(json_parse(&a.first().map(to_string).unwrap_or_default()).unwrap_or(Value::Null))
             })));
             g.define("JSON", Value::Object(json));
+            g.define("fetch", Value::Native(Rc::new(|it, a, _| {
+                let raw_url = a.first().map(to_string).unwrap_or_default();
+                let url = match ferrum_url::Url::parse(&it.location).and_then(|u| u.join(&raw_url)) {
+                    Ok(u) => u.to_string(),
+                    Err(_) => raw_url,
+                };
+                let mut client = ferrum_http::Client::new();
+                if it.location.starts_with("https://") { client = client.insecure(); }
+                let response = match client.get(&url) { Ok(r) => r, Err(e) => return Err(Value::Str(e.to_string())) };
+                let status = response.status as f64;
+                let body = Rc::new(response.text());
+                let obj = JsObject::new(ObjKind::Plain);
+                {
+                    let mut p = obj.borrow_mut();
+                    p.props.insert("status".into(), Value::Num(status));
+                    p.props.insert("ok".into(), Value::Bool(status >= 200.0 && status < 300.0));
+                    let b = body.clone();
+                    p.props.insert("text".into(), Value::Native(Rc::new(move |_, _, _| Ok(Value::Str((*b).clone())))));
+                    let b = body.clone();
+                    p.props.insert("json".into(), Value::Native(Rc::new(move |_, _, _| Ok(json_parse(&b).unwrap_or(Value::Null)))));
+                }
+                let holder = Rc::new(RefCell::new(Value::Undefined));
+                let h = holder.clone();
+                obj.borrow_mut().props.insert("then".into(), Value::Native(Rc::new(move |it, a, _| {
+                    if let Some(f) = a.first() {
+                        let resp = h.borrow().clone();
+                        it.call_value(f, Value::Undefined, &[resp])?;
+                    }
+                    Ok(Value::Undefined)
+                })));
+                holder.replace(Value::Object(obj.clone()));
+                Ok(Value::Object(obj))
+            })));
 
             g.define("alert", Value::Native(Rc::new(|_, a, _| {
                 Ok(Value::Str(a.first().map(to_string).unwrap_or_default()))

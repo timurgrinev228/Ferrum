@@ -112,6 +112,7 @@ impl FontSet {
         // (Noto Color Emoji is a bitmap CBDT face and cannot be rasterised here).
         // Symbol faces are large; load them only when a glyph actually needs them.
         let fallback_names = [
+            "NotoSansArabic-Regular.ttf", "NotoNaskhArabic-Regular.ttf",
             "NotoSansSymbols2-Regular.ttf", "NotoSansSymbols-Regular.ttf",
             "DejaVuSans.ttf", "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf",
             "MesloLGSNF-Regular.ttf", "MesloLGSNerdFont-Regular.ttf",
@@ -137,10 +138,9 @@ impl FontSet {
     fn ensure_cjk(&mut self) {
         if self.cjk_loaded { return; }
         self.cjk_loaded = true;
-        // A 19MB CJK collection costs hundreds of MB of RSS. Keep it opt-in;
-        // ordinary pages use the compact symbol fallback for rare CJK glyphs.
-        if std::env::var_os("FERRUM_CJK").is_none() { return; }
-        for index in 0..2 {
+        // Parse one compact face of the collection lazily: only pages with
+        // CJK text pay for it, and most collections share the same coverage.
+        for index in 0..1 {
             let settings = FontSettings { collection_index: index, ..FontSettings::default() };
             if let Some(font) = load_font_with(&self.cjk_paths, settings) {
                 let slot = 2 + self.fallback_loaded.len() as u8;

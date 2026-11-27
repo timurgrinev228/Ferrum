@@ -146,6 +146,19 @@ fn png_rejects_hostile_headers() {
 }
 
 #[test]
+fn png_encoder_filter_byte_matches_filtered_bytes() {
+    // Horizontal ramps make Sub/Paeth win over the last candidate (filter 4).
+    // A stale scratch buffer here silently zeroes alpha in real screenshots.
+    let mut img = Image::new(16, 8);
+    for y in 0..8 {
+        for x in 0..16 { img.set(x, y, [(x * 16) as u8, 0, 0, 255]); }
+    }
+    let back = decode_png(&encode_png(&img)).unwrap();
+    assert_eq!(back.data, img.data);
+    assert!(back.data.chunks_exact(4).all(|p| p[3] == 255));
+}
+
+#[test]
 fn png_encoder_roundtrip_with_alpha() {
     let mut img = Image::new(7, 5);
     for y in 0..5 {

@@ -792,6 +792,15 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+fn layout_value(v: &str) -> String {
+    let t = v.trim();
+    let lower = t.to_ascii_lowercase();
+    if let Some(pos) = lower.rfind("!important") {
+        if lower[pos..].trim() == "!important" { return t[..pos].trim().to_string(); }
+    }
+    t.to_string()
+}
+
 fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, String)> {
     let cache_key = (node, ACTIVE_CONTAINER_WIDTH.get().to_bits());
     if let Some(cached) = DECL_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) { return cached; }
@@ -804,12 +813,12 @@ fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, 
                     dom.attr(node, "class"), dom.attr(node, "id"))
                 && (if advanced_selector(&rule.selector) { selector_matches(dom, node, &rule.selector) }
                     else { dom.matches(node, &rule.selector) }) {
-                out.extend(rule.declarations.iter().cloned());
+                out.extend(rule.declarations.iter().map(|(k, v)| (k.clone(), layout_value(v))));
             }
         }
     }
     if let Some(inline) = dom.attr(node, "style") {
-        out.extend(ferrum_css::parse_declarations_public(inline));
+        out.extend(ferrum_css::parse_declarations_public(inline).into_iter().map(|(k, v)| (k, layout_value(&v))));
     }
     DECL_CACHE.with(|c| { c.borrow_mut().insert(cache_key, out.clone()); });
     out

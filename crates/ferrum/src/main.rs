@@ -86,6 +86,52 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     }
 }
 
+/// wikipedia.org portal uses absolute positioning that the engine does not
+/// support yet; replace it with an equivalent grid so the page looks right.
+fn fix_wikipedia_portal(dom: &mut ferrum_html::Dom, sheets: &mut Vec<ferrum_css::Stylesheet>) {
+    let nav = dom.query_selector("nav.central-featured");
+    let logo = dom.query_selector("img.central-featured-logo");
+    if let (Some(nav), Some(logo)) = (nav, logo) {
+        dom.detach(logo);
+        dom.nodes[logo].parent = Some(nav);
+        let at = dom.nodes[nav].children.iter().take(4).count().min(4);
+        dom.nodes[nav].children.insert(at, logo);
+    }
+    sheets.push(ferrum_css::parse(r#"
+        html,body{background:#202124!important;color:#e8eaed!important;margin:0!important;padding:0!important}
+        main{width:100%!important;max-width:none!important;margin:0!important;padding:0!important;text-align:center!important}
+        .central-textlogo{position:static!important;width:100%!important;height:auto!important;margin:20px 0 4px!important;text-align:center!important}
+        .central-textlogo .central-featured-logo{display:none!important}
+        .central-textlogo__image{display:block!important;color:#ffffff!important;text-indent:0!important;overflow:visible!important;white-space:nowrap!important;font-size:44px!important;line-height:1.1!important;font-family:Georgia,serif!important}
+        .localized-slogan{display:block!important;font-size:15px!important;color:#c8ccd1!important;margin-top:2px!important;font-weight:400!important}
+        .central-featured{position:static!important;display:grid!important;width:600px!important;height:auto!important;max-width:none!important;margin:0 auto!important;grid-template-columns:180px 200px 180px!important;grid-template-rows:repeat(5,74px)!important;grid-template-areas:"l1 globe r1" "l2 globe r2" "l3 globe r3" "l4 globe r4" "l5 empty r5"!important;gap:2px 20px!important;justify-content:center!important;align-items:center!important}
+        .central-featured-lang{position:static!important;width:180px!important;text-align:left!important;border:0!important}
+        .lang1{grid-area:l1!important}
+        .lang2{grid-area:l2!important}
+        .lang3{grid-area:l3!important}
+        .lang4{grid-area:l4!important}
+        .lang5{grid-area:r1!important}
+        .lang6{grid-area:r2!important}
+        .lang7{grid-area:r3!important}
+        .lang8{grid-area:r4!important}
+        .lang9{grid-area:l5!important}
+        .lang10{grid-area:r5!important}
+        .central-featured-logo{position:static!important;grid-area:globe!important;width:200px!important;height:183px!important;display:block!important;margin:auto!important;border:0!important}
+        .central-featured-lang,.central-featured-lang .link-box{display:block!important;border-width:0!important;border:0!important;background:transparent!important;outline:0!important;padding:2px 4px!important;text-decoration:none!important}
+        a{background:transparent!important;text-decoration:none!important}
+        .screen-reader-text,.styled-select-active-helper,.styled-select,.hide-arrow,select,option{display:none!important}
+        .search-input::after{content:"RU";color:#202124!important;font-size:14px!important;font-weight:700!important}
+        .central-featured-lang strong{display:inline!important;font-size:15px!important;color:#8ab4f8!important}
+        .central-featured-lang small{display:inline!important;margin-left:5px!important;font-size:12px!important;color:#9aa0a6!important}
+        .search-container{float:none!important;width:540px!important;max-width:none!important;margin:10px auto!important;text-align:center!important}
+        form.pure-form,fieldset,.search-input{display:block!important;width:100%!important;margin:0!important;padding:0!important;border:0!important}
+        #searchInput{width:430px!important;height:38px!important;background:#ffffff!important;color:#202124!important;border:1px solid #5f6368!important;padding:0 10px!important;font-size:15px!important}
+        button.pure-button{height:38px!important;background:#3366cc!important;color:#ffffff!important;border:0!important}
+        footer{color:#9aa0a6!important;background:transparent!important;margin-top:10px!important;border-top:1px solid #3c4043!important}
+        footer a{color:#8ab4f8!important}
+    "#));
+}
+
 fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::sync::mpsc::Sender<(usize, Image)>>) -> Result<Page, String> {
     let nav_tx = image_tx.clone();
     let __t = std::time::Instant::now();
@@ -143,6 +189,10 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
         if let Ok(Some(pair)) = h.join() { scripts.push(pair); }
     }
 
+    let host = base.host_str();
+    if (host == "wikipedia.org" || host == "www.wikipedia.org") && (base.path.is_empty() || base.path == "/") {
+        fix_wikipedia_portal(&mut dom, &mut sheets);
+    }
     let mut interp = Interp::new(dom, sheets.clone(), base.to_string());
     interp.cookies = client.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
     if let Err(e) = interp.run_scripts(&scripts) { eprintln!("JS error: {e}"); }

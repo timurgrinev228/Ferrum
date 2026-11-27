@@ -418,12 +418,16 @@ pub fn encode_png(img: &Image) -> Vec<u8> {
         let src = &img.data[y * stride..(y + 1) * stride];
         let prev = if y == 0 { &[][..] } else { &img.data[(y - 1) * stride..y * stride] };
         let mut best = (u64::MAX, 0u8);
-        let mut last = 0xFFu8;
+        let mut last_written = 0xFFu8;
         for filter in 0..=4u8 {
             let score = filter_row(src, prev, 4, filter, &mut scratch);
-            if score < best.0 { best = (score, filter); last = filter; }
+            last_written = filter;
+            if score < best.0 { best = (score, filter); }
         }
-        if last != best.1 { filter_row(src, prev, 4, best.1, &mut scratch); }
+        // The loop leaves `scratch` holding filter 4; rewrite it when a
+        // different filter scored best, otherwise the filter byte and the
+        // filtered bytes disagree and every later row decodes to garbage.
+        if last_written != best.1 { filter_row(src, prev, 4, best.1, &mut scratch); }
         raw.push(best.1);
         raw.extend_from_slice(&scratch);
     }

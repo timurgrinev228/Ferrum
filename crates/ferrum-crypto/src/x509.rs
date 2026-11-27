@@ -263,6 +263,7 @@ pub fn load_system_roots() -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sha256::sha256;
     #[test]
     fn system_roots_parse() {
         let roots = load_system_roots();

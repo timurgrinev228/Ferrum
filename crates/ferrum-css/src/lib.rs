@@ -89,7 +89,19 @@ fn parse_scope(css: &str, media: Option<String>, sheet: &mut Stylesheet) {
             parse_keyframes(name.trim(), body, sheet);
         } else if !head.starts_with('@') {
             let decls = parse_declarations(body);
-            for selector in head.split(',') {
+            let mut selectors = Vec::new();
+            let mut depth = 0usize;
+            let mut begin = 0usize;
+            for (i, c) in head.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => { selectors.push(&head[begin..i]); begin = i + 1; }
+                    _ => {}
+                }
+            }
+            selectors.push(&head[begin..]);
+            for selector in selectors {
                 let selector = selector.trim();
                 if !selector.is_empty() && !decls.is_empty() {
                     sheet.rules.push(Rule {
@@ -396,9 +408,127 @@ pub fn parse_color(v: &str) -> Option<u32> {
     Some(named)
 }
 
+/// Evaluate a CSS length expression: calc/min/max/clamp with px, em, rem,
+/// %, vw and vh units. `percent_base` is the containing block dimension.
+pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32> {
+    fn parse_expr(s: &str, pos: &mut usize, font: f32, pct: f32) -> Option<f32> {
+        let mut value = parse_term(s, pos, font, pct)?;
+        loop {
+            while *pos < s.len() && s.as_bytes()[*pos].is_ascii_whitespace() { *pos += 1; }
+            let Some(op) = s.as_bytes().get(*pos).copied() else { break; };
+            if op != b'+' && op != b'-' { break; }
+            *pos += 1;
+            let rhs = parse_term(s, pos, font, pct)?;
+            value = if op == b'+' { value + rhs } else { value - rhs };
+        }
+        Some(value)
+    }
+
+    fn parse_term(s: &str, pos: &mut usize, font: f32, pct: f32) -> Option<f32> {
+        let mut value = parse_factor(s, pos, font, pct)?;
+        loop {
+            while *pos < s.len() && s.as_bytes()[*pos].is_ascii_whitespace() { *pos += 1; }
+            let Some(op) = s.as_bytes().get(*pos).copied() else { break; };
+            if op != b'*' && op != b'/' { break; }
+            *pos += 1;
+            let rhs = parse_factor(s, pos, font, pct)?;
+            value = if op == b'*' { value * rhs } else { value / rhs.max(0.0001) };
+        }
+        Some(value)
+    }
+
+    fn parse_factor(s: &str, pos: &mut usize, font: f32, pct: f32) -> Option<f32> {
+        while *pos < s.len() && s.as_bytes()[*pos].is_ascii_whitespace() { *pos += 1; }
+        for name in ["calc", "min", "max", "clamp"] {
+            let prefix = format!("{name}(");
+            if s[*pos..].starts_with(&prefix) {
+                let begin = *pos + prefix.len();
+                let mut depth = 1usize;
+                let mut end = begin;
+                while end < s.len() && depth > 0 {
+                    match s.as_bytes()[end] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                if depth > 0 { return None; }
+                let inner = &s[begin..end - 1];
+                *pos = end;
+                let parts: Vec<f32> = inner.split(',')
+                    .filter_map(|p| eval_length(p.trim(), font, pct)).collect();
+                return match name {
+                    "calc" => parts.first().copied(),
+                    "min" => Some(parts.into_iter().fold(f32::MAX, f32::min)),
+                    "max" => Some(parts.into_iter().fold(f32::MIN, f32::max)),
+                    _ if parts.len() >= 3 => Some(parts[1].clamp(parts[0], parts[2])),
+                    _ => None,
+                };
+            }
+        }
+        if s.as_bytes().get(*pos) == Some(&b'(') {
+            *pos += 1;
+            let value = parse_expr(s, pos, font, pct)?;
+            if s.as_bytes().get(*pos) != Some(&b')') { return None; }
+            *pos += 1;
+            return Some(value);
+        }
+        let start = *pos;
+        while *pos < s.len() {
+            let c = s.as_bytes()[*pos];
+            if c.is_ascii_whitespace() || matches!(c, b'+' | b'-' | b'*' | b'/' | b')' | b',') { break; }
+            *pos += 1;
+        }
+        let token = &s[start..*pos];
+        if token.is_empty() { return None; }
+        if let Some(inner) = token.strip_prefix("calc(").and_then(|v| v.strip_suffix(')')) {
+            return eval_length(inner, font, pct);
+        }
+        for name in ["min", "max", "clamp"] {
+            if let Some(inner) = token.strip_prefix(&format!("{name}(")).and_then(|v| v.strip_suffix(')')) {
+                let parts: Vec<f32> = inner.split(',').filter_map(|p| eval_length(p.trim(), font, pct)).collect();
+                if parts.is_empty() { return None; }
+                return match name {
+                    "min" => Some(parts.into_iter().fold(f32::MAX, f32::min)),
+                    "max" => Some(parts.into_iter().fold(f32::MIN, f32::max)),
+                    _ if parts.len() >= 3 => Some(parts[1].clamp(parts[0], parts[2])),
+                    _ => None,
+                };
+            }
+        }
+        let (number, unit) = match token.find(|c: char| c.is_alphabetic() || c == '%') {
+            Some(i) => (&token[..i], &token[i..]),
+            None => (token, ""),
+        };
+        let n = number.parse::<f32>().ok()?;
+        Some(match unit {
+            "" | "px" => n,
+            "em" | "rem" => n * font,
+            "%" => n / 100.0 * pct,
+            "vh" => n * 7.2,
+            "vw" => n * 12.8,
+            _ => return None,
+        })
+    }
+
+    let mut pos = 0;
+    let value = parse_expr(value, &mut pos, font_base, percent_base)?;
+    Some(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn math_functions() {
+        assert_eq!(eval_length("calc(100% - 20px)", 16.0, 200.0), Some(180.0));
+        assert_eq!(eval_length("min(340px, 50%)", 16.0, 800.0), Some(340.0));
+        assert_eq!(eval_length("max(100px, 40%)", 16.0, 800.0), Some(320.0));
+        assert_eq!(eval_length("clamp(10px, 50%, 100px)", 16.0, 400.0), Some(100.0));
+        assert_eq!(eval_length("2em", 16.0, 800.0), Some(32.0));
+    }
+
     #[test]
     fn cascade() {
         let dom = ferrum_html::parse("<html><body><div id='a' class='x y'>hello</div></body></html>");

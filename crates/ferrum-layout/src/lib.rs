@@ -206,6 +206,7 @@ pub struct SvgImageRequest {
 pub struct SvgUseRequest {
     pub node: NodeId,
     pub target: Option<NodeId>,
+    pub target_tag: Option<String>,
     pub x: f32, pub y: f32,
 }
 
@@ -401,14 +402,73 @@ fn nth_child(index: usize, expr: &str) -> bool {
     false
 }
 
-fn simple_selector_matches(dom: &Dom, id: NodeId, token: &str) -> bool {
-    if let Some(inner) = token.strip_prefix(":not(").and_then(|s| s.strip_suffix(')')) {
-        return !selector_matches(dom, id, inner);
+fn take_pseudo(token: &str, name: &str) -> Option<(String, String)> {
+    let marker = format!(":{name}(");
+    let start = token.find(&marker)?;
+    let begin = start + marker.len();
+    let mut depth = 1usize;
+    let mut end = begin;
+    for (i, c) in token[begin..].char_indices() {
+        if c == '(' { depth += 1; }
+        if c == ')' {
+            depth -= 1;
+            if depth == 0 { end = begin + i; break; }
+        }
     }
-    let base_end = token.find(':').unwrap_or(token.len());
-    let base = &token[..base_end];
+    if depth > 0 { return None; }
+    let inner = token[begin..end].to_string();
+    let mut remaining = String::new();
+    remaining.push_str(&token[..start]);
+    remaining.push_str(&token[end + 1..]);
+    Some((inner, remaining))
+}
+
+fn attribute_matches(dom: &Dom, id: NodeId, expr: &str) -> bool {
+    let (name, pattern) = if let Some(i) = expr.find("^=") {
+        (&expr[..i], Some(("prefix", expr[i + 2..].trim_matches('"').trim_matches('\''))))
+    } else if let Some(i) = expr.find("$=") {
+        (&expr[..i], Some(("suffix", expr[i + 2..].trim_matches('"').trim_matches('\''))))
+    } else if let Some(i) = expr.find("*=") {
+        (&expr[..i], Some(("contains", expr[i + 2..].trim_matches('"').trim_matches('\''))))
+    } else if let Some(i) = expr.find('=') {
+        (&expr[..i], Some(("exact", expr[i + 1..].trim_matches('"').trim_matches('\''))))
+    } else {
+        (expr, None)
+    };
+    let Some(value) = dom.attr(id, name.trim()) else { return false; };
+    match pattern {
+        None => true,
+        Some(("exact", p)) => value == p,
+        Some(("prefix", p)) => value.starts_with(p),
+        Some(("suffix", p)) => value.ends_with(p),
+        Some(("contains", p)) => value.contains(p),
+        _ => false,
+    }
+}
+
+fn simple_selector_matches(dom: &Dom, id: NodeId, token: &str) -> bool {
+    let mut token = token.to_string();
+    for name in ["not", "is", "where"] {
+        while let Some((inner, remaining)) = take_pseudo(&token, name) {
+            let matched = selector_matches(dom, id, &inner);
+            if name == "not" && matched { return false; }
+            if (name == "is" || name == "where") && !matched { return false; }
+            token = remaining;
+        }
+    }
+    // Attribute selectors are checked here so ^=/$/ *= work in this engine.
+    let mut base = token.clone();
+    while let Some(start) = base.find('[') {
+        let Some(end) = base[start..].find(']') else { break; };
+        let expr = &base[start + 1..start + end];
+        if !attribute_matches(dom, id, expr) { return false; }
+        base.replace_range(start..start + end + 1, "");
+    }
+    let base_end = base.find(':').unwrap_or(base.len());
+    let pseudo_source = base.clone();
+    let base = &base[..base_end];
     if !base.is_empty() && !dom.matches(id, base) { return false; }
-    for pseudo in token[base_end..].split(':').filter(|p| !p.is_empty()) {
+    for pseudo in pseudo_source[base_end..].split(':').filter(|p| !p.is_empty()) {
         if let Some(expr) = pseudo.strip_prefix("nth-child(").and_then(|s| s.strip_suffix(')')) {
             let index = dom.nodes[id].parent
                 .map(|p| dom.nodes[p].children.iter()
@@ -416,6 +476,21 @@ fn simple_selector_matches(dom: &Dom, id: NodeId, token: &str) -> bool {
                     .position(|&c| c == id).unwrap_or(usize::MAX) + 1)
                 .unwrap_or(usize::MAX);
             if !nth_child(index, expr) { return false; }
+        } else if pseudo.starts_with("first-of-type") || pseudo.starts_with("last-of-type") {
+            let tag = dom.tag(id);
+            let siblings: Vec<NodeId> = dom.nodes[id].parent
+                .map(|p| dom.nodes[p].children.iter().copied()
+                    .filter(|&c| dom.is_element(c) && dom.tag(c) == tag).collect())
+                .unwrap_or_default();
+            let matches = if pseudo.starts_with("first") {
+                siblings.first() == Some(&id)
+            } else { siblings.last() == Some(&id) };
+            if !matches { return false; }
+        } else if pseudo.starts_with("only-child") {
+            let count = dom.nodes[id].parent
+                .map(|p| dom.nodes[p].children.iter().filter(|&&c| dom.is_element(c)).count())
+                .unwrap_or(0);
+            if count != 1 { return false; }
         } else if pseudo.starts_with("empty") {
             let has_content = dom.nodes[id].children.iter().any(|&c| {
                 dom.is_element(c) || matches!(&dom.nodes[c].kind, ferrum_html::NodeKind::Text(t) if !t.trim().is_empty())
@@ -429,7 +504,19 @@ fn simple_selector_matches(dom: &Dom, id: NodeId, token: &str) -> bool {
 }
 
 fn selector_matches(dom: &Dom, id: NodeId, selector: &str) -> bool {
-    selector.split(',').any(|group| {
+    let mut groups = Vec::new();
+    let mut depth = 0usize;
+    let mut begin = 0usize;
+    for (i, c) in selector.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => { groups.push(&selector[begin..i]); begin = i + 1; }
+            _ => {}
+        }
+    }
+    groups.push(&selector[begin..]);
+    groups.into_iter().any(|group| {
         let parts: Vec<&str> = group.split_whitespace().collect();
         if parts.is_empty() || !simple_selector_matches(dom, id, parts.last().unwrap()) {
             return false;
@@ -452,8 +539,15 @@ fn selector_matches(dom: &Dom, id: NodeId, selector: &str) -> bool {
 }
 
 fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &ComputedStyle) -> ComputedStyle {
+    let tag_selector = dom.tag(node).unwrap_or("*").to_string();
     let matching: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
-        rules: sheet.rules.iter().filter(|r| selector_matches(dom, node, &r.selector)).cloned().collect(),
+        rules: sheet.rules.iter()
+            .filter(|r| selector_matches(dom, node, &r.selector))
+            .map(|r| ferrum_css::Rule {
+                selector: tag_selector.clone(), declarations: r.declarations.clone(),
+                origin: r.origin, order: r.order, media: r.media.clone(),
+            })
+            .collect(),
         keyframes: sheet.keyframes.clone(),
     }).collect();
     let mut style = compute(dom, node, &matching, Some(parent));
@@ -506,30 +600,17 @@ fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, 
 /// Lengths declared in CSS, resolved with this element's font size. `ferrum-css`
 /// resolves `em` against a fixed 800px for width-like properties, so re-read
 /// the declaration for layout geometry.
+fn declared_len_pct(
+    dom: &Dom, sheets: &[Stylesheet], node: NodeId, key: &str,
+    font_size: f32, percent_base: f32,
+) -> Option<f32> {
+    declarations(dom, sheets, node).into_iter().rev()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| ferrum_css::eval_length(v.trim(), font_size, percent_base))
+}
+
 fn declared_len(dom: &Dom, sheets: &[Stylesheet], node: NodeId, key: &str, font_size: f32) -> Option<f32> {
-    for (k, v) in declarations(dom, sheets, node).into_iter().rev() {
-        if k != key { continue; }
-        let v = v.trim();
-        if let Some(inner) = v.strip_prefix("min(").and_then(|s| s.strip_suffix(')')) {
-            if let Some(first) = inner.split(',').next() {
-                let first = first.trim();
-                if let Some(n) = first.strip_suffix("px") {
-                    if let Ok(x) = n.trim().parse::<f32>() { return Some(x); }
-                }
-            }
-        }
-        if let Some(n) = v.strip_suffix("em").or_else(|| v.strip_suffix("rem")) {
-            if let Ok(x) = n.trim().parse::<f32>() { return Some(x * font_size); }
-        }
-        if let Some(n) = v.strip_suffix("px") {
-            if let Ok(x) = n.trim().parse::<f32>() { return Some(x); }
-        }
-        if let Some(n) = v.strip_suffix("vh") {
-            if let Ok(x) = n.trim().parse::<f32>() { return Some(x * 7.2); }
-        }
-        if let Ok(x) = v.parse::<f32>() { return Some(x); }
-    }
-    None
+    declared_len_pct(dom, sheets, node, key, font_size, 800.0)
 }
 
 fn auto_margins(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> (bool, bool) {
@@ -890,6 +971,24 @@ fn parse_css_color(value: &str) -> Option<u32> {
             return parse_color(&format!("#{expanded}"));
         }
     }
+    if let Some(inner) = value.strip_prefix("hsl(").and_then(|v| v.strip_suffix(')')) {
+        let parts: Vec<f32> = inner.split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|p| p.trim_end_matches('%').parse().ok()).collect();
+        if parts.len() >= 3 {
+            let (h, s, l) = (parts[0] / 360.0, parts[1] / 100.0, parts[2] / 100.0);
+            let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
+            let x = chroma * (1.0 - ((h * 6.0) % 2.0 - 1.0).abs());
+            let m = l - chroma * 0.5;
+            let (r, g, b) = if h < 1.0 / 6.0 { (chroma, x, 0.0) }
+                else if h < 1.0 / 3.0 { (x, chroma, 0.0) }
+                else if h < 0.5 { (0.0, chroma, x) }
+                else if h < 2.0 / 3.0 { (0.0, x, chroma) }
+                else if h < 5.0 / 6.0 { (x, 0.0, chroma) }
+                else { (chroma, 0.0, x) };
+            let ch = |v: f32| -> u32 { ((v + m) * 255.0).round().clamp(0.0, 255.0) as u32 };
+            return Some(0xff00_0000 | (ch(r) << 16) | (ch(g) << 8) | ch(b));
+        }
+    }
     parse_color(value)
 }
 
@@ -1068,7 +1167,11 @@ fn collect_svg_nodes(l: &mut Layout, dom: &Dom, node: NodeId, ctx: &SvgCtx) {
                 .unwrap_or("");
             let target = href.strip_prefix('#').and_then(|id| node_by_id(dom, id));
             let (ax, ay) = map(svg_num(dom, child, "x", 0.0), svg_num(dom, child, "y", 0.0));
-            l.svg_uses.push(SvgUseRequest { node: child, target, x: ax, y: ay });
+            l.svg_uses.push(SvgUseRequest {
+                node: child, target,
+                target_tag: target.and_then(|t| dom.tag(t).map(str::to_string)),
+                x: ax, y: ay,
+            });
             continue;
         }
         if tag == "g" {
@@ -1219,12 +1322,7 @@ fn collect_svg_nodes(l: &mut Layout, dom: &Dom, node: NodeId, ctx: &SvgCtx) {
 }
 
 fn len_str(value: &str, base: f32) -> Option<f32> {
-    let value = value.trim();
-    if let Some(px) = value.strip_suffix("px") { return px.trim().parse().ok(); }
-    if let Some(em) = value.strip_suffix("em") {
-        return em.trim().parse::<f32>().ok().map(|n| n * base);
-    }
-    value.parse().ok()
+    ferrum_css::eval_length(value.trim(), base, 800.0)
 }
 
 fn pseudo_rule(dom: &Dom, sheets: &[Stylesheet], node: NodeId, pseudo: &str) -> Option<Vec<(String, String)>> {
@@ -1286,7 +1384,9 @@ fn resolve_counters(text: &str, values: &HashMap<String, i32>) -> String {
     out
 }
 
-fn pseudo_content(decls: &[(String, String)], values: &HashMap<String, i32>) -> Option<String> {
+fn pseudo_content(
+    dom: &Dom, node: NodeId, decls: &[(String, String)], values: &HashMap<String, i32>,
+) -> Option<String> {
     decls.iter().rev().find(|(k, _)| k == "content").and_then(|(_, v)| {
         let v = v.trim();
         let text = if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) {
@@ -1294,7 +1394,14 @@ fn pseudo_content(decls: &[(String, String)], values: &HashMap<String, i32>) -> 
         } else if v != "none" && v != "normal" {
             v.to_string()
         } else { return None; };
-        Some(resolve_counters(&text, values).replace('\'', "").replace('"', ""))
+        let mut resolved = resolve_counters(&text, values);
+        while let Some(start) = resolved.find("attr(") {
+            let Some(rel) = resolved[start + 5..].find(')') else { break; };
+            let name = resolved[start + 5..start + 5 + rel].trim();
+            let value = dom.attr(node, name).unwrap_or("").to_string();
+            resolved.replace_range(start..start + 5 + rel + 1, &value);
+        }
+        Some(resolved.replace('\'', "").replace('"', ""))
     })
 }
 
@@ -2258,7 +2365,7 @@ fn layout_children(
         inline_buf.push(InlineItem::Text { node: parent, text: prefix, style: pstyle.clone() });
     }
     if let Some(decls) = pseudo_rule(dom, sheets, parent, "before") {
-        if let Some(text) = pseudo_content(&decls, &counter_snapshot) {
+        if let Some(text) = pseudo_content(dom, parent, &decls, &counter_snapshot) {
             inline_buf.push(InlineItem::Text {
                 node: parent, text, style: pseudo_style(&pstyle, &decls),
             });
@@ -2398,7 +2505,7 @@ fn layout_children(
                 if tag == "li" {
                     if let Some(decls) = pseudo_rule(dom, sheets, child, "marker") {
                         let values = l.counter_values.get(&child).cloned().unwrap_or_default();
-                        if let Some(custom) = pseudo_content(&decls, &values) { prefix = Some(custom); }
+                        if let Some(custom) = pseudo_content(dom, child, &decls, &values) { prefix = Some(custom); }
                     }
                 }
                 if tag == "li"
@@ -2879,7 +2986,7 @@ fn layout_children(
         }
     }
     if let Some(decls) = pseudo_rule(dom, sheets, parent, "after") {
-        if let Some(text) = pseudo_content(&decls, &counter_snapshot) {
+        if let Some(text) = pseudo_content(dom, parent, &decls, &counter_snapshot) {
             inline_buf.push(InlineItem::Text {
                 node: parent, text, style: pseudo_style(&pstyle, &decls),
             });
@@ -2992,7 +3099,7 @@ fn collect_inline(
             }
             if style.display == Display::Inline && dom.tag(node) != Some("img") {
                 if let Some(decls) = pseudo_rule(dom, sheets, node, "before") {
-                    if let Some(text) = pseudo_content(&decls, &counter_snapshot) {
+                    if let Some(text) = pseudo_content(dom, node, &decls, &counter_snapshot) {
                         items.push(InlineItem::Text {
                             node, text, style: pseudo_style(&style, &decls),
                         });
@@ -3001,7 +3108,7 @@ fn collect_inline(
                 let children = dom.nodes[node].children.clone();
                 for child in children { collect_inline(l, dom, sheets, child, &style, items, available, node); }
                 if let Some(decls) = pseudo_rule(dom, sheets, node, "after") {
-                    if let Some(text) = pseudo_content(&decls, &counter_snapshot) {
+                    if let Some(text) = pseudo_content(dom, node, &decls, &counter_snapshot) {
                         items.push(InlineItem::Text {
                             node, text, style: pseudo_style(&style, &decls),
                         });
@@ -3925,6 +4032,74 @@ mod tests {
     }
 
     #[test]
+    fn hsl_colors_are_parsed() {
+        let sheets = vec![ferrum_css::parse("div{color:hsl(0, 100%, 50%);background:hsl(240, 100%, 50%)}")];
+        let dom = ferrum_html::parse("<html><body><div>x</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        assert_eq!(l.runs[0].style.color, 0xffff_0000);
+        let box_ = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.tag(n) == Some("div"))).unwrap();
+        assert_eq!(box_.style.background, 0xff00_00ff);
+    }
+
+    #[test]
+    fn extended_pseudo_and_attribute_selectors() {
+        let sheets = vec![ferrum_css::parse(
+            ".item:is(.a,.b){color:#ff0000}\
+             .item:where(.c){font-weight:700}\
+             p:first-of-type{background:#00ff00}\
+             span:only-child{color:#0000ff}\
+             input[data-role^='ad']{background:#ffff00}\
+             [data-end$='x']{border-color:#ff00ff}\
+             [data-mid*='oo']{opacity:0.5}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='item b'>B</div><div class='item c'>C</div>\
+             <p>первый</p><p>второй</p><div><span>один</span></div>\
+             <input data-role='admin'><div data-end='x' data-mid='foobar'>z</div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let run = |text: &str| l.runs.iter().find(|r| r.text.trim() == text).unwrap();
+        assert_eq!(run("B").style.color, 0xffff_0000);
+        assert!(run("C").style.font_weight >= 700);
+        assert_eq!(run("первый").style.background, 0xff00_ff00);
+        assert_eq!(run("второй").style.background, 0);
+        assert_eq!(run("один").style.color, 0xff00_00ff);
+        assert!(l.boxes.iter().any(|b| b.node.is_some_and(|n| dom.tag(n) == Some("input")
+            && b.style.background == 0xffff_ff00)));
+        assert!(l.boxes.iter().any(|b| b.node.is_some_and(|n| dom.attr(n, "data-end") == Some("x"))
+            && (b.style.border_color & 0xff_ffff) == 0xff_00ff && (b.style.opacity - 0.5).abs() < 0.01));
+    }
+
+    #[test]
+    fn attr_function_in_generated_content() {
+        let sheets = vec![ferrum_css::parse(".tag::before{content:'[' attr(data-label) ']'}")];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='tag' data-label='МЕТКА'>x</div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let texts = run_texts(&l);
+        assert!(texts.iter().any(|t| t.contains("МЕТКА")), "attr() content missing: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains('[') || t.contains(']')));
+    }
+
+    #[test]
+    fn css_math_functions_reach_layout() {
+        let sheets = vec![ferrum_css::parse(
+            ".calc{width:calc(200px + 20px)}.min{width:min(340px, 50%)}.clamp{width:clamp(50px, 25%, 300px)}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='calc'>a</div><div class='min'>b</div><div class='clamp'>c</div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        let b = |class: &str| -> &Box {
+            l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.attr(n, "class") == Some(class))).unwrap()
+        };
+        assert_eq!(b("calc").width, 220.0);
+        assert_eq!(b("min").width, 340.0);
+        assert_eq!(b("clamp").width, 200.0);
+    }
+
+    #[test]
     fn scroll_snap_and_writing_mode_records() {
         let sheets = vec![ferrum_css::parse(
             ".snap{scroll-snap-type:y mandatory;scroll-snap-align:start}\
@@ -3954,6 +4129,7 @@ mod tests {
         assert_eq!(l.svg_images[0].href, "pic.png");
         assert_eq!(l.svg_uses.len(), 1);
         assert!(l.svg_uses[0].target.is_some());
+        assert_eq!(l.svg_uses[0].target_tag.as_deref(), Some("rect"));
     }
 
     #[test]

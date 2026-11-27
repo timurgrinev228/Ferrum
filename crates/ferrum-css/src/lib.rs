@@ -124,6 +124,9 @@ pub struct ComputedStyle {
     pub flex_direction: String,
     pub justify_content: String,
     pub overflow: String,
+    /// Raw `background-image` declaration (usually `url(...)`). The layout
+    /// engine records it so the host can load and paint the image later.
+    pub background_image: String,
 }
 
 impl Default for ComputedStyle {
@@ -136,6 +139,7 @@ impl Default for ComputedStyle {
             font_style: "normal".into(), text_align: "start".into(), text_decoration: "none".into(),
             line_height: 1.3, opacity: 1.0, position: "static".into(), flex_direction: "row".into(),
             justify_content: "flex-start".into(), overflow: "visible".into(),
+            background_image: String::new(),
         }
     }
 }
@@ -274,6 +278,7 @@ fn apply(s: &mut ComputedStyle, key: &str, value: &str, parent: Option<&Computed
         "background" => {
             if let Some(c) = parse_color(v) { s.background = c; }
         }
+        "background-image" => s.background_image = v.to_string(),
         "font" => {
             // `font: <size>/<line-height> <family>` (the only shorthand handled here).
             let mut parts = v.split_whitespace();

@@ -13,6 +13,7 @@ pub struct Box {
     pub style: ComputedStyle,
     pub children: Vec<usize>,
     pub runs: Vec<usize>,
+    pub z_index: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -24,11 +25,21 @@ pub struct Run {
     pub node: NodeId,
 }
 
+/// A background image request. The host resolves `url` and can paint it
+/// before the box contents; no network access happens inside the layout crate.
+#[derive(Clone, Debug)]
+pub struct BackgroundImage {
+    pub url: String,
+    pub node: NodeId,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+}
+
 pub struct Layout {
     pub boxes: Vec<Box>,
     pub runs: Vec<Run>,
     pub width: f32,
     pub height: f32,
+    pub background_images: Vec<BackgroundImage>,
 }
 
 /// Width of a text run in pixels. Uses the same font metrics as the rasteriser.
@@ -93,7 +104,7 @@ fn resolve_vars(value: &str, vars: &HashMap<String, String>) -> String {
 fn apply_vars(style: &mut ComputedStyle, declarations: &[(String, String)], vars: &HashMap<String, String>) {
     for (k, v) in declarations {
         let resolved = resolve_vars(v, vars);
-        let color = parse_color(resolved.trim());
+        let color = parse_css_color(resolved.trim());
         match k.as_str() {
             "background" | "background-color" => {
                 if let Some(c) = color { style.background = c; }
@@ -128,9 +139,19 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
     reset_if_inherited(&mut style.opacity, &parent.opacity, 1.0);
     reset_if_inherited(&mut style.position, &parent.position, "static".into());
     reset_if_inherited(&mut style.overflow, &parent.overflow, "visible".into());
+    if declared_string(dom, sheets, node, "display").as_deref() == Some("grid") {
+        style.display = Display::Flex;
+    }
     reset_if_inherited(&mut style.text_decoration, &parent.text_decoration, "none".into());
+    reset_if_inherited(&mut style.background_image, &parent.background_image, String::new());
     let decls = declarations(dom, sheets, node);
     apply_vars(&mut style, &decls, &css_variables(sheets));
+    if style.opacity < 1.0 {
+        let k = style.opacity.max(0.0);
+        style.color = scale_alpha(style.color, k);
+        style.background = scale_alpha(style.background, k);
+        style.border_color = scale_alpha(style.border_color, k);
+    }
     style
 }
 
@@ -230,6 +251,205 @@ fn style_text(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedSt
     text.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(&sep)
 }
 
+fn fit_text(text: &str, size: f32, bold: bool, max_width: f32, ellipsis: bool) -> String {
+    if measure_styled(text, size, bold) <= max_width { return text.to_string(); }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let next = format!("{out}{ch}");
+        if measure_styled(&next, size, bold) > max_width { break; }
+        out.push(ch);
+    }
+    if ellipsis {
+        while !out.is_empty() && measure_styled(&format!("{out}…"), size, bold) > max_width {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+fn collect_descendants(l: &Layout, idx: usize, out: &mut Vec<usize>) {
+    for &child in &l.boxes[idx].children {
+        if out.contains(&child) { continue; }
+        out.push(child);
+        collect_descendants(l, child, out);
+    }
+}
+
+/// `draw_box` paints every box unclipped, so clipping is applied to the
+/// produced geometry: descendants are shrunk to the clip rect and run text is
+/// trimmed. `overflow:auto/scroll` is deliberately left untouched.
+fn apply_clipping(l: &mut Layout, dom: &Dom, sheets: &[Stylesheet]) {
+    // A cover image is sized larger than its slot; clip it to the parent box.
+    for i in 0..l.boxes.len() {
+        let Some(node) = l.boxes[i].node else { continue };
+        if declared_string(dom, sheets, node, "object-fit").as_deref() != Some("cover") { continue; }
+        let (cx, cy) = (l.boxes[i].x + l.boxes[i].width * 0.5, l.boxes[i].y + l.boxes[i].height * 0.5);
+        let parent = l.boxes.iter().enumerate()
+            .filter(|(j, p)| *j != i && p.width > 0.0 && p.height > 0.0
+                && p.x <= cx && cy <= p.y + p.height && p.x + p.width >= cx && p.y <= cy)
+            .min_by(|(_, a), (_, b)| ((a.width * a.height) as i64).cmp(&((b.width * b.height) as i64)))
+            .map(|(j, _)| j);
+        let Some(parent) = parent else { continue; };
+        let p = &l.boxes[parent];
+        let x0 = p.x + p.style.padding.left + p.style.border_width.left;
+        let y0 = p.y + p.style.padding.top + p.style.border_width.top;
+        let x1 = p.x + p.width - p.style.padding.right - p.style.border_width.right;
+        let y1 = p.y + p.height - p.style.padding.bottom - p.style.border_width.bottom;
+        let b = &mut l.boxes[i];
+        let nx0 = b.x.max(x0);
+        let ny0 = b.y.max(y0);
+        let nx1 = (b.x + b.width).min(x1);
+        let ny1 = (b.y + b.height).min(y1);
+        if nx1 > nx0 && ny1 > ny0 {
+            b.x = nx0; b.y = ny0; b.width = nx1 - nx0; b.height = ny1 - ny0;
+        }
+    }
+
+    let mut clips: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
+    for (i, b) in l.boxes.iter().enumerate() {
+        if b.node.is_some_and(|n| declared_string(dom, sheets, n, "overflow").as_deref() == Some("hidden"))
+            && b.width > 0.0 && b.height > 0.0 {
+            clips.push((i, b.x, b.y, b.x + b.width, b.y + b.height));
+        }
+    }
+    clips.sort_by_key(|c| {
+        let c = *c;
+        ((c.3 - c.1) * (c.4 - c.2)) as i64
+    });
+    for (clip_idx, x0, y0, x1, y1) in clips {
+        let mut descendants = Vec::new();
+        collect_descendants(l, clip_idx, &mut descendants);
+        for i in &descendants {
+            let b = &mut l.boxes[*i];
+            if b.width <= 0.0 || b.height <= 0.0 { continue; }
+            let bx1 = b.x + b.width;
+            let by1 = b.y + b.height;
+            if b.x >= x1 || bx1 <= x0 || b.y >= y1 || by1 <= y0 {
+                b.width = 0.0; b.height = 0.0; b.style.background = 0;
+                b.style.border_width = Edge::default();
+                continue;
+            }
+            let nx0 = b.x.max(x0);
+            let ny0 = b.y.max(y0);
+            let nx1 = bx1.min(x1);
+            let ny1 = by1.min(y1);
+            if nx1 > nx0 && ny1 > ny0 {
+                b.x = nx0; b.y = ny0; b.width = nx1 - nx0; b.height = ny1 - ny0;
+            }
+        }
+        let mut run_indices: Vec<usize> = l.boxes[clip_idx].runs.clone();
+        for i in &descendants { run_indices.extend(l.boxes[*i].runs.iter().copied()); }
+        run_indices.sort_unstable();
+        run_indices.dedup();
+        let ellipsis = l.boxes[clip_idx].node
+            .is_some_and(|n| declared_string(dom, sheets, n, "text-overflow").as_deref() == Some("ellipsis"));
+        let mut dropped_any = false;
+        for ri in &run_indices {
+            let r = &mut l.runs[*ri];
+            if r.text.is_empty() { continue; }
+            let rx1 = r.x + r.width;
+            let ry1 = r.y + r.height;
+            if r.x >= x1 || rx1 <= x0 || r.y >= y1 || ry1 <= y0 || r.y < y0 {
+                r.text.clear();
+                dropped_any = true;
+                continue;
+            }
+            let available = (x1 - r.x.max(x0)).max(0.0);
+            if r.width > available {
+                if r.width > available + 0.1 { dropped_any = true; }
+                r.text = fit_text(&r.text, r.style.font_size, r.style.font_weight >= 600, available, false);
+                r.width = measure_styled(&r.text, r.style.font_size, r.style.font_weight >= 600);
+            }
+        }
+        if ellipsis && dropped_any {
+            for ri in run_indices.iter().rev() {
+                let r = &mut l.runs[*ri];
+                if r.text.trim().is_empty() { continue; }
+                let available = (x1 - r.x.max(x0)).max(0.0);
+                let candidate = format!("{}…", r.text);
+                r.text = fit_text(&candidate, r.style.font_size, r.style.font_weight >= 600, available, false);
+                r.width = measure_styled(&r.text, r.style.font_size, r.style.font_weight >= 600);
+                break;
+            }
+        }
+    }
+}
+
+fn scale_alpha(color: u32, factor: f32) -> u32 {
+    let a = ((color >> 24) as f32 * factor.clamp(0.0, 1.0)).round() as u32;
+    (color & 0x00ff_ffff) | (a << 24)
+}
+
+/// Replace a solid border with thin rectangles so dashed/dotted outlines
+/// survive `draw_box`, which only knows how to paint solid rectangles.
+fn emit_dashed_border(l: &mut Layout, x: f32, y: f32, w: f32, h: f32, color: u32, dotted: bool, thickness: f32) {
+    let t = thickness.max(1.0);
+    let segment = if dotted { t } else { t * 3.0 };
+    let gap = if dotted { t } else { t * 2.0 };
+    let step = segment + gap;
+    let mut style = ComputedStyle::default();
+    style.display = Display::None;
+    style.background = color;
+    let mut push = |bx: f32, by: f32, bw: f32, bh: f32| {
+        if bw <= 0.0 || bh <= 0.0 { return; }
+        l.push_box(Box {
+            node: None, x: bx, y: by, width: bw, height: bh,
+            style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
+        });
+    };
+    let mut px = 0.0;
+    while px < w {
+        let len = segment.min(w - px);
+        push(x + px, y, len, t);
+        push(x + px, y + h - t, len, t);
+        px += step;
+    }
+    let mut py = t;
+    while py < h - t {
+        let len = segment.min(h - t - py);
+        push(x, y + py, t, len);
+        push(x + w - t, y + py, t, len);
+        py += step;
+    }
+}
+
+fn parse_css_color(value: &str) -> Option<u32> {
+    let value = value.trim();
+    if let Some(hex) = value.strip_prefix('#') {
+        if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            let expanded: String = hex.chars().flat_map(|c| [c, c]).collect();
+            return parse_color(&format!("#{expanded}"));
+        }
+    }
+    parse_color(value)
+}
+
+fn parse_shadow(value: &str) -> Option<(f32, f32, f32, u32)> {
+    let mut nums = Vec::new();
+    let mut color = None;
+    for token in value.split_whitespace() {
+        if let Some(px) = token.trim_end_matches("px").parse::<f32>().ok() {
+            if token.ends_with("px") || px.fract() == 0.0 { nums.push(px); }
+        } else if let Some(c) = parse_css_color(token.trim_end_matches(';')) {
+            color = Some(c);
+        }
+    }
+    if nums.is_empty() { return None; }
+    Some((
+        nums.first().copied().unwrap_or(0.0),
+        nums.get(1).copied().unwrap_or(0.0),
+        nums.get(2).copied().unwrap_or(0.0),
+        color.unwrap_or(0x6600_0000),
+    ))
+}
+
+fn extract_url(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let inner = value.strip_prefix("url(")?.strip_suffix(')')?;
+    Some(inner.trim().trim_matches('"').trim_matches('\''))
+}
+
 fn declared_string(dom: &Dom, sheets: &[Stylesheet], node: NodeId, key: &str) -> Option<String> {
     declarations(dom, sheets, node).into_iter().rev()
         .find(|(k, _)| k == key)
@@ -304,7 +524,7 @@ fn layout_table(
             if collapsed { cs.border_width = Edge::default(); }
             let idx = l.push_box(Box {
                 node: Some(cell), x: cell_x, y: cy, width: cw, height: 0.0,
-                style: cs.clone(), children: Vec::new(), runs: Vec::new(),
+                style: cs.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
             });
             l.boxes[parent_idx].children.push(idx);
             let (content_h, _) = layout_children(l, dom, sheets, cell, cell_x, cy, cw, idx, None);
@@ -324,13 +544,13 @@ fn layout_table(
             line.background = border_color;
             l.push_box(Box {
                 node: None, x, y: cy + row_h - 1.0, width: table_w, height: 1.0,
-                style: line.clone(), children: Vec::new(), runs: Vec::new(),
+                style: line.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
             });
             for ci in 1..cols {
                 let vx = x + desired.iter().take(ci).sum::<f32>();
                 l.push_box(Box {
                     node: None, x: vx, y: cy, width: 1.0, height: row_h,
-                    style: line.clone(), children: Vec::new(), runs: Vec::new(),
+                    style: line.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
                 });
             }
         }
@@ -410,7 +630,7 @@ fn make_control_box(
     if cs.padding.vertical() <= 0.0 { cs.padding.top = 4.0; cs.padding.bottom = 4.0; }
     let idx = l.push_box(Box {
         node: Some(node), x, y, width: w, height: h,
-        style: cs.clone(), children: Vec::new(), runs: Vec::new(),
+        style: cs.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
     });
 
     if checkbox {
@@ -462,15 +682,20 @@ fn line_height(style: &ComputedStyle) -> f32 {
 }
 
 pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
-    let mut l = Layout { boxes: Vec::new(), runs: Vec::new(), width: viewport_width, height: 0.0 };
+    let mut l = Layout {
+        boxes: Vec::new(), runs: Vec::new(), width: viewport_width,
+        height: 0.0, background_images: Vec::new(),
+    };
     let root = dom.document_element().unwrap_or(dom.root);
     let style = compute(dom, root, sheets, None);
-    let idx = l.push_box(Box { node: Some(root), x: 0.0, y: 0.0, width: viewport_width, height: 0.0, style, children: Vec::new(), runs: Vec::new() });
+    let idx = l.push_box(Box { node: Some(root), x: 0.0, y: 0.0, width: viewport_width, height: 0.0, style, children: Vec::new(), runs: Vec::new(), z_index: 0 });
     let avail = viewport_width - l.boxes[idx].style.margin.horizontal() - l.boxes[idx].style.padding.horizontal();
     let (children_h, _) = layout_children(&mut l, dom, sheets, root, 8.0, 8.0, avail, idx, None);
     let root_box_h = children_h + l.boxes[idx].style.padding.vertical() + l.boxes[idx].style.border_width.vertical();
     l.boxes[idx].height = root_box_h;
     l.height = root_box_h + 16.0;
+    apply_clipping(&mut l, dom, sheets);
+    l.boxes.sort_by_key(|b| b.z_index);
     l
 }
 
@@ -552,7 +777,7 @@ fn layout_flex_children(
                 let lh = line_height(&pstyle);
                 let idx = l.push_box(Box {
                     node: None, x: 0.0, y: 0.0, width: w, height: lh,
-                    style: pstyle.clone(), children: Vec::new(), runs: Vec::new(),
+                    style: pstyle.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
                 });
                 let ri = l.runs.len();
                 l.runs.push(Run {
@@ -584,7 +809,7 @@ fn layout_flex_children(
                         }).max(1.0);
                     let idx = l.push_box(Box {
                         node: Some(child), x: 0.0, y: 0.0, width: w, height: 0.0,
-                        style: style.clone(), children: Vec::new(), runs: Vec::new(),
+                        style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
                     });
                     let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None);
                     let declared_h = declared_len(dom, sheets, child, "height", style.font_size).or(style.height);
@@ -656,6 +881,102 @@ fn layout_flex_children(
     (consumed, x)
 }
 
+fn grid_columns(value: &str, content_width: f32, gap: f32) -> Vec<f32> {
+    let value = value.trim();
+    if let Some(inner) = value.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
+        let mut parts = inner.split(',').map(str::trim);
+        if let (Some(count), Some(size)) = (parts.next(), parts.next()) {
+            if let Ok(n) = count.parse::<usize>() {
+                if n > 0 && n <= 32 {
+                    let fixed = size.strip_suffix("px").and_then(|v| v.parse::<f32>().ok());
+                    return if let Some(px) = fixed {
+                        vec![px; n]
+                    } else {
+                        vec![((content_width - gap * (n - 1) as f32) / n as f32).max(1.0); n]
+                    };
+                }
+            }
+        }
+    }
+    let mut cols = Vec::new();
+    for token in value.split_whitespace() {
+        if let Some(px) = token.strip_suffix("px").and_then(|v| v.parse::<f32>().ok()) {
+            cols.push(px);
+        } else if token.ends_with("fr") {
+            cols.push(content_width / 3.0);
+        }
+    }
+    if cols.is_empty() { vec![content_width] } else { cols }
+}
+
+fn layout_grid_children(
+    l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], parent: NodeId,
+    start_x: f32, start_y: f32, available: f32, parent_idx: usize,
+) -> (f32, f32) {
+    let pstyle = l.boxes[parent_idx].style.clone();
+    let inner_y = start_y + pstyle.padding.top + pstyle.border_width.top;
+    let x = start_x + pstyle.padding.left + pstyle.border_width.left;
+    let content_width = (available - pstyle.padding.horizontal() - pstyle.border_width.horizontal()).max(1.0);
+    let gap = declared_len(dom, sheets, parent, "gap", pstyle.font_size).unwrap_or(0.0).max(0.0);
+    let cols = grid_columns(&declared_string(dom, sheets, parent, "grid-template-columns")
+        .unwrap_or_default(), content_width, gap);
+    let mut items: Vec<FlexItem> = Vec::new();
+    for (item_index, child) in dom.nodes[parent].children.clone().into_iter().enumerate() {
+        let ferrum_html::NodeKind::Element { tag, .. } = &dom.nodes[child].kind else { continue };
+        let tag = tag.clone();
+        let style = child_style(dom, sheets, child, &pstyle);
+        if style.display == Display::None { continue; }
+        let box_start = l.boxes.len();
+        let run_start = l.runs.len();
+        let col_width = cols[item_index % cols.len()];
+        let w = declared_len(dom, sheets, child, "width", style.font_size).or(style.width)
+            .unwrap_or(col_width).max(1.0);
+        let (h, idx) = if is_control(Some(&tag)) {
+            let (_, h) = control_size(dom, sheets, child, &style, w);
+            let (idx, _) = make_control_box(l, dom, sheets, child, &style, 0.0, 0.0, w, h);
+            (h, idx)
+        } else {
+            let idx = l.push_box(Box {
+                node: Some(child), x: 0.0, y: 0.0, width: w, height: 0.0,
+                style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
+            });
+            let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None);
+            let h = declared_len(dom, sheets, child, "height", style.font_size).or(style.height)
+                .unwrap_or(content_h + style.padding.vertical() + style.border_width.vertical()).max(1.0);
+            l.boxes[idx].height = h;
+            (h, idx)
+        };
+        items.push(FlexItem {
+            idx, w, h, boxes: (box_start + 1)..l.boxes.len(),
+            runs: run_start..l.runs.len(), grow: 0.0,
+        });
+    }
+    if items.is_empty() { return (0.0, x); }
+    let n = cols.len();
+    let row_count = (items.len() + n - 1) / n;
+    let mut row_heights = vec![0.0f32; row_count];
+    for (i, item) in items.iter().enumerate() {
+        row_heights[i / n] = row_heights[i / n].max(item.h);
+    }
+    let mut cy = inner_y;
+    for (i, item) in items.iter().enumerate() {
+        let row = i / n;
+        let col = i % n;
+        let col_offset = cols.iter().take(col).fold(0.0f32, |acc, c| acc + c);
+        let cx = x + col_offset + gap * col as f32;
+        let by = cy;
+        l.boxes[item.idx].x = cx;
+        l.boxes[item.idx].y = by;
+        for j in item.boxes.clone() { l.boxes[j].x += cx; l.boxes[j].y += by; }
+        for j in item.runs.clone() { l.runs[j].x += cx; l.runs[j].y += by; }
+        if col + 1 == n {
+            cy += row_heights[row] + gap;
+        }
+    }
+    let total = row_heights.iter().sum::<f32>() + gap * (row_count - 1) as f32;
+    (total, x)
+}
+
 fn layout_children(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], parent: NodeId,
     start_x: f32, start_y: f32, available: f32, parent_idx: usize,
@@ -666,6 +987,9 @@ fn layout_children(
     let mut y = inner_y;
     let x = start_x + pstyle.padding.left + pstyle.border_width.left;
     let content_width = (available - pstyle.padding.horizontal() - pstyle.border_width.horizontal()).max(1.0);
+    if declared_string(dom, sheets, parent, "display").as_deref() == Some("grid") {
+        return layout_grid_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx);
+    }
     if pstyle.display == Display::Flex {
         return layout_flex_children(l, dom, sheets, parent, start_x, start_y, available, parent_idx);
     }
@@ -692,6 +1016,18 @@ fn layout_children(
                         let w = measure_styled(&text, style.font_size, style.font_weight >= 600);
                         let th = line_height(&style);
                         let ry = *y + (line.height - th) * 0.5 + (th - style.font_size) * 0.75;
+                        if let Some((dx, dy, _, shadow_color)) = declared_string(dom, sheets, parent, "text-shadow")
+                            .and_then(|v| parse_shadow(&v)) {
+                            let sx = cursor + li.x_offset + dx;
+                            let sy = ry + dy;
+                            let si = l.runs.len();
+                            l.runs.push(Run {
+                                text: text.clone(), x: sx, y: sy, width: w, height: th,
+                                style: ComputedStyle { color: scale_alpha(shadow_color, 0.45), ..style.clone() },
+                                node,
+                            });
+                            l.boxes[parent_idx].runs.push(si);
+                        }
                         let idx = l.runs.len();
                         l.runs.push(Run { text, x: cursor + li.x_offset, y: ry, width: w, height: th, style, node });
                         l.boxes[parent_idx].runs.push(idx);
@@ -783,7 +1119,7 @@ fn layout_children(
                 if tag == "table" {
                     let table_idx = l.push_box(Box {
                         node: Some(child), x: box_x, y: box_y, width: box_width, height: 0.0,
-                        style: style.clone(), children: Vec::new(), runs: Vec::new(),
+                        style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
                     });
                     l.boxes[parent_idx].children.push(table_idx);
                     let ix = box_x + style.padding.left + style.border_width.left;
@@ -795,23 +1131,48 @@ fn layout_children(
                     continue;
                 }
 
-                // A cheap soft shadow: one translucent box behind elevated cards.
-                let shadow = if (style.background >> 24) != 0 && style.border_radius > 0.0 {
+                // Soft shadow: several translucent boxes behind elevated cards.
+                let mut shadows: Vec<usize> = Vec::new();
+                if let Some((sx, sy, blur, color)) = declared_string(dom, sheets, child, "box-shadow")
+                    .and_then(|v| parse_shadow(&v)) {
+                    for layer in (1..=3).rev() {
+                        let scale = layer as f32 / 3.0;
+                        let mut shadow_style = ComputedStyle::default();
+                        shadow_style.display = Display::None;
+                        shadow_style.background = scale_alpha(color, 0.06 + (3 - layer) as f32 * 0.05);
+                        shadows.push(l.push_box(Box {
+                            node: None,
+                            x: box_x + sx * scale, y: box_y + sy * scale,
+                            width: box_width + blur * (1.0 - scale) * 0.6, height: 0.0,
+                            style: shadow_style, children: Vec::new(), runs: Vec::new(), z_index: 0,
+                        }));
+                    }
+                } else if (style.background >> 24) != 0 && style.border_radius > 0.0 {
                     let mut shadow_style = ComputedStyle::default();
                     shadow_style.display = Display::None;
                     shadow_style.background = 0x3300_0000;
-                    Some(l.push_box(Box {
+                    shadows.push(l.push_box(Box {
                         node: None, x: box_x + 3.0, y: box_y + 4.0,
                         width: box_width, height: 0.0,
-                        style: shadow_style, children: Vec::new(), runs: Vec::new(),
-                    }))
-                } else { None };
+                        style: shadow_style, children: Vec::new(), runs: Vec::new(), z_index: 0,
+                    }));
+                }
 
                 let idx = l.push_box(Box {
                     node: Some(child), x: box_x, y: box_y, width: box_width, height: 0.0,
-                    style: style.clone(), children: Vec::new(), runs: Vec::new(),
+                    style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
                 });
                 l.boxes[parent_idx].children.push(idx);
+                l.boxes[idx].z_index = declared_len(dom, sheets, child, "z-index", style.font_size)
+                    .unwrap_or(0.0) as i32;
+                let bg_index = extract_url(&style.background_image).map(|url| {
+                    let i = l.background_images.len();
+                    l.background_images.push(BackgroundImage {
+                        url: url.to_string(), node: child,
+                        x: box_x, y: box_y, width: box_width, height: 1.0,
+                    });
+                    i
+                });
                 let runs_before = l.runs.len();
                 let (h, _) = layout_children(l, dom, sheets, child, box_x, box_y, box_width, idx, prefix);
                 let declared_height = declared_len(dom, sheets, child, "height", style.font_size);
@@ -819,9 +1180,12 @@ fn layout_children(
                     .unwrap_or(h + style.padding.vertical() + style.border_width.vertical())
                     .max(1.0);
                 l.boxes[idx].height = final_h;
-                if let Some(s) = shadow {
-                    l.boxes[s].width = box_width;
-                    l.boxes[s].height = final_h;
+                let border_style = declared_string(dom, sheets, child, "border-style").unwrap_or_default();
+                let dashed = matches!(border_style.as_str(), "dashed" | "dotted");
+                if dashed { l.boxes[idx].style.border_width = Edge::default(); }
+                if let Some(i) = bg_index { l.background_images[i].height = final_h; }
+                for s in &shadows {
+                    l.boxes[*s].height = final_h;
                 }
                 // `draw_box` only paints axis-aligned rectangles. Approximate
                 // border-radius by masking the four corners with the parent's
@@ -847,10 +1211,14 @@ fn layout_children(
                             cover.background = parent_bg;
                             l.push_box(Box {
                                 node: None, x: cx, y: cy, width: wi, height: step,
-                                style: cover, children: Vec::new(), runs: Vec::new(),
+                                style: cover, children: Vec::new(), runs: Vec::new(), z_index: 0,
                             });
                         }
                     }
+                }
+                if dashed {
+                    emit_dashed_border(l, box_x, box_y, box_width, final_h,
+                        style.border_color, border_style == "dotted", style.border_width.top.max(1.0));
                 }
                 if rel_dx != 0.0 || rel_dy != 0.0 {
                     for b in l.boxes[idx..].iter_mut() { b.x += rel_dx; b.y += rel_dy; }
@@ -935,7 +1303,7 @@ fn collect_inline(
             let (w, h) = atomic_size(dom, sheets, node, &style, available);
             let idx = l.push_box(Box {
                 node: Some(node), x: 0.0, y: 0.0, width: w, height: h,
-                style: style.clone(), children: Vec::new(), runs: Vec::new(),
+                style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
             });
             let run_start = l.runs.len();
             let box_start = l.boxes.len();
@@ -964,6 +1332,22 @@ fn atomic_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedS
     let declared_w = declared_len(dom, sheets, node, "width", style.font_size);
     let css_width = declarations(dom, sheets, node).into_iter().rev()
         .find(|(k, _)| k == "width").map(|(_, v)| v);
+    if dom.tag(node) == Some("img") {
+        let fit = declared_string(dom, sheets, node, "object-fit").unwrap_or_default();
+        if fit == "contain" || fit == "cover" {
+            let iw = attr_dim("width").unwrap_or(120.0);
+            let ih = attr_dim("height").unwrap_or(90.0);
+            let tw = declared_w.or(style.width).or(attr_dim("width")).unwrap_or(iw);
+            let th = declared_len(dom, sheets, node, "height", style.font_size)
+                .or(style.height).or(attr_dim("height")).unwrap_or(ih);
+            let scale = if fit == "contain" {
+                (tw / iw).min(th / ih)
+            } else {
+                (tw / iw).max(th / ih)
+            };
+            return ((iw * scale).max(1.0), (ih * scale).max(1.0));
+        }
+    }
     let w = percent(dom.attr(node, "width"), available)
         .or_else(|| percent(css_width.as_deref(), available))
         .or(declared_w)
@@ -1402,6 +1786,156 @@ mod tests {
     }
 
     #[test]
+    fn overflow_hidden_clips_descendants() {
+        let sheets = vec![ferrum_css::parse(".clip{width:100px;height:40px;overflow:hidden}")];
+        let dom = ferrum_html::parse(
+            "<html><body><h1>заголовок вне клипа</h1><div class='clip'><div style='width:300px;height:120px;background:#ff0000'>очень длинный текст который должен обрезаться</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let inner = l.boxes.iter().find(|b| b.style.background == 0xffff_0000).unwrap();
+        assert!(inner.width <= 100.0 && inner.height <= 40.0,
+            "child escaped the clip rect: {}x{}", inner.width, inner.height);
+        assert!(l.runs.iter().filter(|r| r.text.contains("длинный")).all(|r| r.width <= 100.0));
+        assert!(l.runs.iter().any(|r| r.text.contains("заголовок")), "runs outside the clip must survive");
+    }
+
+    #[test]
+    fn object_fit_keeps_aspect_ratio() {
+        let dom = ferrum_html::parse(
+            "<html><body><img width='200' height='100' style='width:100px;height:100px;object-fit:contain'>\
+             <img width='200' height='100' style='width:100px;height:100px;object-fit:cover'></body></html>",
+        );
+        let l = layout(&dom, &[], 400.0);
+        let imgs: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("img"))).collect();
+        assert_eq!(imgs.len(), 2);
+        assert!((imgs[0].width - 100.0).abs() < 0.1 && (imgs[0].height - 50.0).abs() < 0.1,
+            "contain should be 100x50: {:?}", (imgs[0].width, imgs[0].height));
+        assert!(imgs[1].width > imgs[0].width && imgs[1].height >= 40.0,
+            "cover should fill the slot (and be clipped by the parent): {:?}", (imgs[1].width, imgs[1].height));
+    }
+
+    #[test]
+    fn basic_grid_places_items_in_columns() {
+        let sheets = vec![ferrum_css::parse(
+            ".grid{display:grid;grid-template-columns:repeat(3, 60px);gap:10px}.grid div{height:20px}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='grid'><div>a</div><div>b</div><div>c</div><div>d</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 500.0);
+        let items: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("div") && dom.attr(n, "class").is_none()))
+            .collect();
+        assert_eq!(items.len(), 4);
+        assert!(items[0].x < items[1].x && items[1].x < items[2].x);
+        assert!(items[3].y > items[0].y && items[3].x == items[0].x, "grid should wrap to next row");
+        assert!(items.iter().all(|b| (b.width - 60.0).abs() < 0.1),
+            "grid cells must use column widths: {:?}", items.iter().map(|b| b.width).collect::<Vec<_>>());
+        let grid = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.attr(n, "class") == Some("grid"))).unwrap();
+        assert!((grid.height - 50.0).abs() < 5.0, "grid height: {}", grid.height);
+    }
+
+    #[test]
+    fn ellipsis_marks_truncated_text() {
+        let sheets = vec![ferrum_css::parse(
+            ".clip{width:60px;height:30px;overflow:hidden;text-overflow:ellipsis}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='clip'>очень длинный текст</div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 200.0);
+        assert!(l.runs.iter().any(|r| r.text.ends_with('…')), "ellipsis missing: {:?}", run_texts(&l));
+    }
+
+    #[test]
+    fn overflow_auto_does_not_clip() {
+        let sheets = vec![ferrum_css::parse(".scroll{width:100px;height:40px;overflow:auto}")];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='scroll'><div style='width:300px;height:120px'>long</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let inner = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.attr(n, "style").is_some())).unwrap();
+        assert_eq!(inner.width, 300.0, "overflow:auto must not clip");
+    }
+
+    #[test]
+    fn short_hex_colors_are_expanded() {
+        let sheets = vec![ferrum_css::parse(".card{background:#fff;color:#123}")];
+        let dom = ferrum_html::parse("<html><body><div class='card'>card</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        let card = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.attr(n, "class") == Some("card"))).unwrap();
+        assert_eq!(card.style.background, 0xffff_ffff);
+        assert_eq!(card.style.color, 0xff11_2233);
+    }
+
+    #[test]
+    fn opacity_scales_box_colors() {
+        let sheets = vec![ferrum_css::parse(".ghost{opacity:0.5;background:#ffffff;color:#000000}")];
+        let dom = ferrum_html::parse("<html><body><div class='ghost'>призрак</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        let box_ = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.attr(n, "class") == Some("ghost"))).unwrap();
+        assert_eq!(box_.style.background >> 24, 128, "opacity must fade background");
+        assert_eq!(box_.style.color >> 24, 128, "opacity must fade text colour");
+    }
+
+    #[test]
+    fn text_shadow_adds_offset_run() {
+        let sheets = vec![ferrum_css::parse(".sh{text-shadow:2px 2px #000000}")];
+        let dom = ferrum_html::parse("<html><body><div class='sh'>TEXT</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        let runs: Vec<&Run> = l.runs.iter().filter(|r| r.text == "TEXT").collect();
+        assert_eq!(runs.len(), 2, "expected a shadow run and a main run");
+        assert!(runs[0].x > runs[1].x && runs[0].y > runs[1].y, "shadow must be offset");
+        assert!((runs[0].style.color >> 24) < 255);
+    }
+
+    #[test]
+    fn box_shadow_emits_layers() {
+        let sheets = vec![ferrum_css::parse(".card{box-shadow:0 6px 18px #000000;background:#ffffff}")];
+        let dom = ferrum_html::parse("<html><body><div class='card'>card</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        let layers = l.boxes.iter().filter(|b| b.node.is_none() && (b.style.background >> 24) != 0
+            && b.height > 0.0).count();
+        assert!(layers >= 3, "box-shadow layers missing: {layers}");
+    }
+
+    #[test]
+    fn dashed_border_is_built_from_segments() {
+        let sheets = vec![ferrum_css::parse(".dash{border:2px solid #000000;border-style:dashed;width:100px;height:40px}")];
+        let dom = ferrum_html::parse("<html><body><div class='dash'>x</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        let card = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.attr(n, "class") == Some("dash"))).unwrap();
+        assert_eq!(card.style.border_width.top, 0.0, "solid border must be replaced");
+        let dashes = l.boxes.iter().filter(|b| b.node.is_none() && b.style.background == 0xff00_0000
+            && b.height <= 2.1 && b.width <= 6.1).count();
+        assert!(dashes >= 10, "dashed segments missing: {dashes}");
+    }
+
+    #[test]
+    fn background_image_is_exposed_to_host() {
+        let sheets = vec![ferrum_css::parse(".bg{background-image:url(bg.png);width:100px;height:40px}")];
+        let dom = ferrum_html::parse("<html><body><div class='bg'>photo</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        assert_eq!(l.background_images.len(), 1);
+        let bg = &l.background_images[0];
+        assert_eq!(bg.url, "bg.png");
+        assert_eq!((bg.width, bg.height), (100.0, 40.0));
+    }
+
+    #[test]
+    fn z_index_orders_boxes() {
+        let dom = ferrum_html::parse(
+            "<html><body><div style='z-index:5'>сверху</div><div>снизу</div></body></html>",
+        );
+        let l = layout(&dom, &[], 300.0);
+        let top = l.boxes.iter().position(|b| b.node.is_some_and(|n| dom.text_content(n).trim() == "сверху")).unwrap();
+        let bottom = l.boxes.iter().position(|b| b.node.is_some_and(|n| dom.text_content(n).trim() == "снизу")).unwrap();
+        assert_eq!(l.boxes[top].z_index, 5);
+        assert!(bottom < top, "higher z-index box must be painted later");
+    }
+
+    #[test]
     fn letter_spacing_widens_text() {
         let sheets = vec![ferrum_css::parse(".sp{letter-spacing:4px}")];
         let dom = ferrum_html::parse(
@@ -1501,4 +2035,5 @@ mod tests {
         assert!(covers >= 16, "rounded corners were not masked: {covers}");
     }
 }
+
 

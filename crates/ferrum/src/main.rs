@@ -18,6 +18,7 @@ struct Options {
     headless: bool,
     screenshot: Option<String>,
     dump_dom: bool,
+    dump_text: bool,
     insecure: bool,
     width: usize,
     height: usize,
@@ -26,19 +27,20 @@ struct Options {
 fn parse_args() -> Options {
     let mut o = Options {
         url: "ferrum://home".into(), headless: false, screenshot: None,
-        dump_dom: false, insecure: false, width: 1024, height: 768,
+        dump_dom: false, dump_text: false, insecure: false, width: 1024, height: 768,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--headless" => o.headless = true,
             "--dump-dom" => o.dump_dom = true,
+            "--dump-text" => o.dump_text = true,
             "--insecure" => o.insecure = true,
             "--screenshot" => o.screenshot = args.next(),
             "--width" => { if let Some(v) = args.next() { o.width = v.parse().unwrap_or(1024); } }
             "--height" => { if let Some(v) = args.next() { o.height = v.parse().unwrap_or(768); } }
             "--help" => {
-                println!("ferrum [options] [url]\n  --headless       render without a window\n  --screenshot P   write PNG\n  --dump-dom       print serialized DOM\n  --insecure       skip certificate checks\n  --width N        viewport width\n  --height N       viewport height");
+                println!("ferrum [options] [url]\n  --headless       render without a window\n  --screenshot P   write PNG\n  --dump-dom       print serialized DOM\n  --dump-text      print laid-out text runs\n  --insecure       skip certificate checks\n  --width N        viewport width\n  --height N       viewport height");
                 std::process::exit(0);
             }
             _ if a.starts_with('-') => eprintln!("unknown option {a}"),
@@ -56,6 +58,7 @@ struct Page {
     sheets: Vec<Stylesheet>,
     layout: Layout,
     images: HashMap<usize, Image>,
+    bg_images: HashMap<usize, Image>,
     html: String,
 }
 
@@ -68,7 +71,7 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     Page {
         url: Url::parse(url).unwrap_or_else(|_| Url::parse("about:blank").unwrap()),
         title, dom, scripts: Vec::new(), sheets: Vec::new(), layout,
-        images: HashMap::new(), html: html.to_string(),
+        images: HashMap::new(), bg_images: HashMap::new(), html: html.to_string(),
     }
 }
 
@@ -165,9 +168,25 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width); }
 
     let layout = layout(&interp.dom, &interp.sheets, width);
+    let mut bg_images = HashMap::new();
+    let mut bg_handles = Vec::new();
+    for (idx, bg) in layout.background_images.iter().enumerate() {
+        if let Ok(u) = base.join(&bg.url) {
+            let mut bg_client = client.clone();
+            let text = u.to_string();
+            bg_handles.push((idx, std::thread::spawn(move || bg_client.get(&text))));
+        }
+    }
+    for (idx, handle) in bg_handles {
+        if let Ok(Ok(r)) = handle.join() {
+            if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
+                bg_images.insert(idx, img);
+            }
+        }
+    }
     let title = interp.dom.title();
     Ok(Page {
-        url: base, title, dom: interp.dom, scripts, sheets, layout, images, html,
+        url: base, title, dom: interp.dom, scripts, sheets, layout, images, bg_images, html,
     })
 }
 
@@ -201,6 +220,14 @@ fn render_page(page: &Page, width: usize, height: usize, address: &str, browser:
     let oy = if browser { TOOLBAR_H } else { 0 };
     for b in &page.layout.boxes {
         draw_box(&mut r, page, b, oy);
+    }
+    for (idx, bg) in page.layout.background_images.iter().enumerate() {
+        if let Some(img) = page.bg_images.get(&idx) {
+            let w = bg.width.max(1.0) as usize;
+            let h = bg.height.max(1.0) as usize;
+            let scaled = img.resize_nearest(w, h);
+            r.image(bg.x as i32, bg.y as i32 + oy, &scaled);
+        }
     }
     for run in &page.layout.runs {
         let color = run.style.color;
@@ -263,6 +290,12 @@ fn main() {
     match load_page(&mut client, &opts.url, (opts.width - 16) as f32) {
         Ok(mut page) => {
             if opts.dump_dom { println!("{}", page.dom.serialize(page.dom.root)); }
+            if opts.dump_text {
+                for run in &page.layout.runs {
+                    if !run.text.trim().is_empty() { print!("{} ", run.text); }
+                }
+                println!();
+            }
             if opts.headless || opts.screenshot.is_some() {
                 let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false, false, false);
                 if let Some(path) = &opts.screenshot {

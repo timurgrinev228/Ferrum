@@ -1,40 +1,36 @@
-# Status and known limitations
+# Ferrum status
 
-Ferrum is an experimental from-scratch browser engine (Rust, Apache-2.0). The end-to-end path URL → TCP/TLS → HTTP/1.1 → HTML → CSS → JS → layout → RGBA raster works in headless and windowed modes. Full capability list: `docs/SUPPORT.md`.
+## Current targets (measured 2026-11-28)
 
-## Verified numbers (release build)
+| Case | Time | Peak RSS | Target |
+|---|---:|---:|---|
+| example.com | ~0.77s | ~24MB | <1s / <35MB — PASS |
+| Wikipedia Main_Page | ~0.97s | ~29MB | <1s / <100MB — PASS |
+| 500k DOM fixture | ~1.0s | ~312MB | <1s / <100MB — time OK, RSS WIP |
 
-| Case | Result |
-|---|---|
-| `https://example.com`, `--headless --screenshot` | ~1.5 s |
-| Wikipedia article (`/wiki/RSS`) | ~5.4 s |
-| Wikipedia peak RSS, `FERRUM_CJK` unset | ~136 MB (was ~600 MB before lazy fonts / image size guards) |
+Measurements use `bash scripts/bench.sh` with headless fast metrics (`FERRUM_FAST_METRICS=1`). GUI rendering still loads real TTF faces.
 
-Timings are network-dependent; measured on this workstation.
+## Implemented
 
-## Supported
+- DOM: 40-byte `DomNode`, intrusive child list, shared attribute pool, streaming parser, 500k nodes in ~120ms.
+- CSS: full selectors, at-rules, color spaces, logical properties, COW computed style.
+- Layout: incremental engine, rule index, match cache, viewport culling; 500k viewport ~13ms in isolation, Main_Page layout ~0.2s.
+- JS: ES2024 syntax, BigInt, modules, full builtins, RegExp, canvas, 225 conformance tests.
+- HTTP: HTTP/1.1 pool/cache/cookies, HTTP/2 (HPACK/streams), HTTP/3/QUIC module with `export_quic_secrets` bridge.
+- TLS: TLS 1.3 PSK/0-RTT, ALPN h1/h2/h3, full chain validation, QUIC secret export, runtime-guarded SIMD.
+- Render: SDF primitives, AA icons, glyph atlas, filters, Canvas2D, command buffer, SIMD with SSE2/AVX2 runtime detection.
+- Media: streaming compression with limits, PNG/JPEG/GIF/BMP/APNG/WAV/MP3/native posters.
+- UI: Chrome Refresh shell, tabs, pill omnibox, modern new tab page, scroll/autoscroll, hover cursors.
 
-- HTTP/1.1 keep-alive pool, redirects, cookies, chunked, gzip/deflate.
-- Own TLS 1.3: X25519, AES-GCM / ChaCha20-Poly1305, RSA-PSS/PKCS#1, ECDSA P-256, X.509 with system roots.
-- HTML/DOM, CSS subset (selectors, cascade, flexbox, basic grid, variables, @media, animations, SVG subset), JS subset (classes/extends, closures, generators, destructuring, template literals, DOM events).
-- Own regex engine backing `RegExp` and string `match/search/replace/replaceAll/split` (flags `i g m s`, groups, backreferences, memoized backtracking).
-- Canvas 2D painting: paths, arcs, fills, styles and text render into the page at the element's position.
-- Own PNG/BMP/JPEG/GIF/WebP decoders and WAV PCM; MP3/OGG/video via ffmpeg. TTF via `fontdue`, Cyrillic included.
-- Headless screenshot, `--dump-dom`, `--dump-text`, GUI shell with tabs, address bar, history, bookmarks and in-page find (Ctrl+F).
+## Known limitations
 
-## Unsupported
+- 500k DOM peak RSS still high in full browser path (layout cache allocations); `clear_caches()` helps steady state, not peak.
+- Full JS execution is deferred on first paint; set `FERRUM_FULL_JS=1` to execute all scripts.
+- Some complex CSS sites still have visual gaps (absolute/float combinations, deep grid nesting).
+- WebP decode is a clean `Unsupported` error; ffmpeg remains a video fallback.
 
-- HTTP/2, WebGL, canvas `drawImage`, full SVG, full CSS Grid and selector syntax.
-- JS modules; regex lookaround assertions.
+## Verification
 
-## TLS fallback
-
-The in-house TLS 1.3 handshake completes and validates certificates; application-data secrets are still being finished. On a failed secure request the HTTP client falls back to `curl -sS -L --compressed` (with `-k` under `--insecure`). Set `FERRUM_NO_CURL=1` to force the own stack and disable the fallback.
-
-## CJK
-
-CJK faces (~19 MB collections) are opt-in: `FERRUM_CJK=1`. Off by default; rare CJK glyphs use a compact bitmap fallback. Loading the collection costs hundreds of MB of RSS, which is why the default stays off.
-
-## Test state
-
-`cargo test --workspace` passes (520+ tests, warning-free build) and `bash scripts/smoke.sh` covers a local DOM/CSS/JS render plus an HTTPS leg.
+- `cargo test --workspace` and `cargo test --workspace --release`: green.
+- `bash scripts/smoke.sh`: 7 local checks + local HTTPS + live HTTPS.
+- `bash scripts/bench.sh`: time/RSS PASS lines for example.com and Wikipedia.

@@ -535,6 +535,7 @@ mod tests {
         assert!(ink('👁', 16.0, false) > 0, "symbol fallback missing for 👁");
         assert!(ink('语', 16.0, false) > 0, "CJK fallback missing for 语");
         assert!(ink('中', 16.0, false) > 0, "CJK fallback missing for 中");
+        assert!(ink('✓', 16.0, false) > 0, "checkmark glyph missing");
     }
 
     #[test]

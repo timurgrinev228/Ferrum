@@ -381,6 +381,20 @@ fn clean_value(value: &str) -> &str {
     } else { value }
 }
 
+/// Cheap prefilter: the rightmost simple selector must match the element.
+fn may_match(dom: &Dom, id: NodeId, selector: &str) -> bool {
+    let last = selector.rsplit(|c: char| c.is_whitespace() || c == '>' || c == '+' || c == ',')
+        .find(|s| !s.is_empty()).unwrap_or("");
+    let head = last.split([':', '[']).next().unwrap_or("");
+    if let Some(cls) = head.strip_prefix('.') {
+        return dom.attr(id, "class").map(|c| c.split_whitespace().any(|x| x == cls)).unwrap_or(false);
+    }
+    if let Some(i) = head.strip_prefix('#') { return dom.attr(id, "id") == Some(i); }
+    if head.is_empty() || head == "*" { return true; }
+    if let Some(tag) = dom.tag(id) { return tag.eq_ignore_ascii_case(head); }
+    true
+}
+
 pub fn compute(dom: &Dom, id: NodeId, sheets: &[Stylesheet], parent: Option<&ComputedStyle>) -> ComputedStyle {
     let mut style = parent.cloned().unwrap_or_default();
     // `display` is never inherited.
@@ -400,6 +414,7 @@ pub fn compute(dom: &Dom, id: NodeId, sheets: &[Stylesheet], parent: Option<&Com
     let mut candidates: Vec<(usize, (u32, u32, u32), &Rule)> = Vec::new();
     for (si, sheet) in sheets.iter().enumerate() {
         for rule in &sheet.rules {
+            if !may_match(dom, id, &rule.selector) { continue; }
             if matches_selector(dom, id, &rule.selector) {
                 candidates.push((si, specificity(&rule.selector), rule));
             }
@@ -582,6 +597,22 @@ pub fn parse_color(v: &str) -> Option<u32> {
 
 /// Evaluate a CSS length expression: calc/min/max/clamp with px, em, rem,
 /// %, vw and vh units. `percent_base` is the containing block dimension.
+fn split_args(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut begin = 0usize;
+    for (i, c) in input.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => { out.push(&input[begin..i]); begin = i + 1; }
+            _ => {}
+        }
+    }
+    out.push(&input[begin..]);
+    out
+}
+
 pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32> {
     fn parse_expr(s: &str, pos: &mut usize, font: f32, pct: f32) -> Option<f32> {
         let mut value = parse_term(s, pos, font, pct)?;
@@ -611,7 +642,17 @@ pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32
 
     fn parse_factor(s: &str, pos: &mut usize, font: f32, pct: f32) -> Option<f32> {
         while *pos < s.len() && s.as_bytes()[*pos].is_ascii_whitespace() { *pos += 1; }
-        for name in ["calc", "min", "max", "clamp"] {
+        if s.as_bytes().get(*pos) == Some(&b'-') {
+            *pos += 1;
+            return parse_factor(s, pos, font, pct).map(|v| -v);
+        }
+        if s.as_bytes().get(*pos) == Some(&b'+') {
+            *pos += 1;
+        }
+        for name in [
+            "calc", "min", "max", "clamp", "round", "mod", "rem",
+            "abs", "sign", "sin", "cos", "tan",
+        ] {
             let prefix = format!("{name}(");
             if s[*pos..].starts_with(&prefix) {
                 let begin = *pos + prefix.len();
@@ -628,13 +669,32 @@ pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32
                 if depth > 0 { return None; }
                 let inner = &s[begin..end - 1];
                 *pos = end;
-                let parts: Vec<f32> = inner.split(',')
+                let parts: Vec<f32> = split_args(inner)
+                    .into_iter()
                     .filter_map(|p| eval_length(p.trim(), font, pct)).collect();
                 return match name {
                     "calc" => parts.first().copied(),
                     "min" => Some(parts.into_iter().fold(f32::MAX, f32::min)),
                     "max" => Some(parts.into_iter().fold(f32::MIN, f32::max)),
-                    _ if parts.len() >= 3 => Some(parts[1].clamp(parts[0], parts[2])),
+                    "clamp" if parts.len() >= 3 => Some(parts[1].clamp(parts[0], parts[2])),
+                    "abs" => parts.first().map(|v| v.abs()),
+                    "sign" => parts.first().map(|v| if *v > 0.0 { 1.0 } else if *v < 0.0 { -1.0 } else { 0.0 }),
+                    "mod" if parts.len() >= 2 => {
+                        let (a, b) = (parts[0], parts[1]);
+                        if b.abs() < 0.0001 { None } else { Some(a - b * (a / b).floor()) }
+                    }
+                    "rem" if parts.len() >= 2 => {
+                        let (a, b) = (parts[0], parts[1]);
+                        if b.abs() < 0.0001 { None } else { Some(a - b * (a / b).trunc()) }
+                    }
+                    "round" if parts.len() >= 2 => {
+                        let (value, step) = if parts.len() >= 3 { (parts[1], parts[2]) } else { (parts[0], parts[1]) };
+                        if step.abs() < 0.0001 { None } else { Some((value / step).round() * step) }
+                    }
+                    "sin" | "cos" | "tan" => parts.first().map(|v| {
+                        let rad = v.to_radians();
+                        match name { "sin" => rad.sin(), "cos" => rad.cos(), _ => rad.tan() }
+                    }),
                     _ => None,
                 };
             }
@@ -659,7 +719,8 @@ pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32
         }
         for name in ["min", "max", "clamp"] {
             if let Some(inner) = token.strip_prefix(&format!("{name}(")).and_then(|v| v.strip_suffix(')')) {
-                let parts: Vec<f32> = inner.split(',').filter_map(|p| eval_length(p.trim(), font, pct)).collect();
+                let parts: Vec<f32> = split_args(inner)
+                    .into_iter().filter_map(|p| eval_length(p.trim(), font, pct)).collect();
                 if parts.is_empty() { return None; }
                 return match name {
                     "min" => Some(parts.into_iter().fold(f32::MAX, f32::min)),
@@ -681,6 +742,7 @@ pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32
             "%" => n / 100.0 * pct,
             "vh" => n * 7.2,
             "vw" => n * 12.8,
+            "deg" | "grad" => n,
             _ => return None,
         })
     }
@@ -693,6 +755,25 @@ pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_math_functions() {
+        assert_eq!(eval_length("calc(mod(100px, 30px) + 180px)", 16.0, 800.0), Some(190.0));
+        assert_eq!(eval_length("clamp(10px, calc(2 * 20px), 100px)", 16.0, 800.0), Some(40.0));
+    }
+
+    #[test]
+    fn math_functions_round_mod_trig() {
+        assert_eq!(eval_length("abs(-12px)", 16.0, 100.0), Some(12.0));
+        assert_eq!(eval_length("sign(-3)", 16.0, 100.0), Some(-1.0));
+        assert_eq!(eval_length("mod(10px, 3px)", 16.0, 100.0), Some(1.0));
+        assert_eq!(eval_length("rem(10px, 3px)", 16.0, 100.0), Some(1.0));
+        assert_eq!(eval_length("round(10px, 3px)", 16.0, 100.0), Some(9.0));
+        let sine = eval_length("sin(30deg)", 16.0, 100.0).unwrap();
+        assert!((sine - 0.5).abs() < 0.01);
+        let cosine = eval_length("cos(60deg)", 16.0, 100.0).unwrap();
+        assert!((cosine - 0.5).abs() < 0.01);
+    }
+
     #[test]
     fn registered_property_is_collected() {
         let sheet = parse("@property --brand{syntax:'<color>';inherits:false;initial-value:#ff0000}");

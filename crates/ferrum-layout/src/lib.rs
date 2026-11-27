@@ -271,6 +271,15 @@ pub struct FilterRequest {
 }
 
 #[derive(Clone, Debug)]
+pub struct AnchorRequest {
+    pub node: NodeId,
+    pub name: String,
+    pub target: Option<NodeId>,
+    pub edge: String,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+}
+
+#[derive(Clone, Debug)]
 pub struct ViewTransitionRequest {
     pub node: NodeId,
     pub name: String,
@@ -291,6 +300,12 @@ pub struct ScrollRequest {
     pub x: f32, pub y: f32, pub width: f32, pub height: f32,
     pub behavior: String,
     pub margin_top: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SvgForeignObject {
+    pub node: NodeId,
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -325,8 +340,10 @@ pub struct Layout {
     pub blends: Vec<BlendRequest>,
     pub scrolls: Vec<ScrollRequest>,
     pub svg_paints: Vec<SvgPaintRequest>,
+    pub foreign_objects: Vec<SvgForeignObject>,
     pub image_sources: Vec<ImageSourceRequest>,
     pub view_transitions: Vec<ViewTransitionRequest>,
+    pub anchors: Vec<AnchorRequest>,
     pub animations: Vec<AnimationRequest>,
     pub animation_states: Vec<AnimationState>,
     pub scroll_snaps: Vec<ScrollSnapRequest>,
@@ -430,6 +447,7 @@ fn resolve_vars(value: &str, vars: &HashMap<String, String>) -> String {
 
 fn apply_vars(style: &mut ComputedStyle, declarations: &[(String, String)], vars: &HashMap<String, String>) {
     for (k, v) in declarations {
+        if !matches!(k.as_str(), "background" | "background-color" | "color" | "border-color" | "border") { continue; }
         let resolved = resolve_vars(v, vars);
         let color = parse_css_color(resolved.trim());
         match k.as_str() {
@@ -695,8 +713,14 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
     style
 }
 
-/// All declarations that apply to a node, in source order (sheets then inline).
+thread_local! {
+    static DECL_CACHE: std::cell::RefCell<std::collections::HashMap<(NodeId, u32), Vec<(String, String)>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, String)> {
+    let cache_key = (node, ACTIVE_CONTAINER_WIDTH.get().to_bits());
+    if let Some(cached) = DECL_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) { return cached; }
     let mut out = Vec::new();
     for sheet in sheets {
         for rule in &sheet.rules {
@@ -711,6 +735,7 @@ fn declarations(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> Vec<(String, 
     if let Some(inline) = dom.attr(node, "style") {
         out.extend(ferrum_css::parse_declarations_public(inline));
     }
+    DECL_CACHE.with(|c| { c.borrow_mut().insert(cache_key, out.clone()); });
     out
 }
 
@@ -889,6 +914,75 @@ fn transform_origin(value: &str, w: f32, h: f32) -> (f32, f32) {
         }
     };
     (resolve(parts.first(), w), resolve(parts.get(1), h))
+}
+
+fn anchor_value(raw: &str) -> Option<(String, f32)> {
+    let start = raw.find("anchor(")?;
+    let inner = &raw[start + 7..];
+    let end = inner.find(')')?;
+    let parts: Vec<&str> = inner[..end].split(',').map(str::trim).collect();
+    let edge = parts.first()?.to_string();
+    let offset = parts.get(1)
+        .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+        .unwrap_or(0.0);
+    Some((edge, offset))
+}
+
+fn apply_anchors(l: &mut Layout, dom: &Dom, sheets: &[Stylesheet]) {
+    let mut jobs = Vec::new();
+    for (i, b) in l.boxes.iter().enumerate() {
+        let Some(node) = b.node else { continue };
+        let Some(target_name) = declared_string(dom, sheets, node, "position-anchor") else { continue };
+        let target_name = target_name.trim_start_matches("--").to_string();
+        let target = l.boxes.iter().enumerate().find(|(_, candidate)| {
+            candidate.node.is_some_and(|n| declared_string(dom, sheets, n, "anchor-name")
+                .map(|v| v.trim_start_matches("--") == target_name)
+                .unwrap_or(false))
+        }).map(|(idx, _)| idx);
+        for side in ["top", "left", "bottom", "right"] {
+            let raw = declared_string(dom, sheets, node, side).unwrap_or_default();
+            if let Some((edge, offset)) = anchor_value(&raw) {
+                jobs.push((i, target, side.to_string(), edge, offset));
+            }
+        }
+    }
+    for (idx, target, side, edge, offset) in jobs {
+        let Some(t) = target else { continue };
+        let (tx, ty, tw, th) = (l.boxes[t].x, l.boxes[t].y, l.boxes[t].width, l.boxes[t].height);
+        let old_x = l.boxes[idx].x;
+        let old_y = l.boxes[idx].y;
+        let mut subtree = vec![idx];
+        collect_descendants(l, idx, &mut subtree);
+        let mut run_indices = Vec::new();
+        for i in &subtree { run_indices.extend(l.boxes[*i].runs.iter().copied()); }
+        run_indices.sort_unstable();
+        run_indices.dedup();
+        let node = l.boxes[idx].node.unwrap_or(0);
+        l.anchors.push(AnchorRequest {
+            node, name: declared_string(dom, sheets, node, "position-anchor")
+                .unwrap_or_default(),
+            target: l.boxes[t].node, edge: edge.clone(),
+            x: l.boxes[idx].x, y: l.boxes[idx].y,
+            width: l.boxes[idx].width, height: l.boxes[idx].height,
+        });
+        match (side.as_str(), edge.as_str()) {
+            ("top", "bottom") => l.boxes[idx].y = ty + th + offset,
+            ("top", "top") => l.boxes[idx].y = ty + offset,
+            ("bottom", "top") => l.boxes[idx].y = ty - l.boxes[idx].height - offset,
+            ("bottom", "bottom") => l.boxes[idx].y = ty + th - l.boxes[idx].height - offset,
+            ("left", "right") => l.boxes[idx].x = tx + tw + offset,
+            ("left", "left") => l.boxes[idx].x = tx + offset,
+            ("right", "left") => l.boxes[idx].x = tx - l.boxes[idx].width - offset,
+            ("right", "right") => l.boxes[idx].x = tx + tw - l.boxes[idx].width - offset,
+            _ => {}
+        }
+        let dx = l.boxes[idx].x - old_x;
+        let dy = l.boxes[idx].y - old_y;
+        for i in subtree {
+            if i != idx { l.boxes[i].x += dx; l.boxes[i].y += dy; }
+        }
+        for ri in run_indices { l.runs[ri].x += dx; l.runs[ri].y += dy; }
+    }
 }
 
 fn apply_transforms(l: &mut Layout, dom: &Dom, sheets: &[Stylesheet]) {
@@ -1281,6 +1375,27 @@ fn collect_svg_nodes(l: &mut Layout, dom: &Dom, node: NodeId, ctx: &SvgCtx) {
         let ferrum_html::NodeKind::Element { tag, .. } = &dom.nodes[child].kind else { continue };
         if tag == "defs" || tag == "symbol" {
             collect_svg_nodes(l, dom, child, ctx);
+            continue;
+        }
+        if tag.eq_ignore_ascii_case("foreignObject") {
+            let fx = svg_num(dom, child, "x", 0.0);
+            let fy = svg_num(dom, child, "y", 0.0);
+            let fw = svg_num(dom, child, "width", 0.0);
+            let fh = svg_num(dom, child, "height", 0.0);
+            let (ax, ay) = map(fx, fy);
+            l.foreign_objects.push(SvgForeignObject {
+                node: child, x: ax, y: ay,
+                width: fw * ctx.scale_x * ctx.mul, height: fh * ctx.scale_y * ctx.mul,
+            });
+            let mut style = ComputedStyle::default();
+            style.display = Display::None;
+            style.border_width = Edge { top: 1.0, right: 1.0, bottom: 1.0, left: 1.0 };
+            style.border_color = 0xff999999;
+            l.push_box(Box {
+                node: Some(child), x: ax, y: ay,
+                width: fw * ctx.scale_x * ctx.mul, height: fh * ctx.scale_y * ctx.mul,
+                style, children: Vec::new(), runs: Vec::new(), z_index: 0,
+            });
             continue;
         }
         if matches!(tag.to_ascii_lowercase().as_str(), "pattern" | "mask" | "filter") {
@@ -1839,7 +1954,7 @@ fn layout_table(
         });
         l.boxes[parent_idx].children.push(idx);
         let runs_before = l.runs.len();
-        let (content_h, _) = layout_children(l, dom, sheets, placement.node, cell_x, cell_y, cell_w, idx, None);
+        let (content_h, _) = layout_children(l, dom, sheets, placement.node, cell_x, cell_y, cell_w, idx, None, 1);
         let valign = declared_string(dom, sheets, placement.node, "vertical-align").unwrap_or_default();
         let factor = match valign.as_str() {
             "top" => 0.0,
@@ -2144,6 +2259,7 @@ fn media_matches(condition: &str, width: f32) -> bool {
 }
 
 pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
+    DECL_CACHE.with(|c| c.borrow_mut().clear());
     ACTIVE_CONTAINER_WIDTH.set(viewport_width);
     let sheets: Vec<Stylesheet> = sheets.iter().map(|sheet| Stylesheet {
         rules: sheet.rules.iter()
@@ -2162,8 +2278,9 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         transforms: Vec::new(),
         filters: Vec::new(), sticky: Vec::new(),
         clips: Vec::new(), masks: Vec::new(), blends: Vec::new(),
-        scrolls: Vec::new(), svg_paints: Vec::new(), image_sources: Vec::new(),
-        view_transitions: Vec::new(), animations: Vec::new(),
+        scrolls: Vec::new(), svg_paints: Vec::new(), foreign_objects: Vec::new(),
+        image_sources: Vec::new(),
+        view_transitions: Vec::new(), anchors: Vec::new(), animations: Vec::new(),
         animation_states: Vec::new(), scroll_snaps: Vec::new(),
         writing_modes: Vec::new(), svg_images: Vec::new(), svg_uses: Vec::new(),
         svg_gradients: Vec::new(), svg_fill_links: Vec::new(),
@@ -2175,7 +2292,7 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
     let style = compute(dom, root, &sheets, None);
     let idx = l.push_box(Box { node: Some(root), x: 0.0, y: 0.0, width: viewport_width, height: 0.0, style, children: Vec::new(), runs: Vec::new(), z_index: 0 });
     let avail = viewport_width - l.boxes[idx].style.margin.horizontal() - l.boxes[idx].style.padding.horizontal();
-    let (children_h, _) = layout_children(&mut l, dom, &sheets, root, 8.0, 8.0, avail, idx, None);
+    let (children_h, _) = layout_children(&mut l, dom, &sheets, root, 8.0, 8.0, avail, idx, None, 0);
     let root_box_h = children_h + l.boxes[idx].style.padding.vertical() + l.boxes[idx].style.border_width.vertical();
     l.boxes[idx].height = root_box_h;
     l.height = root_box_h + 16.0;
@@ -2184,6 +2301,7 @@ pub fn layout(dom: &Dom, sheets: &[Stylesheet], viewport_width: f32) -> Layout {
         elapsed: 0.0, easing: a.easing.clone(),
         start: a.start.clone(), end: a.end.clone(),
     }).collect();
+    apply_anchors(&mut l, dom, &sheets);
     apply_transforms(&mut l, dom, &sheets);
     apply_clipping(&mut l, dom, &sheets);
     l.boxes.sort_by_key(|b| b.z_index);
@@ -2306,7 +2424,7 @@ fn layout_flex_children(
                         node: Some(child), x: 0.0, y: 0.0, width: w, height: 0.0,
                         style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
                     });
-                    let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None);
+                    let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None, 1);
                     let declared_h = declared_len(dom, sheets, child, "height", style.font_size).or(style.height);
                     let h = declared_h.unwrap_or(content_h + style.padding.vertical() + style.border_width.vertical())
                         .max(1.0);
@@ -2572,7 +2690,7 @@ fn layout_grid_children(
             });
             let subgrid = declared_string(dom, sheets, child, "grid-template-columns").as_deref() == Some("subgrid");
             if subgrid { SUBGRID_COLS.with(|s| *s.borrow_mut() = cols.clone()); }
-            let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None);
+            let (content_h, _) = layout_children(l, dom, sheets, child, 0.0, 0.0, w, idx, None, 1);
             if subgrid { SUBGRID_COLS.with(|s| s.borrow_mut().clear()); }
             let h = declared_len(dom, sheets, child, "height", style.font_size).or(style.height)
                 .unwrap_or(content_h + style.padding.vertical() + style.border_width.vertical()).max(1.0);
@@ -2640,7 +2758,7 @@ fn layout_grid_children(
 fn layout_children(
     l: &mut Layout, dom: &Dom, sheets: &[Stylesheet], parent: NodeId,
     start_x: f32, start_y: f32, available: f32, parent_idx: usize,
-    list_prefix: Option<String>,
+    list_prefix: Option<String>, depth_counter: usize,
 ) -> (f32, f32) {
     let pstyle = l.boxes[parent_idx].style.clone();
     let inner_y = start_y + pstyle.padding.top + pstyle.border_width.top;
@@ -2892,7 +3010,7 @@ fn layout_children(
                         style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
                     });
                     l.boxes[parent_idx].children.push(idx);
-                    let (content_h, _) = layout_children(l, dom, sheets, child, fx, fy, box_width, idx, None);
+                    let (content_h, _) = layout_children(l, dom, sheets, child, fx, fy, box_width, idx, None, depth_counter + 1);
                     l.boxes[idx].height = style.height.unwrap_or(
                         content_h + style.padding.vertical() + style.border_width.vertical()).max(1.0);
                     if float_kind == "left" {
@@ -3027,7 +3145,7 @@ fn layout_children(
                 let inner_shift = float_left.get();
                 let inner_width = (box_width - float_left.get() - float_right.get()).max(1.0);
                 let (h, _) = layout_children(l, dom, sheets, child,
-                    box_x + inner_shift, box_y, inner_width, idx, prefix);
+                    box_x + inner_shift, box_y, inner_width, idx, prefix, depth_counter + 1);
                 let declared_height = declared_len(dom, sheets, child, "height", style.font_size);
                 let extra_h = if box_sizing == "content-box" {
                     style.padding.vertical() + style.border_width.vertical()
@@ -3564,7 +3682,7 @@ fn collect_inline(
             let run_start = l.runs.len();
             let box_start = l.boxes.len();
             if dom.tag(node) != Some("img") {
-                let (child_h, _) = layout_children(l, dom, sheets, node, 0.0, 0.0, w, idx, None);
+                let (child_h, _) = layout_children(l, dom, sheets, node, 0.0, 0.0, w, idx, None, 0);
                 let inner = child_h + style.padding.vertical() + style.border_width.vertical();
                 l.boxes[idx].height = h.max(inner);
             }
@@ -3707,17 +3825,21 @@ fn wrap_inline(items: &[InlineItem], max_width: f32, break_all: bool, hyphens: b
     }
     if !current.is_empty() { finish(&mut lines, &mut current, &mut width, &mut height); }
     if balance && lines.len() > 1 {
-        for i in 0..lines.len() - 1 {
-            let first_width = lines[i].width;
-            let first_len = lines[i].items.len();
-            let second_width: f32 = lines[i + 1].items.iter().map(|li| li.advance).sum();
-            if first_len <= 1 || first_width <= lines[i + 1].width * 1.25 { continue; }
-            let Some(item) = lines[i].items.last().cloned() else { continue; };
-            if second_width + item.advance > max_width { continue; }
-            lines[i].items.pop();
-            lines[i].width -= item.advance;
-            lines[i + 1].items.insert(0, item);
-            lines[i + 1].width = second_width + lines[i + 1].items[0].advance;
+        for _ in 0..4 {
+            let mut longest = 0usize;
+            let mut shortest = 0usize;
+            for i in 1..lines.len() {
+                if lines[i].width > lines[longest].width { longest = i; }
+                if lines[i].width < lines[shortest].width { shortest = i; }
+            }
+            if longest == shortest || lines[longest].items.len() <= 1
+                || lines[longest].width <= lines[shortest].width * 1.2 { break; }
+            let Some(item) = lines[longest].items.last().cloned() else { break; };
+            if lines[shortest].width + item.advance > max_width { break; }
+            lines[longest].items.pop();
+            lines[longest].width -= item.advance;
+            lines[shortest].items.insert(0, item);
+            lines[shortest].width += lines[shortest].items[0].advance;
         }
     }
     lines
@@ -4525,6 +4647,36 @@ mod tests {
         assert!(a.start.iter().any(|(k, v)| k == "opacity" && v == "0"));
         assert!(a.end.iter().any(|(k, v)| k == "opacity" && v == "1"));
         assert!(!a.is_transition);
+    }
+
+    #[test]
+    fn anchor_positioning_binds_to_named_element() {
+        let sheets = vec![ferrum_css::parse(
+            ".anchor{anchor-name:--tip;width:100px;height:30px}\
+             .tip{position:absolute;position-anchor:--tip;top:anchor(bottom);left:anchor(right);width:40px;height:20px}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='anchor'>A</div><div class='tip'>T</div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 400.0);
+        assert!(!l.anchors.is_empty());
+        let anchor = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.attr(n, "class") == Some("anchor"))).unwrap();
+        let tip = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.attr(n, "class") == Some("tip"))).unwrap();
+        assert!((tip.y - (anchor.y + anchor.height)).abs() < 2.0, "top:anchor(bottom) failed");
+        assert!((tip.x - (anchor.x + anchor.width)).abs() < 2.0, "left:anchor(right) failed");
+    }
+
+    #[test]
+    fn svg_foreign_object_record() {
+        let dom = ferrum_html::parse(
+            "<html><body><svg width='120' height='80' viewBox='0 0 120 80'>\
+             <foreignObject x='10' y='10' width='80' height='40'><div xmlns='http://www.w3.org/1999/xhtml'>HTML</div></foreignObject>\
+             </svg></body></html>",
+        );
+        let l = layout(&dom, &[], 300.0);
+        assert_eq!(l.foreign_objects.len(), 1);
+        assert_eq!(l.foreign_objects[0].x, 10.0);
+        assert!((l.foreign_objects[0].width - 80.0).abs() < 0.1);
     }
 
     #[test]
@@ -5443,6 +5595,5 @@ mod debug_tests {
     fn debug_columns_img() {
         let dom = ferrum_html::parse("<html><body><div style='column-count:2;column-gap:10px;width:240px;background:white'><img width='40' height='30' src='a'><img width='40' height='30' src='b'><img width='40' height='30' src='c'></div></body></html>");
         let l = layout(&dom, &[], 300.0);
-        eprintln!("IMGS {:?}", l.boxes.iter().filter(|b| b.node.is_some_and(|n| dom.tag(n)==Some("img"))).map(|b| (b.x,b.y,b.width,b.height)).collect::<Vec<_>>());
     }
 }

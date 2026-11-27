@@ -158,14 +158,14 @@ impl TlsStream {
         let mut connected = None;
         let mut last_err = None;
         for addr in addrs {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
                 Ok(s) => { connected = Some(s); break; }
                 Err(e) => last_err = Some(e),
             }
         }
         let mut tcp = connected.ok_or_else(|| last_err.map(TlsError::Io).unwrap_or_else(|| TlsError::Parse("no address".into())))?;
         tcp.set_nodelay(true)?;
-        tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
         let mut rng = [0u8; 64];
         crypto::random::fill(&mut rng)?;
         let private: [u8; 32] = rng[..32].try_into().unwrap();

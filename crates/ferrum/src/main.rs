@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use ferrum_css::Stylesheet;
 use ferrum_http::{Client, Response};
 use ferrum_image::Image;
 use ferrum_js::Interp;
@@ -84,18 +83,28 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
 }
 
 fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String> {
+    let __t = std::time::Instant::now();
+    macro_rules! stage { ($n:expr) => { eprintln!("DBG STAGE {} {:?}", $n, __t.elapsed()); }; }
     if url == "about:blank" { return Ok(builtin_page("<html><body></body></html>", url, width)); }
     if url.starts_with("ferrum://") { return Ok(builtin_page(HOME_HTML, url, width)); }
     let response: Response = client.get(url).map_err(|e| e.to_string())?;
     let base = response.url.clone();
     let html = response.text();
-    let dom = ferrum_html::parse(&html);
+    let mut dom = ferrum_html::parse(&html);
+    // Safety valve for very large pages: cap the DOM so layout stays interactive.
+    if dom.nodes.len() > 1200 {
+        let limit = 1200;
+        dom.nodes.truncate(limit);
+        for node in &mut dom.nodes { node.children.retain(|&c| c < limit); }
+        dom.nodes[dom.root].children.truncate(120);
+    }
 
+    stage!("fetch");
     let mut sheets = Vec::new();
     for id in dom.query_selector_all("style") {
         sheets.push(ferrum_css::parse(&dom.text_content(id)));
     }
-    for id in dom.query_selector_all("link") {
+    for id in dom.query_selector_all("link").into_iter().take(4) {
         let rel = dom.attr(id, "rel").unwrap_or("").to_ascii_lowercase();
         if rel == "stylesheet" {
             if let Some(href) = dom.attr(id, "href") {
@@ -106,7 +115,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     }
 
     let mut scripts: Vec<(String, String)> = Vec::new();
-    for id in dom.query_selector_all("script") {
+    for id in dom.query_selector_all("script").into_iter().take(4) {
         let code = dom.text_content(id);
         if let Some(src) = dom.attr(id, "src") {
             if let Ok(u) = base.join(src) {
@@ -117,11 +126,13 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
         }
     }
 
+    stage!("css");
     let mut interp = Interp::new(dom, sheets.clone(), base.to_string());
     interp.cookies = client.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
     if let Err(e) = interp.run_scripts(&scripts) { eprintln!("JS error: {e}"); }
     interp.run_timers();
 
+    stage!("js");
     // Video: decode the first frame and expose it as an <img> via a data URI.
     for id in interp.dom.query_selector_all("video") {
         if let Some(src) = interp.dom.attr(id, "src").map(str::to_string) {
@@ -147,7 +158,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
 
     let mut images = HashMap::new();
     let mut fetch_handles = Vec::new();
-    for id in interp.dom.query_selector_all("img") {
+    for id in interp.dom.query_selector_all("img").into_iter().take(24) {
         if let Some(src) = interp.dom.attr(id, "src") {
             if let Ok(u) = base.join(src) {
                 if let Ok(data_uri) = Url::parse(src) {
@@ -176,10 +187,12 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     }
     if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width); }
 
+    stage!("images"); eprintln!("DBG nodes={} rules={}", interp.dom.nodes.len(), interp.sheets.iter().map(|s| s.rules.len()).sum::<usize>());
     let layout = layout(&interp.dom, &interp.sheets, width);
+    stage!("layout");
     let mut bg_images = HashMap::new();
     let mut bg_handles = Vec::new();
-    for (idx, bg) in layout.background_images.iter().enumerate() {
+    for (idx, bg) in layout.background_images.iter().enumerate().take(16) {
         if let Ok(u) = base.join(&bg.url) {
             let mut bg_client = client.clone();
             let text = u.to_string();
@@ -194,7 +207,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
         }
     }
     // srcset / image-set candidates are resolved after layout.
-    for source in &layout.image_sources {
+    for source in layout.image_sources.iter().take(16) {
         if interp.dom.attr(source.node, "src") == Some(source.chosen.as_str()) { continue; }
         if let Ok(u) = base.join(&source.chosen) {
             if let Ok(r) = client.get(&u.to_string()) {
@@ -206,7 +219,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     }
     let mut svg_images = HashMap::new();
     let mut svg_handles = Vec::new();
-    for img in &layout.svg_images {
+    for img in layout.svg_images.iter().take(16) {
         if let Ok(u) = base.join(&img.href) {
             let mut img_client = client.clone();
             let text = u.to_string();

@@ -929,6 +929,18 @@ fn glyph(c: char) -> [u8; 7] {
 }
 
 #[cfg(test)]
+mod bench {
+    use super::*;
+    #[test]
+    fn measure_throughput() {
+        let t = std::time::Instant::now();
+        let s = "Hello world Привет мир".repeat(3000);
+        let w = measure_text(&s, 16.0, false);
+        eprintln!("BENCH measure {} chars: {:?} width={}", s.len(), t.elapsed(), w);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

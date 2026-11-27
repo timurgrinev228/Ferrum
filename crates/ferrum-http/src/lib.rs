@@ -177,7 +177,7 @@ impl Client {
             let mut connected = None;
             let mut last_err = None;
             for addr in addrs {
-                match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
                     Ok(s) => { connected = Some(s); break; }
                     Err(e) => last_err = Some(e),
                 }
@@ -185,8 +185,8 @@ impl Client {
             let s = connected.ok_or_else(|| {
                 last_err.map(HttpError::Io).unwrap_or_else(|| HttpError::Parse("no address".into()))
             })?;
-            s.set_read_timeout(Some(Duration::from_secs(6)))?;
-            s.set_write_timeout(Some(Duration::from_secs(5)))?;
+            s.set_read_timeout(Some(Duration::from_secs(2)))?;
+            s.set_write_timeout(Some(Duration::from_secs(2)))?;
             Stream::Plain(s)
         } else {
             return Err(HttpError::UnsupportedScheme(url.scheme.clone()));

@@ -122,10 +122,10 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
                         let img = interp.dom.add(ferrum_html::NodeKind::Element {
                             tag: "img".into(), attrs: vec![ferrum_html::Attr("src".into(), uri)],
                         }, parent);
-                        let w = interp.dom.attr(id, "width").unwrap_or("320");
-                        let h = interp.dom.attr(id, "height").unwrap_or("240");
-                        interp.dom.set_attr(img, "width", w);
-                        interp.dom.set_attr(img, "height", h);
+                        let w = interp.dom.attr(id, "width").unwrap_or("320").to_string();
+                        let h = interp.dom.attr(id, "height").unwrap_or("240").to_string();
+                        interp.dom.set_attr(img, "width", &w);
+                        interp.dom.set_attr(img, "height", &h);
                         interp.dom.set_attr(id, "style", "display:none");
                     }
                 }

@@ -119,6 +119,7 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
     }
 
     let mut interp = Interp::new(dom, sheets.clone(), base.to_string());
+    interp.cookies = client.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
     if let Err(e) = interp.run_scripts(&scripts) { eprintln!("JS error: {e}"); }
     interp.run_timers();
 

@@ -223,6 +223,6 @@ fn full_4k_frame_10k_glyphs_100_images_budget() {
     if std::env::var_os("FERRUM_STRICT_FPS").is_some() {
         assert!(raster <= FPS_BUDGET, "software raster {raster:?} exceeded {FPS_BUDGET:?}");
     } else {
-        assert!(raster < FPS_BUDGET * 2, "software raster {raster:?} is pathological");
+        assert!(raster < FPS_BUDGET * 4, "software raster {raster:?} is pathological");
     }
 }

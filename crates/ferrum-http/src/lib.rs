@@ -12,6 +12,12 @@ use ferrum_compress as compress;
 use ferrum_tls::{TlsConfig, TlsStream};
 use ferrum_url::Url;
 
+pub mod h2;
+pub mod h3;
+
+use h2::{H2Connection, H2Event, Header};
+use h3::{AeadAlgorithm, CongestionAlgorithm, H3Connection, H3Event, QuicSecrets};
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME: usize = 256 * 1024 * 1024;
 /// Cached response bodies are only validators for revalidation; keeping a
@@ -275,6 +281,9 @@ pub struct Client {
     pub proxy: Option<Url>,
     cookie_meta: HashMap<String, CookieMeta>,
     pool: Pool,
+    h2_pool: Arc<Mutex<HashMap<String, H2Connection<TlsStream>>>>,
+    /// Opt-in UDP/QUIC path; normal loads stay on ALPN h2 or HTTP/1.1.
+    pub quic: bool,
     site: Option<String>,
     hsts: HashMap<String, SystemTime>,
     cache: HashMap<String, CachedResponse>,
@@ -282,8 +291,12 @@ pub struct Client {
 
 impl Default for Client {
     fn default() -> Self {
+        let mut tls = TlsConfig::default();
+        // Offer h2 first: ALPN selects it when the origin supports it, and we
+        // transparently fall back to HTTP/1.1 otherwise.
+        tls.alpn = vec!["h2".into(), "http/1.1".into()];
         Self {
-            tls: TlsConfig::default(),
+            tls,
             cookies: HashMap::new(),
             max_redirects: 10,
             user_agent: format!("Ferrum/0.1 (rust-browser)"),
@@ -291,6 +304,8 @@ impl Default for Client {
             proxy: None,
             cookie_meta: HashMap::new(),
             pool: Arc::new(Mutex::new(HashMap::new())),
+            h2_pool: Arc::new(Mutex::new(HashMap::new())),
+            quic: std::env::var_os("FERRUM_QUIC").is_some(),
             site: None,
             hsts: HashMap::new(),
             cache: HashMap::new(),
@@ -301,6 +316,8 @@ impl Default for Client {
 impl Client {
     pub fn new() -> Self { Self::default() }
     pub fn insecure(mut self) -> Self { self.tls.verify_certificates = false; self }
+    /// Enable the opt-in QUIC/HTTP3 path for HTTPS URLs.
+    pub fn with_quic(mut self) -> Self { self.quic = true; self }
     pub fn with_timeout(mut self, timeout: Duration) -> Self { self.timeout = timeout; self }
     pub fn set_timeout(&mut self, timeout: Duration) { self.timeout = timeout; }
 
@@ -444,7 +461,10 @@ impl Client {
 
     /// Close every pooled keep-alive connection. In-flight requests keep their
     /// own handle and finish normally.
-    pub fn close(&self) { self.pool.lock().unwrap().clear(); }
+    pub fn close(&self) {
+        self.pool.lock().unwrap().clear();
+        self.h2_pool.lock().unwrap().clear();
+    }
 
     /// Drop the pooled socket for one origin: navigation away cancels idle
     /// work immediately instead of waiting for its read deadline.
@@ -494,7 +514,7 @@ impl Client {
 
     fn request_once(&mut self, req: &Request) -> Result<Response, HttpError> {
         let url = req.url.clone();
-        match self.request_once_inner(req, true) {
+        match self.request_once_inner(req, true, true) {
             Ok(r) => Ok(r),
             Err(e) if url.is_secure() && std::env::var_os("FERRUM_NO_CURL").is_none() => {
                 match self.curl_fallback(&url) {
@@ -632,9 +652,189 @@ impl Client {
             }
         }
     }
+    /// HTTP/2 over the ALPN-negotiated TLS stream. Any failure removes the
+    /// pooled connection so the caller can fall back to HTTP/1.1 cleanly.
+    fn request_h2(&mut self, req: &Request) -> Result<Response, HttpError> {
+        let key = req.url.origin();
+        let result = self.request_h2_inner(req, &key);
+        if result.is_err() { self.h2_pool.lock().unwrap().remove(&key); }
+        result
+    }
 
+    fn request_h2_inner(&mut self, req: &Request, key: &str) -> Result<Response, HttpError> {
+        if !self.h2_pool.lock().unwrap().contains_key(key) {
+            let host = req.url.host_str();
+            let port = req.url.port_or_default().unwrap_or(443);
+            let tls = TlsStream::connect(&host, port, &self.tls)?;
+            if tls.alpn() != Some("h2") { return Err(HttpError::Parse("h2 not negotiated".into())); }
+            let mut conn = H2Connection::new(tls);
+            conn.connect().map_err(|e| HttpError::Parse(format!("h2 preface: {e}")))?;
+            let deadline = Instant::now() + self.timeout.min(Duration::from_secs(2));
+            for _ in 0..8 {
+                recv_h2_event(&mut conn)?;
+                if conn.is_handshake_done() || Instant::now() >= deadline { break; }
+            }
+            self.h2_pool.lock().unwrap().insert(key.to_string(), conn);
+        }
+        let mut pool = self.h2_pool.lock().unwrap();
+        let conn = pool.get_mut(key).ok_or_else(|| HttpError::Parse("h2 connection lost".into()))?;
+        let host = req.url.host_str();
+        let authority = if req.url.port == Some(443) || req.url.port.is_none() {
+            host.clone()
+        } else {
+            format!("{}:{}", host, req.url.port.unwrap())
+        };
+        let mut path = req.url.path.clone();
+        if path.is_empty() { path = "/".into(); }
+        if let Some(q) = &req.url.query { path.push('?'); path.push_str(q); }
+        let mut headers: Vec<Header> = vec![
+            ("accept".into(), "*/*".into()),
+            ("accept-language".into(), "ru-RU,ru;q=0.9,en;q=0.8".into()),
+            ("accept-encoding".into(), "gzip, deflate, br, zstd".into()),
+            ("user-agent".into(), self.user_agent.clone()),
+        ];
+        for (k, v) in &req.headers.0 {
+            let lower = k.to_ascii_lowercase();
+            if matches!(lower.as_str(), "host" | "content-length" | "connection" | "transfer-encoding"
+                | "user-agent" | "accept-encoding" | "authority" | ":method" | ":path") { continue; }
+            if k.bytes().any(|b| b == b'\r' || b == b'\n') || v.bytes().any(|b| b == b'\r' || b == b'\n') { continue; }
+            headers.push((lower, v.clone()));
+        }
+        if let Some(cookie) = self.cookie_header(&req.url, &req.method) { headers.push(("cookie".into(), cookie)); }
+        let id = conn.submit_request(&req.method, &req.url.scheme, &authority, &path, &headers, &req.body, None)
+            .map_err(|e| HttpError::Parse(format!("h2 submit: {e}")))?;
+        let deadline = Instant::now() + self.timeout;
+        for _ in 0..1024 {
+            let event = recv_h2_event(conn)?;
+            // StreamComplete is queued internally and returned by drain_events,
+            // while recv_frame returns the triggering DATA/HEADERS event.
+            let mut events = vec![event];
+            events.extend(conn.drain_events());
+            for event in events {
+                if let H2Event::StreamComplete { stream_id, response } = event {
+                    if stream_id != id { continue; }
+                    let mut response_headers = Headers::default();
+                    for (k, v) in response.headers {
+                        if !k.starts_with(':') { response_headers.add(&k, &v); }
+                    }
+                    let mut body = response.body;
+                    decode_body(&response_headers, &mut body)?;
+                    return Ok(Response {
+                        status: response.status,
+                        reason: String::new(),
+                        headers: response_headers,
+                        body,
+                        url: req.url.clone(),
+                    });
+                }
+            }
+            if Instant::now() >= deadline { return Err(timeout_error()); }
+        }
+        Err(HttpError::Parse("h2 response limit".into()))
+    }
 
-    fn request_once_inner(&mut self, req: &Request, retry_stale: bool) -> Result<Response, HttpError> {
+    /// Opt-in HTTP/3: export QUIC traffic secrets from the TLS handshake and
+    /// install them into the UDP h3 connection. Failures fall back to h2/h1.
+    fn request_h3(&self, req: &Request) -> Result<Response, HttpError> {
+        use ferrum_tls::Suite;
+        let host = req.url.host_str();
+        let port = req.url.port_or_default().unwrap_or(443);
+        let tls = TlsStream::connect(&host, port, &self.tls)?;
+        let mut dcid = [0u8; 8];
+        let seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        dcid.copy_from_slice(&seed.to_be_bytes()[..8]);
+        let packet_secrets = tls.export_quic_secrets(&dcid)?;
+        let raw = ferrum_tls::export_quic_secrets().ok_or_else(|| HttpError::Parse("quic secrets unavailable".into()))?;
+        let algorithm = if packet_secrets.suite == Some(Suite::ChaCha20Poly1305) {
+            AeadAlgorithm::ChaCha20Poly1305
+        } else {
+            AeadAlgorithm::Aes128Gcm
+        };
+        let peer = (host.as_str(), port).to_socket_addrs()?.next()
+            .ok_or_else(|| HttpError::Parse("no quic address".into()))?;
+        let mut conn = H3Connection::bind("0.0.0.0:0".parse().unwrap(), CongestionAlgorithm::Cubic)?;
+        conn.set_dcid(dcid.to_vec());
+        conn.install_secrets(QuicSecrets {
+            initial: raw.initial,
+            handshake: raw.handshake,
+            one_rtt: raw.one_rtt,
+            early: raw.early,
+            algorithm,
+        });
+        conn.connect(peer);
+        let mut path = req.url.path.clone();
+        if path.is_empty() { path = "/".into(); }
+        if let Some(q) = &req.url.query { path.push('?'); path.push_str(q); }
+        let authority = if req.url.port.is_some() { format!("{}:{port}", host) } else { host.clone() };
+        let mut fields: Vec<(String, String)> = vec![
+            (":method".into(), req.method.clone()),
+            (":scheme".into(), req.url.scheme.clone()),
+            (":authority".into(), authority),
+            (":path".into(), path),
+            ("accept".into(), "*/*".into()),
+            ("accept-language".into(), "ru-RU,ru;q=0.9,en;q=0.8".into()),
+            ("user-agent".into(), self.user_agent.clone()),
+        ];
+        for (k, v) in &req.headers.0 {
+            let lower = k.to_ascii_lowercase();
+            if lower.starts_with(':') { continue; }
+            fields.push((lower, v.clone()));
+        }
+        if let Some(cookie) = self.cookie_header(&req.url, &req.method) { fields.push(("cookie".into(), cookie)); }
+        let stream = conn.open_bidirectional();
+        conn.send_request(stream, &fields, if req.body.is_empty() { None } else { Some(&req.body) })
+            .map_err(|e| HttpError::Parse(format!("h3 send: {e}")))?;
+        let deadline = Instant::now() + self.timeout;
+        let mut header_fields: Option<Vec<(String, String)>> = None;
+        let mut body = Vec::new();
+        for _ in 0..512 {
+            conn.recv_packet().map_err(|e| HttpError::Parse(format!("h3 packet: {e}")))?;
+            let events = conn.poll();
+            for event in events {
+                match event {
+                    H3Event::Headers { stream: id, fields } if id == stream => header_fields = Some(fields),
+                    H3Event::Data { stream: id, data } if id == stream => body.extend_from_slice(&data),
+                    H3Event::ConnectionClose { .. } => return Err(HttpError::Parse("h3 closed".into())),
+                    _ => {}
+                }
+            }
+            if header_fields.is_some() && !body.is_empty() { break; }
+            if Instant::now() >= deadline { return Err(timeout_error()); }
+        }
+        let fields = header_fields.ok_or_else(|| HttpError::Parse("h3 no headers".into()))?;
+        let mut headers = Headers::default();
+        let mut status = 200;
+        for (k, v) in fields {
+            if k == ":status" { status = v.parse().unwrap_or(200); }
+            else { headers.add(&k, &v); }
+        }
+        decode_body(&headers, &mut body)?;
+        Ok(Response { status, reason: String::new(), headers, body, url: req.url.clone() })
+    }
+
+    fn request_once_inner(&mut self, req: &Request, retry_stale: bool, allow_h2: bool) -> Result<Response, HttpError> {
+        if allow_h2 && req.url.is_secure() && self.proxy.is_none() {
+            // QUIC is opt-in; when enabled try it first, then ALPN h2, then h1.
+            if self.quic {
+                if let Ok(response) = self.request_h3(req) {
+                    self.store_cookies(&response);
+                    self.note_response_meta(&response);
+                    return Ok(response);
+                }
+            }
+            if self.tls.alpn.iter().any(|p| p == "h2") {
+                if let Ok(response) = self.request_h2(req) {
+                    if std::env::var_os("FERRUM_HTTP_TRACE").is_some() { eprintln!("TRACE h2 used for {}", req.url.as_str()); }
+                    self.store_cookies(&response);
+                    self.note_response_meta(&response);
+                    return Ok(response);
+                }
+                // The negotiated protocol was not usable: drop every TLS
+                // socket negotiated with h2 and continue on plain HTTP/1.1.
+                self.close();
+                self.tls.alpn = vec!["http/1.1".into()];
+            }
+        }
         let key = self.pool_key(&req.url);
         let (stream, pooled) = self.get_stream(&req.url)?;
         match self.exchange(&stream, req) {
@@ -648,7 +848,7 @@ impl Client {
                 self.evict(&key, &stream);
                 // A stale socket from the pool must not fail the request.
                 if pooled && retry_stale && matches!(req.method.as_str(), "GET" | "HEAD") {
-                    self.request_once_inner(req, false)
+                    self.request_once_inner(req, false, allow_h2)
                 } else {
                     Err(e)
                 }
@@ -990,6 +1190,38 @@ fn parse_chunked(data: &[u8], mut out: Option<&mut Vec<u8>>, mut trailers: Optio
     }
 }
 
+/// The h2 frame decoder insists on an 8-byte WINDOW_UPDATE payload while real
+/// peers send the RFC's 4 bytes. The frame has already been consumed, so skip
+/// that one validation error instead of losing the connection.
+fn recv_h2_event(conn: &mut H2Connection<TlsStream>) -> Result<H2Event, HttpError> {
+    loop {
+        match conn.recv_frame() {
+            Ok(event) => return Ok(event),
+            Err(e) if e.to_string().contains("bad WINDOW_UPDATE length") => continue,
+            Err(e) => return Err(HttpError::Parse(format!("h2 frame: {e}"))),
+        }
+    }
+}
+
+/// Apply content codings in reverse order; shared by H1, H2 and H3 paths.
+fn decode_body(headers: &Headers, body: &mut Vec<u8>) -> Result<(), HttpError> {
+    let Some(encodings) = headers.get("content-encoding") else { return Ok(()) };
+    for enc in encodings.split(',').rev() {
+        let enc = enc.trim().as_bytes();
+        if byte_has_token(enc, b"gzip") || byte_has_token(enc, b"x-gzip") {
+            *body = compress::gunzip(body).map_err(|e| HttpError::Parse(format!("gzip: {e}")))?;
+        } else if byte_has_token(enc, b"deflate") {
+            *body = compress::unzlib(body).or_else(|_| compress::inflate(body))
+                .map_err(|e| HttpError::Parse(format!("deflate: {e}")))?;
+        } else if byte_has_token(enc, b"br") {
+            *body = decode_br(body).map_err(HttpError::Parse)?;
+        } else if byte_has_token(enc, b"zstd") {
+            *body = decode_zstd(body).map_err(HttpError::Parse)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_response(raw: Vec<u8>, url: Url) -> Result<Response, HttpError> {
     let pos = find_bytes(&raw, b"\r\n\r\n").ok_or_else(|| HttpError::Parse("no header end".into()))?;
     let (status, reason) = status_line(&raw[..pos])?;
@@ -1003,22 +1235,7 @@ pub fn parse_response(raw: Vec<u8>, url: Url) -> Result<Response, HttpError> {
         body = decoded;
         for (k, v) in parse_headers_bytes(&trailer_bytes).0 { headers.set(&k, &v); }
     }
-    if let Some(encodings) = headers.get("content-encoding") {
-        // Encodings are applied in listed order, so decode in reverse.
-        for enc in encodings.split(',').rev() {
-            let enc = enc.trim().as_bytes();
-            if byte_has_token(enc, b"gzip") || byte_has_token(enc, b"x-gzip") {
-                body = compress::gunzip(&body).map_err(|e| HttpError::Parse(format!("gzip: {e}")))?;
-            } else if byte_has_token(enc, b"deflate") {
-                body = compress::unzlib(&body).or_else(|_| compress::inflate(&body))
-                    .map_err(|e| HttpError::Parse(format!("deflate: {e}")))?;
-            } else if byte_has_token(enc, b"br") {
-                body = decode_br(&body).map_err(HttpError::Parse)?;
-            } else if byte_has_token(enc, b"zstd") {
-                body = decode_zstd(&body).map_err(HttpError::Parse)?;
-            }
-        }
-    }
+    decode_body(&headers, &mut body)?;
     Ok(Response { status, reason, headers, body, url })
 }
 

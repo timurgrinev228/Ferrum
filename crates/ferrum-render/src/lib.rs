@@ -526,41 +526,92 @@ impl Raster {
         }
     }
 
+    fn arc_points(
+        &mut self, start: (f32, f32), rx: f32, ry: f32, rotation: f32,
+        large: bool, sweep: bool, end: (f32, f32), path: &mut Vec<(f32, f32)>,
+    ) {
+        if rx.abs() < 0.001 || ry.abs() < 0.001 || start == end {
+            path.push(end);
+            return;
+        }
+        let phi = rotation.to_radians();
+        let (cos, sin) = (phi.cos(), phi.sin());
+        let dx = (start.0 - end.0) * 0.5;
+        let dy = (start.1 - end.1) * 0.5;
+        let x1 = cos * dx + sin * dy;
+        let y1 = -sin * dx + cos * dy;
+        let mut rx = rx.abs();
+        let mut ry = ry.abs();
+        let lambda = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry);
+        if lambda > 1.0 {
+            let scale = lambda.sqrt();
+            rx *= scale;
+            ry *= scale;
+        }
+        let numerator = (rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1).max(0.0);
+        let denominator = (rx * rx * y1 * y1 + ry * ry * x1 * x1).max(0.001);
+        let sign = if large == sweep { -1.0 } else { 1.0 };
+        let factor = sign * (numerator / denominator).sqrt();
+        let cx1 = factor * rx * y1 / ry;
+        let cy1 = factor * -ry * x1 / rx;
+        let cx = cos * cx1 - sin * cy1 + (start.0 + end.0) * 0.5;
+        let cy = sin * cx1 + cos * cy1 + (start.1 + end.1) * 0.5;
+        let theta1 = (-cy1 / ry).atan2(cx1 / rx);
+        let mut delta = ((y1 - cy1) / ry).atan2((x1 - cx1) / rx) - theta1;
+        delta = delta.rem_euclid(std::f32::consts::TAU);
+        if !sweep { delta -= std::f32::consts::TAU; }
+        for step in 1..=24 {
+            let theta = theta1 + delta * step as f32 / 24.0;
+            let (ct, st) = (theta.cos(), theta.sin());
+            path.push((cx + rx * ct * cos - ry * st * sin,
+                cy + rx * ct * sin + ry * st * cos));
+        }
+    }
+
     fn exec_path_command(
         &mut self, command: char, nums: &[f32], cursor: &mut (f32, f32),
         start: &mut (f32, f32), path: &mut Vec<(f32, f32)>, color: u32,
     ) {
-        match command {
-            'M' | 'm' => {
+        let relative = command.is_ascii_lowercase();
+        match command.to_ascii_uppercase() {
+            'M' => {
                 if nums.len() < 2 { return; }
                 if path.len() >= 3 { self.draw_polygon(path, color); }
                 path.clear();
-                *cursor = (nums[0], nums[1]);
+                *cursor = if relative {
+                    (cursor.0 + nums[0], cursor.1 + nums[1])
+                } else { (nums[0], nums[1]) };
                 *start = *cursor;
                 path.push(*cursor);
             }
-            'L' | 'l' => {
+            'L' => {
                 for pair in nums.chunks_exact(2) {
-                    *cursor = (pair[0], pair[1]);
+                    *cursor = if relative {
+                        (cursor.0 + pair[0], cursor.1 + pair[1])
+                    } else { (pair[0], pair[1]) };
                     path.push(*cursor);
-                    self.draw_line(cursor.0.round() as i32, cursor.1.round() as i32,
-                        cursor.0.round() as i32, cursor.1.round() as i32, color, 1);
                 }
             }
-            'H' | 'h' => {
-                for &x in nums { cursor.0 = x; path.push(*cursor); }
+            'H' => {
+                for &x in nums {
+                    cursor.0 = if relative { cursor.0 + x } else { x };
+                    path.push(*cursor);
+                }
             }
-            'V' | 'v' => {
-                for &y in nums { cursor.1 = y; path.push(*cursor); }
+            'V' => {
+                for &y in nums {
+                    cursor.1 = if relative { cursor.1 + y } else { y };
+                    path.push(*cursor);
+                }
             }
-            'C' | 'c' => {
+            'C' => {
                 for seg in nums.chunks_exact(6) {
                     let p0 = *cursor;
-                    let p1 = (seg[0], seg[1]);
-                    let p2 = (seg[2], seg[3]);
-                    let p3 = (seg[4], seg[5]);
-                    for step in 1..=16 {
-                        let t = step as f32 / 16.0;
+                    let p1 = if relative { (p0.0 + seg[0], p0.1 + seg[1]) } else { (seg[0], seg[1]) };
+                    let p2 = if relative { (p0.0 + seg[2], p0.1 + seg[3]) } else { (seg[2], seg[3]) };
+                    let p3 = if relative { (p0.0 + seg[4], p0.1 + seg[5]) } else { (seg[4], seg[5]) };
+                    for step in 1..=24 {
+                        let t = step as f32 / 24.0;
                         let u = 1.0 - t;
                         let x = u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0;
                         let y = u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1;
@@ -569,19 +620,29 @@ impl Raster {
                     *cursor = p3;
                 }
             }
-            'Q' | 'q' => {
+            'Q' => {
                 for seg in nums.chunks_exact(4) {
                     let p0 = *cursor;
-                    let p1 = (seg[0], seg[1]);
-                    let p2 = (seg[2], seg[3]);
-                    for step in 1..=12 {
-                        let t = step as f32 / 12.0;
+                    let p1 = if relative { (p0.0 + seg[0], p0.1 + seg[1]) } else { (seg[0], seg[1]) };
+                    let p2 = if relative { (p0.0 + seg[2], p0.1 + seg[3]) } else { (seg[2], seg[3]) };
+                    for step in 1..=16 {
+                        let t = step as f32 / 16.0;
                         let u = 1.0 - t;
                         let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
                         let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
                         path.push((x, y));
                     }
                     *cursor = p2;
+                }
+            }
+            'A' => {
+                for seg in nums.chunks_exact(7) {
+                    let end = if relative {
+                        (cursor.0 + seg[5], cursor.1 + seg[6])
+                    } else { (seg[5], seg[6]) };
+                    self.arc_points(*cursor, seg[0], seg[1], seg[2],
+                        seg[3] > 0.5, seg[4] > 0.5, end, path);
+                    *cursor = end;
                 }
             }
             _ => {}
@@ -652,6 +713,48 @@ impl Raster {
                     let i = (yy as usize * self.width + xx as usize) * 4;
                     for ch in 0..4 { self.pixels[i + ch] = (sum[ch] / count) as u8; }
                 }
+            }
+        }
+    }
+
+    pub fn clip_inset(&mut self, x: i32, y: i32, w: i32, h: i32, inset: i32, color: u32) {
+        let inset = inset.max(0);
+        self.rect(x, y, w, inset.min(h), color);
+        self.rect(x, y + h - inset.min(h), w, inset.min(h), color);
+        self.rect(x, y, inset.min(w), h, color);
+        self.rect(x + w - inset.min(w), y, inset.min(w), h, color);
+    }
+
+    pub fn clip_circle(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        let r = w.min(h) / 2;
+        let cx = x + w / 2;
+        let cy = y + h / 2;
+        for yy in y..y + h {
+            for xx in x..x + w {
+                let dx = xx - cx;
+                let dy = yy - cy;
+                if dx * dx + dy * dy > r * r { self.set(xx, yy, color); }
+            }
+        }
+    }
+
+    pub fn mask_gradient(&mut self, x: i32, y: i32, w: i32, h: i32, stops: &[(f32, u32)], horizontal: bool) {
+        if stops.is_empty() { return; }
+        let length = if horizontal { w.max(1) } else { h.max(1) };
+        for i in 0..length {
+            let t = i as f32 / length as f32;
+            let mut left = stops[0];
+            let mut right = stops[stops.len() - 1];
+            for pair in stops.windows(2) {
+                if t >= pair[0].0 && t <= pair[1].0 { left = pair[0]; right = pair[1]; break; }
+            }
+            let k = ((t - left.0) / (right.0 - left.0).max(0.001)).clamp(0.0, 1.0);
+            let a = ((rgba(left.1)[3] as f32 * (1.0 - k) + rgba(right.1)[3] as f32 * k) / 255.0).clamp(0.0, 1.0);
+            for j in 0..if horizontal { h } else { w } {
+                let (px, py) = if horizontal { (x + i, y + j) } else { (x + j, y + i) };
+                if px < 0 || py < 0 || px >= self.width as i32 || py >= self.height as i32 { continue; }
+                let idx = (py as usize * self.width + px as usize) * 4;
+                self.pixels[idx + 3] = (self.pixels[idx + 3] as f32 * a).round() as u8;
             }
         }
     }
@@ -758,6 +861,37 @@ mod tests {
 
     fn ink(ch: char, size: f32, bold: bool) -> usize {
         coverage(ch, size, bold).iter().filter(|&&v| v > 0).count()
+    }
+
+    #[test]
+    fn svg_relative_commands_and_arcs() {
+        let mut r = Raster::new(40, 40, 0xffffffff);
+        r.draw_path("M5 5 l20 0 l0 20 l-20 0 z", 0xff000000);
+        assert_eq!(r.pixels[(15 * 40 + 15) * 4], 0, "relative path should fill a square");
+
+        let mut arc = Raster::new(40, 40, 0xffffffff);
+        arc.draw_path("M5 20 A10 10 0 0 1 25 20 L25 30 L5 30 Z", 0xff000000);
+        let black = arc.pixels.chunks_exact(4).filter(|p| p[0] == 0).count();
+        assert!(black > 20, "arc shape should have a filled interior");
+    }
+
+    #[test]
+    fn clip_and_mask_helpers() {
+        let mut r = Raster::new(20, 20, 0xffffffff);
+        r.rect(2, 2, 16, 16, 0xff000000);
+        r.clip_inset(2, 2, 16, 16, 4, 0xffff_ffff);
+        assert_eq!(r.pixels[(2 * 20 + 2) * 4], 255, "corner should be clipped");
+        assert_eq!(r.pixels[(10 * 20 + 10) * 4], 0, "centre stays black");
+
+        let mut c = Raster::new(20, 20, 0xffffffff);
+        c.clip_circle(0, 0, 20, 20, 0xff000000);
+        assert_eq!(c.pixels[(0 * 20 + 0) * 4], 0);
+        assert_eq!(c.pixels[(10 * 20 + 10) * 4], 255);
+
+        let mut m = Raster::new(2, 2, 0xffffffff);
+        m.mask_gradient(0, 0, 2, 2, &[(0.0, 0xff00_0000), (1.0, 0x0000_0000)], true);
+        assert!(m.pixels[3] > 200 && m.pixels[7] < 200 && m.pixels[7] > 80,
+            "mask should fade alpha: {:?}", m.pixels.iter().step_by(4).collect::<Vec<_>>());
     }
 
     #[test]

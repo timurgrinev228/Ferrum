@@ -145,15 +145,9 @@ impl Big {
         (q.norm(), r.norm())
     }
     pub fn modpow(&self, exp: &Self, modulus: &Self) -> Self {
-        let mut base = self.div_rem2(modulus).1;
-        let mut result = Self::one();
-        for i in 0..exp.bit_len() {
-            if exp.bit(i) {
-                result = result.mul(&base).div_rem2(modulus).1;
-            }
-            base = base.mul(&base).div_rem2(modulus).1;
-        }
-        result
+        assert!(!modulus.is_zero(), "modulus must be non-zero");
+        if !modulus.odd() { return modpow_binary(self, exp, modulus); }
+        montgomery_modpow(self, exp, modulus)
     }
     /// Modular inverse via Fermat (modulus is prime in our P-256 use).
     pub fn modinv(&self, modulus: &Self) -> Option<Self> {
@@ -161,6 +155,169 @@ impl Big {
         Some(self.modpow(&modulus.sub(&Self::from_u64(2)), modulus))
     }
     pub fn odd(&self) -> bool { self.0.first().map(|v| v & 1 != 0).unwrap_or(false) }
+}
+
+// Reference path for even moduli (Montgomery needs an odd modulus).
+fn modpow_binary(base: &Big, exp: &Big, modulus: &Big) -> Big {
+    let mut b = base.div_rem2(modulus).1;
+    let mut result = Big::one();
+    for i in 0..exp.bit_len() {
+        if exp.bit(i) { result = result.mul(&b).div_rem2(modulus).1; }
+        b = b.mul(&b).div_rem2(modulus).1;
+    }
+    result
+}
+
+// -m[0]^{-1} mod 2^32, Newton iteration (odd input).
+fn mont_inverse(m0: u32) -> u32 {
+    debug_assert_eq!(m0 & 1, 1);
+    let mut inv = m0;
+    for _ in 0..5 { inv = inv.wrapping_mul(2u32.wrapping_sub(m0.wrapping_mul(inv))); }
+    0u32.wrapping_sub(inv)
+}
+
+fn cmp_limbs(a: &[u32], b: &[u32]) -> Ordering {
+    debug_assert_eq!(a.len(), b.len());
+    for i in (0..a.len()).rev() {
+        match a[i].cmp(&b[i]) {
+            Ordering::Equal => {}
+            o => return o,
+        }
+    }
+    Ordering::Equal
+}
+
+// out = 2*x mod m; tmp has n+1 limbs and is reused, no allocation.
+fn double_mod(x: &[u32], m: &[u32], out: &mut [u32], tmp: &mut [u32]) {
+    let n = m.len();
+    let mut carry = 0u64;
+    for i in 0..n {
+        let v = ((x[i] as u64) << 1) | carry;
+        tmp[i] = v as u32;
+        carry = v >> 32;
+    }
+    tmp[n] = carry as u32;
+    if tmp[n] != 0 || cmp_limbs(&tmp[..n], m) != Ordering::Less {
+        let mut borrow = 0i64;
+        for i in 0..n {
+            let v = tmp[i] as i64 - m[i] as i64 - borrow;
+            tmp[i] = v as u32;
+            borrow = if v < 0 { 1 } else { 0 };
+        }
+        tmp[n] -= borrow as u32;
+    }
+    out.copy_from_slice(&tmp[..n]);
+}
+
+// out = a*b*R^{-1} mod m. t is a reusable 2n+1 limb scratch buffer.
+fn mont_mul(a: &[u32], b: &[u32], m: &[u32], mp: u32, t: &mut [u32], out: &mut [u32]) {
+    let n = m.len();
+    t.fill(0);
+    for i in 0..n {
+        let mut carry = 0u64;
+        let ai = a[i] as u64;
+        for j in 0..n {
+            let v = t[i + j] as u64 + ai * b[j] as u64 + carry;
+            t[i + j] = v as u32;
+            carry = v >> 32;
+        }
+        t[i + n] = carry as u32;
+    }
+    for i in 0..n {
+        let u = t[i].wrapping_mul(mp) as u64;
+        let mut carry = 0u64;
+        for j in 0..n {
+            let v = t[i + j] as u64 + u * m[j] as u64 + carry;
+            t[i + j] = v as u32;
+            carry = v >> 32;
+        }
+        let mut k = i + n;
+        while carry != 0 {
+            let v = t[k] as u64 + carry;
+            t[k] = v as u32;
+            carry = v >> 32;
+            k += 1;
+        }
+    }
+    // Quotient is t[n..=2n]; it is < 2m, so one conditional subtraction suffices.
+    if t[2 * n] != 0 || cmp_limbs(&t[n..2 * n], m) != Ordering::Less {
+        let mut borrow = 0i64;
+        for j in 0..n {
+            let v = t[n + j] as i64 - m[j] as i64 - borrow;
+            t[n + j] = v as u32;
+            borrow = if v < 0 { 1 } else { 0 };
+        }
+        t[2 * n] -= borrow as u32;
+    }
+    out.copy_from_slice(&t[n..2 * n]);
+}
+
+fn montgomery_modpow(base: &Big, exp: &Big, modulus: &Big) -> Big {
+    let n = modulus.0.len();
+    let m = &modulus.0;
+    let mp = mont_inverse(m[0]);
+
+    // R mod m and R^2 mod m by repeated doubling (once, outside the exponent loop).
+    let mut cur = vec![0u32; n];
+    let mut nxt = vec![0u32; n];
+    let mut tmp = vec![0u32; n + 1];
+    cur[0] = 1;
+    for _ in 0..(32 * n) {
+        double_mod(&cur, m, &mut nxt, &mut tmp);
+        std::mem::swap(&mut cur, &mut nxt);
+    }
+    let r = cur.clone();
+    for _ in 0..(32 * n) {
+        double_mod(&cur, m, &mut nxt, &mut tmp);
+        std::mem::swap(&mut cur, &mut nxt);
+    }
+    let r2 = cur;
+
+    let rem = base.div_rem2(modulus).1;
+    let mut b = vec![0u32; n];
+    b[..rem.0.len()].copy_from_slice(&rem.0);
+
+    let mut t = vec![0u32; 2 * n + 1];
+    let mut g = vec![0u32; n];
+    mont_mul(&b, &r2, m, mp, &mut t, &mut g);
+
+    // Window table, all digit values 0..2^w-1 in Montgomery form.
+    let bits = exp.bit_len();
+    let w = if bits >= 512 { 5 } else { 4 };
+    let table_len = 1usize << w;
+    let mut table = vec![vec![0u32; n]; table_len];
+    table[0].copy_from_slice(&r);
+    for i in 1..table_len {
+        mont_mul(&table[i - 1], &g, m, mp, &mut t, &mut nxt);
+        table[i].copy_from_slice(&nxt);
+    }
+
+    let mut acc = r;
+    let mut acc2 = vec![0u32; n];
+    let mut remaining = bits;
+    let mut first = true;
+    while remaining > 0 {
+        let take = if first { (remaining - 1) % w + 1 } else { w };
+        let mut digit = 0usize;
+        for bit in ((remaining - take)..remaining).rev() {
+            digit = (digit << 1) | exp.bit(bit) as usize;
+        }
+        for _ in 0..take {
+            mont_mul(&acc, &acc, m, mp, &mut t, &mut acc2);
+            std::mem::swap(&mut acc, &mut acc2);
+        }
+        if digit != 0 {
+            mont_mul(&acc, &table[digit], m, mp, &mut t, &mut acc2);
+            std::mem::swap(&mut acc, &mut acc2);
+        }
+        remaining -= take;
+        first = false;
+    }
+
+    let mut one = vec![0u32; n];
+    one[0] = 1;
+    mont_mul(&acc, &one, m, mp, &mut t, &mut acc2);
+    Big(acc2).norm()
 }
 
 impl Add for &Big { type Output = Big; fn add(self, o: &Big) -> Big { Big::add(self, o) } }
@@ -192,5 +349,57 @@ mod tests {
         let v = Big::from_bytes_be(&[0x01, 0x02, 0x03]);
         assert_eq!(v.to_bytes_be(), vec![1, 2, 3]);
         assert_eq!(v.to_bytes_be_pad(5), vec![0, 0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn montgomery_matches_binary() {
+        let p = Big::from_bytes_be(&[0xff; 32]);
+        let cases = [
+            (Big::from_u64(3), Big::from_u64(5), p.clone()),
+            (Big::from_u64(0), Big::zero(), p.clone()),
+            (Big::from_u64(0), Big::from_u64(7), p.clone()),
+            (Big::from_u64(7), Big::zero(), p.clone()),
+            (Big::from_u64(1), Big::from_u64(12345), Big::one()),
+            (Big::from_u64(9), Big::from_u64(13), Big::from_u64(10)),
+            (Big::from_u64(17), Big::from_u64(19), Big::from_u64(3)),
+        ];
+        for (b, e, m) in cases {
+            assert_eq!(b.modpow(&e, &m), modpow_binary(&b, &e, &m));
+        }
+    }
+
+    #[test]
+    fn montgomery_random_vectors() {
+        let m = Big::from_bytes_be(&hex_decode("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff").unwrap());
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in [1usize, 2, 4, 8, 12] {
+            let mut bl = Vec::with_capacity(len);
+            let mut el = Vec::with_capacity(len);
+            for _ in 0..len {
+                bl.push(next() as u32);
+                el.push((next() as u32) | 1);
+            }
+            let b = Big(bl).norm();
+            let e = Big(el).norm();
+            assert_eq!(b.modpow(&e, &m), modpow_binary(&b, &e, &m));
+        }
+    }
+
+    #[test]
+    fn montgomery_windows_all_lengths() {
+        let m = Big::from_u64(268435459);
+        let b = Big::from_u64(123456789);
+        for bits in 1..=70 {
+            let mut limbs = vec![0u32; (bits + 31) / 32];
+            for i in 0..bits { limbs[i / 32] |= 1 << (i % 32); }
+            let e = Big(limbs);
+            assert_eq!(b.modpow(&e, &m), modpow_binary(&b, &e, &m));
+        }
     }
 }

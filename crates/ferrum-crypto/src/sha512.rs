@@ -35,6 +35,19 @@ const H512: [u64; 8] = [
 #[derive(Clone)]
 struct Engine { state: [u64; 8], buf: [u8; 128], used: usize, len: u128, out_len: usize }
 
+macro_rules! round {
+    ($a:ident,$b:ident,$c:ident,$d:ident,$e:ident,$f:ident,$g:ident,$h:ident,$w:expr,$k:expr) => {{
+        let s1 = $e.rotate_right(14) ^ $e.rotate_right(18) ^ $e.rotate_right(41);
+        let ch = ($e & $f) ^ ((!$e) & $g);
+        let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add($k).wrapping_add($w);
+        let s0 = $a.rotate_right(28) ^ $a.rotate_right(34) ^ $a.rotate_right(39);
+        let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+        let t2 = s0.wrapping_add(maj);
+        $h = $g; $g = $f; $f = $e; $e = $d.wrapping_add(t1);
+        $d = $c; $c = $b; $b = $a; $a = t1.wrapping_add(t2);
+    }};
+}
+
 impl Engine {
     fn new(out_len: usize) -> Self {
         let state = if out_len == 48 { H384 } else { H512 };
@@ -47,40 +60,109 @@ impl Engine {
             self.buf[self.used..self.used + n].copy_from_slice(&data[..n]);
             self.used += n;
             data = &data[n..];
-            if self.used == 128 { let b = self.buf; self.compress(&b); self.used = 0; }
+            if self.used == 128 { Self::compress(&mut self.state, &self.buf); self.used = 0; }
         }
         while data.len() >= 128 {
-            self.compress(data[..128].try_into().unwrap());
+            Self::compress(&mut self.state, &data[..128]);
             data = &data[128..];
         }
         if !data.is_empty() { self.buf[..data.len()].copy_from_slice(data); self.used = data.len(); }
     }
-    fn compress(&mut self, block: &[u8; 128]) {
+    fn compress(state: &mut [u64; 8], block: &[u8]) {
         let mut w = [0u64; 80];
-        for i in 0..16 {
-            let mut v = 0u64;
-            for j in 0..8 { v = (v << 8) | block[i * 8 + j] as u64; }
-            w[i] = v;
+        for (i, chunk) in block.chunks_exact(8).take(16).enumerate() {
+            w[i] = u64::from_be_bytes(chunk.try_into().unwrap());
         }
         for i in 16..80 {
             let s0 = w[i-15].rotate_right(1) ^ w[i-15].rotate_right(8) ^ (w[i-15] >> 7);
             let s1 = w[i-2].rotate_right(19) ^ w[i-2].rotate_right(61) ^ (w[i-2] >> 6);
             w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
         }
-        let [mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut h] = self.state;
-        for i in 0..80 {
-            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h=g; g=f; f=e; e=d.wrapping_add(t1); d=c; c=b; b=a; a=t1.wrapping_add(t2);
-        }
-        self.state[0]=self.state[0].wrapping_add(a); self.state[1]=self.state[1].wrapping_add(b);
-        self.state[2]=self.state[2].wrapping_add(c); self.state[3]=self.state[3].wrapping_add(d);
-        self.state[4]=self.state[4].wrapping_add(e); self.state[5]=self.state[5].wrapping_add(f);
-        self.state[6]=self.state[6].wrapping_add(g); self.state[7]=self.state[7].wrapping_add(h);
+        let [mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut h] = *state;
+        round!(a,b,c,d,e,f,g,h,w[0],K[0]);
+        round!(a,b,c,d,e,f,g,h,w[1],K[1]);
+        round!(a,b,c,d,e,f,g,h,w[2],K[2]);
+        round!(a,b,c,d,e,f,g,h,w[3],K[3]);
+        round!(a,b,c,d,e,f,g,h,w[4],K[4]);
+        round!(a,b,c,d,e,f,g,h,w[5],K[5]);
+        round!(a,b,c,d,e,f,g,h,w[6],K[6]);
+        round!(a,b,c,d,e,f,g,h,w[7],K[7]);
+        round!(a,b,c,d,e,f,g,h,w[8],K[8]);
+        round!(a,b,c,d,e,f,g,h,w[9],K[9]);
+        round!(a,b,c,d,e,f,g,h,w[10],K[10]);
+        round!(a,b,c,d,e,f,g,h,w[11],K[11]);
+        round!(a,b,c,d,e,f,g,h,w[12],K[12]);
+        round!(a,b,c,d,e,f,g,h,w[13],K[13]);
+        round!(a,b,c,d,e,f,g,h,w[14],K[14]);
+        round!(a,b,c,d,e,f,g,h,w[15],K[15]);
+        round!(a,b,c,d,e,f,g,h,w[16],K[16]);
+        round!(a,b,c,d,e,f,g,h,w[17],K[17]);
+        round!(a,b,c,d,e,f,g,h,w[18],K[18]);
+        round!(a,b,c,d,e,f,g,h,w[19],K[19]);
+        round!(a,b,c,d,e,f,g,h,w[20],K[20]);
+        round!(a,b,c,d,e,f,g,h,w[21],K[21]);
+        round!(a,b,c,d,e,f,g,h,w[22],K[22]);
+        round!(a,b,c,d,e,f,g,h,w[23],K[23]);
+        round!(a,b,c,d,e,f,g,h,w[24],K[24]);
+        round!(a,b,c,d,e,f,g,h,w[25],K[25]);
+        round!(a,b,c,d,e,f,g,h,w[26],K[26]);
+        round!(a,b,c,d,e,f,g,h,w[27],K[27]);
+        round!(a,b,c,d,e,f,g,h,w[28],K[28]);
+        round!(a,b,c,d,e,f,g,h,w[29],K[29]);
+        round!(a,b,c,d,e,f,g,h,w[30],K[30]);
+        round!(a,b,c,d,e,f,g,h,w[31],K[31]);
+        round!(a,b,c,d,e,f,g,h,w[32],K[32]);
+        round!(a,b,c,d,e,f,g,h,w[33],K[33]);
+        round!(a,b,c,d,e,f,g,h,w[34],K[34]);
+        round!(a,b,c,d,e,f,g,h,w[35],K[35]);
+        round!(a,b,c,d,e,f,g,h,w[36],K[36]);
+        round!(a,b,c,d,e,f,g,h,w[37],K[37]);
+        round!(a,b,c,d,e,f,g,h,w[38],K[38]);
+        round!(a,b,c,d,e,f,g,h,w[39],K[39]);
+        round!(a,b,c,d,e,f,g,h,w[40],K[40]);
+        round!(a,b,c,d,e,f,g,h,w[41],K[41]);
+        round!(a,b,c,d,e,f,g,h,w[42],K[42]);
+        round!(a,b,c,d,e,f,g,h,w[43],K[43]);
+        round!(a,b,c,d,e,f,g,h,w[44],K[44]);
+        round!(a,b,c,d,e,f,g,h,w[45],K[45]);
+        round!(a,b,c,d,e,f,g,h,w[46],K[46]);
+        round!(a,b,c,d,e,f,g,h,w[47],K[47]);
+        round!(a,b,c,d,e,f,g,h,w[48],K[48]);
+        round!(a,b,c,d,e,f,g,h,w[49],K[49]);
+        round!(a,b,c,d,e,f,g,h,w[50],K[50]);
+        round!(a,b,c,d,e,f,g,h,w[51],K[51]);
+        round!(a,b,c,d,e,f,g,h,w[52],K[52]);
+        round!(a,b,c,d,e,f,g,h,w[53],K[53]);
+        round!(a,b,c,d,e,f,g,h,w[54],K[54]);
+        round!(a,b,c,d,e,f,g,h,w[55],K[55]);
+        round!(a,b,c,d,e,f,g,h,w[56],K[56]);
+        round!(a,b,c,d,e,f,g,h,w[57],K[57]);
+        round!(a,b,c,d,e,f,g,h,w[58],K[58]);
+        round!(a,b,c,d,e,f,g,h,w[59],K[59]);
+        round!(a,b,c,d,e,f,g,h,w[60],K[60]);
+        round!(a,b,c,d,e,f,g,h,w[61],K[61]);
+        round!(a,b,c,d,e,f,g,h,w[62],K[62]);
+        round!(a,b,c,d,e,f,g,h,w[63],K[63]);
+        round!(a,b,c,d,e,f,g,h,w[64],K[64]);
+        round!(a,b,c,d,e,f,g,h,w[65],K[65]);
+        round!(a,b,c,d,e,f,g,h,w[66],K[66]);
+        round!(a,b,c,d,e,f,g,h,w[67],K[67]);
+        round!(a,b,c,d,e,f,g,h,w[68],K[68]);
+        round!(a,b,c,d,e,f,g,h,w[69],K[69]);
+        round!(a,b,c,d,e,f,g,h,w[70],K[70]);
+        round!(a,b,c,d,e,f,g,h,w[71],K[71]);
+        round!(a,b,c,d,e,f,g,h,w[72],K[72]);
+        round!(a,b,c,d,e,f,g,h,w[73],K[73]);
+        round!(a,b,c,d,e,f,g,h,w[74],K[74]);
+        round!(a,b,c,d,e,f,g,h,w[75],K[75]);
+        round!(a,b,c,d,e,f,g,h,w[76],K[76]);
+        round!(a,b,c,d,e,f,g,h,w[77],K[77]);
+        round!(a,b,c,d,e,f,g,h,w[78],K[78]);
+        round!(a,b,c,d,e,f,g,h,w[79],K[79]);
+        state[0]=state[0].wrapping_add(a); state[1]=state[1].wrapping_add(b);
+        state[2]=state[2].wrapping_add(c); state[3]=state[3].wrapping_add(d);
+        state[4]=state[4].wrapping_add(e); state[5]=state[5].wrapping_add(f);
+        state[6]=state[6].wrapping_add(g); state[7]=state[7].wrapping_add(h);
     }
     fn finish(mut self) -> Vec<u8> {
         let bit_len = self.len * 8;
@@ -88,11 +170,12 @@ impl Engine {
         self.used += 1;
         if self.used > 112 {
             self.buf[self.used..].fill(0);
-            let b = self.buf; self.compress(&b); self.used = 0;
+            Self::compress(&mut self.state, &self.buf);
+            self.used = 0;
         }
         self.buf[self.used..112].fill(0);
         self.buf[112..128].copy_from_slice(&bit_len.to_be_bytes());
-        let b = self.buf; self.compress(&b);
+        Self::compress(&mut self.state, &self.buf);
         let mut out = Vec::with_capacity(self.out_len);
         for w in self.state { out.extend_from_slice(&w.to_be_bytes()); }
         out.truncate(self.out_len);

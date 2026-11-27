@@ -94,3 +94,30 @@ fn entities_without_semicolon_decode() {
     assert_eq!(decode_entities("&#x1F600; &#65;"), "😀 A");
 }
 
+
+#[test]
+fn table_stray_markup_stays_at_insertion_point() {
+    let dom = parse("<html><body><table><div id='stray'>x</div><tr><td>ok</td></tr></table></body></html>");
+    let table = dom.query_selector("table").unwrap();
+    let stray = dom.by_id("stray").unwrap();
+    assert_eq!(dom.nodes[stray].parent, Some(table));
+    assert_eq!(dom.text_content(stray), "x");
+    assert_eq!(dom.text_content(dom.query_selector("td").unwrap()), "ok");
+}
+
+#[test]
+fn select_option_and_noscript() {
+    let dom = parse("<html><body><select id='s'><option value='a'>A<option value='b'>B</select><noscript id='n'>fallback</noscript></body></html>");
+    let select = dom.by_id("s").unwrap();
+    assert_eq!(dom.get_elements_by_tag_name("option").len(), 2);
+    assert_eq!(dom.attr(dom.get_elements_by_tag_name("option")[1], "value"), Some("b"));
+    assert!(dom.query_selector_all("option").iter().all(|&id| dom.is_ancestor(select, id)));
+    let noscript = dom.by_id("n").unwrap();
+    assert_eq!(dom.text_content(noscript), "fallback");
+}
+
+#[test]
+fn more_named_entities() {
+    assert_eq!(decode_entities("&AElig;&eacute;&szlig;&OElig;&oelig;&Scaron;"), "ÆéßŒœŠ");
+    assert_eq!(decode_entities("&copy &reg;"), "© ®");
+}

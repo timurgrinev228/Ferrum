@@ -12,13 +12,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const GLYPH_CACHE_CAP: usize = 4096;
+const AUX_CACHE_CAP: usize = 8192;
+/// Subpixel coverage is kept for UI sizes; larger runs use grayscale to avoid
+/// coloured fringing on high-DPI panels.
+const SUBPIXEL_MAX_PX: f32 = 32.0;
+
 pub fn rgba(c: u32) -> [u8; 4] { [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8] }
 
 /// Glyph slots: 0 = regular face, 1 = bold face, 2.. = fallback faces, 255 = bitmap.
 const SLOT_BITMAP: u8 = 255;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct GlyphKey { ch: char, size_q: u16, slot: u8 }
+struct GlyphKey { ch: char, size_q: u16, slot: u8, subpixel: bool }
 
 #[derive(Clone)]
 struct Glyph {
@@ -26,7 +32,57 @@ struct Glyph {
     ymin: i32,
     width: usize,
     height: usize,
+    /// Grayscale coverage, or RGB-swizzled coverage when `subpixel` was requested.
     bitmap: Vec<u8>,
+}
+
+/// Bounded glyph cache with approximate LRU eviction. Recency is tracked by a
+/// monotonic stamp; eviction only touches the oldest quarter of the map.
+struct GlyphCache {
+    entries: HashMap<GlyphKey, Arc<Glyph>>,
+    stamps: HashMap<GlyphKey, u64>,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl GlyphCache {
+    fn new() -> Self {
+        Self { entries: HashMap::new(), stamps: HashMap::new(), clock: 0, hits: 0, misses: 0 }
+    }
+
+    fn get_or_insert(&mut self, key: GlyphKey, make: impl FnOnce() -> Arc<Glyph>) -> Arc<Glyph> {
+        if let Some(glyph) = self.entries.get(&key) {
+            self.hits += 1;
+            self.stamps.insert(key, self.clock);
+            self.clock = self.clock.wrapping_add(1);
+            return glyph.clone();
+        }
+        self.misses += 1;
+        if self.entries.len() >= GLYPH_CACHE_CAP { self.evict(); }
+        let glyph = make();
+        self.entries.insert(key, glyph.clone());
+        self.stamps.insert(key, self.clock);
+        self.clock = self.clock.wrapping_add(1);
+        glyph
+    }
+
+    fn evict(&mut self) {
+        let mut oldest: Vec<(u64, GlyphKey)> =
+            self.stamps.iter().map(|(&key, &stamp)| (stamp, key)).collect();
+        oldest.sort_unstable_by_key(|&(stamp, _)| stamp);
+        for (_, key) in oldest.into_iter().take(GLYPH_CACHE_CAP / 4) {
+            self.entries.remove(&key);
+            self.stamps.remove(&key);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.stamps.clear();
+        self.hits = 0;
+        self.misses = 0;
+    }
 }
 
 struct FontSet {
@@ -34,8 +90,12 @@ struct FontSet {
     bold: Option<Font>,
     fallback_paths: Vec<Vec<PathBuf>>,
     fallback_loaded: Vec<Option<Font>>,
+    fallback_tried: Vec<bool>,
     cjk_paths: Vec<PathBuf>,
     cjk_loaded: bool,
+    cjk_slot: Option<u8>,
+    /// Bumped whenever a face is loaded lazily so cached resolutions expire.
+    generation: u32,
 }
 
 impl FontSet {
@@ -60,23 +120,35 @@ impl FontSet {
         ];
         let fallback_paths: Vec<Vec<PathBuf>> = fallback_names.iter().map(|n| font_names(&[n])).collect();
         let fallback_loaded = vec![None; fallback_paths.len()];
+        let fallback_tried = vec![false; fallback_paths.len()];
         // CJK faces are 19MB collections: remember where they are, but only
         // parse one when a character actually needs it.
-        let cjk_paths = font_names(&["NotoSansCJK-Regular.ttc", "NotoSerifCJK-Regular.ttc"]);
-        Self { regular, bold, fallback_paths, fallback_loaded, cjk_paths, cjk_loaded: false }
+        let cjk_paths = font_names(&[
+            "NotoSansCJK-Regular.ttc", "NotoSansCJK-Light.ttc",
+            "NotoSansCJKsc-Regular.otf", "NotoSansSC-Regular.otf",
+            "NotoSerifCJK-Regular.ttc",
+        ]);
+        Self {
+            regular, bold, fallback_paths, fallback_loaded, fallback_tried,
+            cjk_paths, cjk_loaded: false, cjk_slot: None, generation: 0,
+        }
     }
 
     fn ensure_cjk(&mut self) {
         if self.cjk_loaded { return; }
         self.cjk_loaded = true;
         // A 19MB CJK collection costs hundreds of MB of RSS. Keep it opt-in;
-        // ordinary pages use the compact bitmap fallback for rare CJK glyphs.
+        // ordinary pages use the compact symbol fallback for rare CJK glyphs.
         if std::env::var_os("FERRUM_CJK").is_none() { return; }
-        for index in 0..1 {
+        for index in 0..2 {
             let settings = FontSettings { collection_index: index, ..FontSettings::default() };
             if let Some(font) = load_font_with(&self.cjk_paths, settings) {
+                let slot = 2 + self.fallback_loaded.len() as u8;
                 self.fallback_paths.push(Vec::new());
                 self.fallback_loaded.push(Some(font));
+                self.fallback_tried.push(true);
+                self.cjk_slot = Some(slot);
+                font_set_changed(self);
                 return;
             }
         }
@@ -93,9 +165,51 @@ impl FontSet {
     }
 }
 
+/// Invalidate every derived cache after a lazy font load: a character that
+/// previously resolved to a bitmap may now have a real outline face.
+fn font_set_changed(set: &mut FontSet) {
+    set.generation = set.generation.wrapping_add(1);
+    RESOLVE_CACHE.with(|c| c.borrow_mut().clear());
+    KERN_CACHE.with(|c| c.borrow_mut().clear());
+    TEXT_WIDTH_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+fn font_generation() -> u32 {
+    FONTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        slot.get_or_insert_with(FontSet::load).generation
+    })
+}
+
+/// Drop glyph, resolution, kerning and text-width caches.
+pub fn clear_caches() {
+    GLYPHS.with(|c| c.borrow_mut().clear());
+    RESOLVE_CACHE.with(|c| c.borrow_mut().clear());
+    KERN_CACHE.with(|c| c.borrow_mut().clear());
+    TEXT_WIDTH_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// `(entries, capacity, hits, misses)` for the thread-local glyph cache.
+pub fn glyph_cache_stats() -> (usize, usize, u64, u64) {
+    GLYPHS.with(|c| {
+        let c = c.borrow();
+        (c.entries.len(), GLYPH_CACHE_CAP, c.hits, c.misses)
+    })
+}
+
+/// Whether the default `Raster::text` path uses LCD subpixel coverage.
+/// `FERRUM_SUBPIXEL=0|off|false` forces grayscale; otherwise it is enabled
+/// only up to `SUBPIXEL_MAX_PX`.
+pub fn has_subpixel_antialiasing(size: f32) -> bool {
+    match std::env::var("FERRUM_SUBPIXEL") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Err(_) => quantize(size) <= SUBPIXEL_MAX_PX,
+    }
+}
+
 thread_local! {
     static FONTS: RefCell<Option<FontSet>> = const { RefCell::new(None) };
-    static GLYPHS: RefCell<HashMap<GlyphKey, Arc<Glyph>>> = RefCell::new(HashMap::new());
+    static GLYPHS: RefCell<GlyphCache> = RefCell::new(GlyphCache::new());
 }
 
 fn font_names(names: &[&str]) -> Vec<PathBuf> {
@@ -166,12 +280,18 @@ fn size_key(px: f32) -> u16 { (px * 4.0).round() as u16 }
 
 fn covers(font: &Font, ch: char) -> bool { font.chars().contains_key(&ch) }
 
+#[derive(Clone, Copy)]
 struct Resolved { slot: u8, advance: f32 }
 
 fn is_cjk(ch: char) -> bool {
     matches!(ch as u32,
         0x3400..=0x9fff | 0xf900..=0xfaff | 0x3040..=0x30ff | 0xac00..=0xd7af
         | 0x20000..=0x2fa1f)
+}
+
+fn resolved_from(set: &FontSet, slot: u8, ch: char, px: f32) -> Resolved {
+    let advance = set.font(slot).map(|f| f.metrics(ch, px).advance_width).unwrap_or(px * 0.5);
+    Resolved { slot, advance }
 }
 
 fn resolve(set: &mut FontSet, ch: char, px: f32, bold: bool) -> Resolved {
@@ -182,21 +302,34 @@ fn resolve(set: &mut FontSet, ch: char, px: f32, bold: bool) -> Resolved {
     } else {
         SLOT_BITMAP
     };
-    if primary != SLOT_BITMAP {
-        let advance = set.font(primary).map(|f| f.metrics(ch, px).advance_width).unwrap_or(px * 0.5);
-        return Resolved { slot: primary, advance };
-    }
-    if is_cjk(ch) { set.ensure_cjk(); }
-    let names = set.fallback_paths.clone();
-    for (i, paths) in names.iter().enumerate().take(3) {
-        if set.fallback_loaded.get(i).and_then(|f| f.as_ref()).is_none() {
-            let font = load_font(paths);
-            if i < set.fallback_loaded.len() { set.fallback_loaded[i] = font; }
-        }
-        if let Some(font) = set.fallback_loaded.get(i).and_then(|f| f.as_ref()) {
-            if covers(font, ch) {
-                return Resolved { slot: (i + 2) as u8, advance: font.metrics(ch, px).advance_width };
+    if primary != SLOT_BITMAP { return resolved_from(set, primary, ch, px); }
+
+    if is_cjk(ch) {
+        set.ensure_cjk();
+        if let Some(slot) = set.cjk_slot {
+            if set.font(slot).is_some_and(|f| covers(f, ch)) {
+                return resolved_from(set, slot, ch, px);
             }
+        }
+    }
+    // Already-loaded faces are cheap: search all of them, not just the first
+    // three, so a glyph can move to a later symbol face in a mixed run.
+    for i in 0..set.fallback_loaded.len() {
+        if set.fallback_loaded[i].as_ref().is_some_and(|f| covers(f, ch)) {
+            return resolved_from(set, (i + 2) as u8, ch, px);
+        }
+    }
+    // Lazily parse symbol faces only once; failures are remembered so unknown
+    // codepoints do not re-read multi-megabyte files on every character.
+    for i in 0..set.fallback_paths.len() {
+        if set.fallback_tried[i] || set.fallback_loaded[i].is_some() { continue; }
+        set.fallback_tried[i] = true;
+        let font = load_font(&set.fallback_paths[i]);
+        let loaded = font.is_some();
+        set.fallback_loaded[i] = font;
+        if loaded { font_set_changed(set); }
+        if set.fallback_loaded[i].as_ref().is_some_and(|f| covers(f, ch)) {
+            return resolved_from(set, (i + 2) as u8, ch, px);
         }
     }
     if let Some(scale) = bitmap_scale(ch, px) {
@@ -204,21 +337,31 @@ fn resolve(set: &mut FontSet, ch: char, px: f32, bold: bool) -> Resolved {
     }
     // Unknown codepoint: prefer the face's own "missing glyph" over the
     // 5x7 bitmap question mark, but keep a usable advance.
-    if let Some(font) = set.regular.as_ref().or(set.bold.as_ref()) {
-        return Resolved { slot: 0, advance: font.metrics(ch, px).advance_width };
+    if set.regular.as_ref().or(set.bold.as_ref()).is_some() {
+        return resolved_from(set, 0, ch, px);
     }
     Resolved { slot: SLOT_BITMAP, advance: px * 0.5 }
 }
 
 fn rasterize_glyph(set: &FontSet, key: GlyphKey, px: f32) -> Arc<Glyph> {
     if let Some(font) = set.font(key.slot) {
-        let (m, bitmap) = font.rasterize(key.ch, px);
+        let (m, bitmap) = if key.subpixel {
+            font.rasterize_subpixel(key.ch, px)
+        } else {
+            font.rasterize(key.ch, px)
+        };
         return Arc::new(Glyph {
             xmin: m.xmin, ymin: m.ymin, width: m.width, height: m.height, bitmap,
         });
     }
     let scale = bitmap_scale(key.ch, px).unwrap_or_else(|| (px / 8.0).max(1.0));
-    Arc::new(bitmap_glyph(key.ch, scale))
+    let mut glyph = bitmap_glyph(key.ch, scale);
+    if key.subpixel {
+        let mut swizzled = Vec::with_capacity(glyph.bitmap.len() * 3);
+        for &v in &glyph.bitmap { swizzled.extend_from_slice(&[v, v, v]); }
+        glyph.bitmap = swizzled;
+    }
+    Arc::new(glyph)
 }
 
 fn bitmap_scale(ch: char, px: f32) -> Option<f32> {
@@ -252,28 +395,46 @@ struct TextShape {
     ascent: f32,
 }
 
-/// Shape text with real font metrics. When `raster` is false only widths are
-/// computed (used for measuring and wrapping); the pen logic is identical.
+// Shape text with real font metrics. When `raster` is false only widths are
+// computed (used for measuring and wrapping); the pen logic is identical.
 thread_local! {
-    static ADVANCE_CACHE: RefCell<HashMap<(char, u16, bool), f32>> =
+    static RESOLVE_CACHE: RefCell<HashMap<(char, u16, bool, u32), Resolved>> =
+        RefCell::new(HashMap::new());
+    static KERN_CACHE: RefCell<HashMap<(char, char, u16, u8, u32), f32>> =
         RefCell::new(HashMap::new());
 }
 
-fn cached_advance(set: &mut FontSet, ch: char, px: f32, bold: bool) -> f32 {
-    let key = (ch, size_key(px), bold);
-    if let Some(advance) = ADVANCE_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return advance;
-    }
-    let advance = resolve(set, ch, px, bold).advance;
-    ADVANCE_CACHE.with(|c| {
+fn cached_resolve(set: &mut FontSet, ch: char, px: f32, bold: bool) -> Resolved {
+    let key = (ch, size_key(px), bold, set.generation);
+    if let Some(r) = RESOLVE_CACHE.with(|c| c.borrow().get(&key).copied()) { return r; }
+    let r = resolve(set, ch, px, bold);
+    RESOLVE_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        if cache.len() >= 8192 { cache.clear(); }
-        cache.insert(key, advance);
+        if cache.len() >= AUX_CACHE_CAP { cache.clear(); }
+        cache.insert(key, r);
     });
-    advance
+    r
+}
+
+fn cached_kern(set: &FontSet, left: char, right: char, px: f32, slot: u8) -> f32 {
+    let key = (left, right, size_key(px), slot, set.generation);
+    if let Some(kern) = KERN_CACHE.with(|c| c.borrow().get(&key).copied()) { return kern; }
+    let kern = set.font(slot)
+        .and_then(|f| f.horizontal_kern(left, right, px))
+        .unwrap_or(0.0);
+    KERN_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= AUX_CACHE_CAP { cache.clear(); }
+        cache.insert(key, kern);
+    });
+    kern
 }
 
 fn shape_text(text: &str, size: f32, bold: bool, raster: bool) -> TextShape {
+    shape_text_with(text, size, bold, raster, false)
+}
+
+fn shape_text_with(text: &str, size: f32, bold: bool, raster: bool, subpixel: bool) -> TextShape {
     let px = quantize(size);
     FONTS.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -300,7 +461,7 @@ fn shape_text(text: &str, size: f32, bold: bool, raster: bool) -> TextShape {
                     }
                     '\r' => continue,
                     '\t' => {
-                        let space = resolve(set, ' ', px, bold).advance;
+                        let space = cached_resolve(set, ' ', px, bold).advance;
                         pen += space * 4.0;
                         line_w = line_w.max(pen);
                         prev = None;
@@ -308,23 +469,20 @@ fn shape_text(text: &str, size: f32, bold: bool, raster: bool) -> TextShape {
                     }
                     _ => {}
                 }
-                if !raster {
-                    pen += cached_advance(set, ch, px, bold);
-                    line_w = line_w.max(pen);
-                    prev = Some((ch, u8::MAX));
-                    continue;
-                }
-                let r = resolve(set, ch, px, bold);
+                // Kerning belongs in measurement too: otherwise wrapping and
+                // caret positions drift from the painted glyphs.
+                let r = cached_resolve(set, ch, px, bold);
                 if let Some((left, left_slot)) = prev {
                     if left_slot == r.slot {
-                        pen += set.font(r.slot)
-                            .and_then(|f| f.horizontal_kern(left, ch, px))
-                            .unwrap_or(0.0);
+                        pen += cached_kern(set, left, ch, px, r.slot);
                     }
                 }
                 if raster {
-                    let key = GlyphKey { ch, size_q: size_key(px), slot: r.slot };
-                    let glyph = cache.entry(key).or_insert_with(|| rasterize_glyph(set, key, px)).clone();
+                    let key = GlyphKey {
+                        ch, size_q: size_key(px), slot: r.slot, subpixel,
+                    };
+                    let faces: &FontSet = set;
+                    let glyph = cache.get_or_insert(key, || rasterize_glyph(faces, key, px));
                     placements.push(Placement { line, x: pen, slot: r.slot, glyph });
                 }
                 pen += r.advance;
@@ -337,9 +495,9 @@ fn shape_text(text: &str, size: f32, bold: bool, raster: bool) -> TextShape {
     })
 }
 
-/// Width of a text run in pixels using real font metrics, including kerning.
+// Width of a text run in pixels using real font metrics, including kerning.
 thread_local! {
-    static TEXT_WIDTH_CACHE: RefCell<HashMap<(u64, u16, bool), f32>> =
+    static TEXT_WIDTH_CACHE: RefCell<HashMap<(u64, u16, bool, u32), f32>> =
         RefCell::new(HashMap::new());
 }
 
@@ -352,15 +510,17 @@ fn text_hash(text: &str) -> u64 {
 }
 
 pub fn measure_text(text: &str, size: f32, bold: bool) -> f32 {
+    let hash = text_hash(text);
     let key_size = (size * 4.0).round() as u16;
-    let key = (text_hash(text), key_size, bold);
+    let key = (hash, key_size, bold, font_generation());
     if let Some(width) = TEXT_WIDTH_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return width;
     }
     let width = shape_text(text, size, bold, false).width;
+    let key = (hash, key_size, bold, font_generation());
     TEXT_WIDTH_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        if cache.len() >= 8192 { cache.clear(); }
+        if cache.len() >= AUX_CACHE_CAP { cache.clear(); }
         cache.insert(key, width);
     });
     width
@@ -896,20 +1056,46 @@ impl Raster {
         }
     }
 
-    /// Draw a text run. `x, y` is the top-left of the line box; glyphs are
-    /// placed relative to the font baseline derived from it.
+    // Draw a text run. `x, y` is the top-left of the line box; glyphs are
+    // placed relative to the font baseline derived from it.
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: u32, size: f32, bold: bool) {
-        let shaped = shape_text(text, size, bold, true);
+        self.text_with_aa(x, y, text, color, size, bold, has_subpixel_antialiasing(size));
+    }
+
+    /// Draw a text run with an explicit antialiasing mode. Subpixel mode uses
+    /// fontdue's RGB coverage and keeps the fractional pen position so glyph
+    /// edges stay sharp without column quantisation.
+    pub fn text_with_aa(
+        &mut self, x: i32, y: i32, text: &str, color: u32, size: f32, bold: bool, subpixel: bool,
+    ) {
+        let shaped = shape_text_with(text, size, bold, true, subpixel);
         let line_step = (shaped.ascent * 1.35).round().max(1.0);
         for p in shaped.placements {
             // fontdue's ymin is measured upward from the baseline, screen y grows down.
-            let gx = (x as f32 + p.x + p.glyph.xmin as f32).round() as i32;
+            let origin = x as f32 + p.x + p.glyph.xmin as f32;
+            let (gx, phase) = if subpixel {
+                let base = origin.floor();
+                let mut shift = ((origin - base) * 3.0).round() as i32;
+                let mut pixel = base as i32;
+                if shift >= 3 { pixel += 1; shift = 0; }
+                (pixel, shift as u8)
+            } else {
+                (origin.round() as i32, 0)
+            };
             let gy = (y as f32 + p.line as f32 * line_step + shaped.ascent
                 - p.glyph.ymin as f32 - p.glyph.height as f32).round() as i32;
-            self.blit(gx, gy, &p.glyph, color, 255);
+            if subpixel {
+                self.blit_subpixel(gx, gy, &p.glyph, color, 255, phase);
+            } else {
+                self.blit(gx, gy, &p.glyph, color, 255);
+            }
             // Synthetic bold when no real bold face is available for this glyph.
             if bold && p.slot != 1 && p.slot != SLOT_BITMAP {
-                self.blit(gx + 1, gy, &p.glyph, color, 110);
+                if subpixel {
+                    self.blit_subpixel(gx + 1, gy, &p.glyph, color, 110, phase);
+                } else {
+                    self.blit(gx + 1, gy, &p.glyph, color, 110);
+                }
             }
         }
     }
@@ -925,6 +1111,50 @@ impl Raster {
                 let alpha = (coverage * base_alpha / 255 * gain / 255).clamp(0, 255);
                 if alpha == 0 { continue; }
                 self.set(x + col as i32, y + row as i32, out_color | (alpha << 24));
+            }
+        }
+    }
+
+    /// Composite an RGB-swizzled coverage bitmap. `phase` shifts the coverage
+    /// stream by 0..2 subpixels to preserve the glyph's fractional x position.
+    fn blit_subpixel(
+        &mut self, x: i32, y: i32, glyph: &Glyph, color: u32, gain: u32, phase: u8,
+    ) {
+        let stride = glyph.width * 3;
+        if glyph.bitmap.len() < stride * glyph.height { return; }
+        let src = rgba(color);
+        let base_alpha = if src[3] == 0 { 255 } else { src[3] } as u32;
+        let shift = (phase % 3) as usize;
+        for row in 0..glyph.height {
+            let py = y + row as i32;
+            if py < 0 || py >= self.height as i32 { continue; }
+            let row_base = row * stride;
+            let row_end = row_base + stride;
+            for col in 0..glyph.width {
+                let px = x + col as i32;
+                if px < 0 || px >= self.width as i32 { continue; }
+                let source = row_base + col * 3 + shift;
+                let mut coverage = [0u8; 3];
+                for channel in 0..3 {
+                    let index = source + channel;
+                    if index < row_end { coverage[channel] = glyph.bitmap[index]; }
+                }
+                if coverage == [0, 0, 0] { continue; }
+                let index = (py as usize * self.width + px as usize) * 4;
+                for channel in 0..3 {
+                    let alpha = (coverage[channel] as u32 * base_alpha * gain / 65_025) as u8;
+                    if alpha == 0 { continue; }
+                    let dst = self.pixels[index + channel] as u32;
+                    self.pixels[index + channel] =
+                        ((src[channel] as u32 * alpha as u32 + dst * (255 - alpha as u32)) / 255) as u8;
+                }
+                let avg = ((coverage[0] as u16 + coverage[1] as u16 + coverage[2] as u16) / 3) as u32;
+                let alpha = (avg * base_alpha * gain / 65_025) as u8;
+                if alpha > 0 {
+                    let dst = self.pixels[index + 3] as u32;
+                    self.pixels[index + 3] =
+                        ((255 * alpha as u32 + dst * (255 - alpha as u32)) / 255) as u8;
+                }
             }
         }
     }

@@ -301,8 +301,66 @@ mod tests {
     }
 
     #[test]
+    fn builtin_collections() {
+        let out = run("let m=new Map(); m.set('a',1); m.set('b',2); m.set('a',3); \
+            let it=m[Symbol.iterator](); console.log(it.next().value.join(':'), it.next().value.join(':')); \
+            console.log(m.size, m.get('a'), m.has('b'), m.delete('b'), m.has('b')); \
+            let seen=[]; m.forEach((v,k)=>seen.push(k+v)); console.log(seen.join(',')); \
+            let s=new Set([1,2,2,3]); console.log(s.size, s.has(2), [...s].join(',')); \
+            let wm=new WeakMap(); let k={}; wm.set(k,7); console.log(wm.get(k), wm.has(k)); \
+            let ws=new WeakSet(); ws.add(k); console.log(ws.has(k)); m.clear(); console.log(m.size);");
+        assert_eq!(out, "log: a:3 b:2\nlog: 2 3 true true false\nlog: a3\nlog: 3 true 1,2,3\nlog: 7 true\nlog: true\nlog: 0");
+    }
+
+    #[test]
+    fn typed_arrays_and_binary() {
+        let out = run("let a=new Uint8Array(3); a[0]=65; a[1]=66; a[2]=67; \
+            console.log(a.length, a[0], a[1], a[2], a.buffer.byteLength); \
+            let u=new Uint16Array(2); u.set([256,513]); console.log(u[0], u[1]); \
+            let sub=u.subarray(1); console.log(sub.length, sub[0]); \
+            let f=new Float32Array([1.5,2.5]); console.log(f[1]); \
+            let i=new Int8Array([-1,2]); console.log(i[0]);");
+        assert_eq!(out, "log: 3 65 66 67 3\nlog: 256 513\nlog: 1 513\nlog: 2.5\nlog: -1");
+    }
+
+    #[test]
+    fn text_url_blob_apis() {
+        let out = run("let enc=new TextEncoder(); let bytes=enc.encode('hi'); \
+            console.log(new TextDecoder().decode(bytes), bytes[0], bytes[1]); \
+            let u=new URL('https://example.com/a/b?q=1&x=2'); \
+            console.log(u.protocol, u.host, u.pathname, u.search, u.searchParams.get('x')); \
+            u.searchParams.set('x','9'); console.log(u.searchParams.toString()); \
+            let b=new Blob(['ab','cd'],{type:'text/plain'}); b.text().then(t=>console.log(t, b.size, b.type));");
+        assert_eq!(out, "log: hi 104 105\nlog: https: example.com /a/b ?q=1&x=2 2\nlog: q=1&x=9\nlog: abcd 4 text/plain");
+    }
+
+    #[test]
+    fn event_target_abort_and_microtasks() {
+        let it = run_with_timers("<html><body></body></html>",
+            "let t=new EventTarget(); let seen=[]; t.addEventListener('go', e=>seen.push('go')); \
+             let ev={type:'go'}; t.dispatchEvent(ev); t.removeEventListener('go'); t.dispatchEvent(ev); \
+             let c=new AbortController(); c.signal.addEventListener('abort', ()=>seen.push('abort')); c.abort(); \
+             console.log(c.signal.aborted); queueMicrotask(()=>seen.push('micro'));");
+        assert_eq!(it.logs.join("|"), "log: true");
+        assert_eq!(it.animations_seen_for_test(), "go,abort,micro");
+    }
+
+    #[test]
+    fn proxy_reflect_and_object_static() {
+        let out = run("let target={a:1}; let p=new Proxy(target,{get(t,k){return t[k]*2}, set(t,k,v){t[k]=v+1; return true;}}); \
+            console.log(p.a); p.b=4; console.log(target.b, Reflect.has(target,'a'), Reflect.get(target,'a')); \
+            console.log(Reflect.ownKeys(target).join(',')); \
+            let frozen=Object.freeze({x:1}); frozen.x=2; console.log(frozen.x); \
+            let proto={hello(){return 'hi'}}; let child=Object.create(proto); console.log(child.hello()); \
+            let defined=Object.defineProperty({}, 'k', {value:7}); console.log(defined.k);");
+        assert_eq!(out, "log: 2\nlog: 5 true 1\nlog: a,b\nlog: 1\nlog: hi\nlog: 7");
+    }
+
+    #[test]
     fn strings_and_conditionals() {
         assert_eq!(run("let s='Hello'.toLowerCase(); console.log(s.includes('ell') ? 'yes':'no');"), "log: yes");
     }
 }
+
+
 

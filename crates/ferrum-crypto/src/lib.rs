@@ -23,8 +23,11 @@ pub mod x509;
 pub use aes::Aes;
 pub use chacha::ChaCha20Poly1305;
 pub use gcm::AesGcm;
-pub use kdf::{hkdf_expand_label, hmac_sha256};
-pub use sha256::sha256;
+pub use kdf::{hkdf_expand_label, hmac_sha256, pbkdf2_sha256};
+pub use p256::P256PublicKey;
+pub use rsa::RsaPublicKey;
+pub use sha256::{Sha256, sha224, sha256};
+pub use sha512::{sha384, sha512};
 pub use x25519::{X25519_BASEPOINT, x25519};
 pub use x509::{Certificate, VerifyError, load_system_roots, verify_chain};
 

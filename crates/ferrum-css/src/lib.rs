@@ -43,8 +43,53 @@ pub struct Rule {
 pub fn parse(css: &str) -> Stylesheet {
     let clean = strip_comments(css);
     let mut sheet = Stylesheet::default();
-    parse_scope(&clean, None, None, None, None, &mut sheet);
+    // `@layer a, b;` statements have no block; consume them before scopes.
+    let mut prepared = clean.clone().into_bytes();
+    let mut at = 0;
+    while let Some(rel) = clean[at..].find("@layer") {
+        let start = at + rel;
+        let tail = &clean[start + 6..];
+        let Some(semi) = tail.find(';') else { break; };
+        let brace = tail.find('{').unwrap_or(tail.len());
+        if semi > brace { at = start + 6; continue; }
+        for name in tail[..semi].split(',') {
+            let name = name.trim();
+            if !name.is_empty() && !sheet.layer_order.iter().any(|l| l == name) {
+                sheet.layer_order.push(name.to_string());
+            }
+        }
+        for b in &mut prepared[start..start + 6 + semi + 1] { *b = b' '; }
+        at = start + 6 + semi + 1;
+    }
+    let prepared = String::from_utf8(prepared).unwrap_or(clean);
+    parse_scope(&prepared, None, None, None, None, None, &mut sheet);
     sheet
+}
+
+/// Find the byte index just after a balanced `}` block body, ignoring braces
+/// inside quoted strings.
+fn find_block_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut quote = 0u8;
+    let mut i = open + 1;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quote != 0 {
+            if c == quote && (i == 0 || bytes[i - 1] != b'\\') { quote = 0; }
+        } else {
+            match c {
+                b'"' | b'\'' => quote = c,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 { return Some(i + 1); }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_keyframes(name: &str, body: &str, sheet: &mut Stylesheet) {
@@ -94,39 +139,44 @@ fn split_top_level(css: &str) -> Vec<&str> {
     out
 }
 
+/// Split a rule body into declarations (before, between and after nested
+/// blocks) and nested blocks with their prelude (`&:hover`, `@media ...`).
 fn split_body(css: &str) -> (String, Vec<(String, String)>) {
-    let mut declarations = String::new();
-    let mut nested = Vec::new();
     let bytes = css.as_bytes();
+    let mut declarations = String::with_capacity(css.len());
+    let mut nested = Vec::new();
     let mut i = 0;
     let mut start = 0;
     while i < bytes.len() {
         if bytes[i] != b'{' { i += 1; continue; }
-        let head_raw = css[start..i].trim();
-        let head = head_raw.rsplit(';').next().unwrap_or(head_raw).trim().to_string();
-        let mut depth = 1usize;
-        let mut end = i + 1;
-        while end < bytes.len() && depth > 0 {
-            match bytes[end] {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                _ => {}
-            }
-            end += 1;
+        let Some(end) = find_block_end(bytes, i) else { break; };
+        let head = css[start..i].trim();
+        let (before, selector) = match head.rfind(';') {
+            Some(pos) => (&head[..pos + 1], head[pos + 1..].trim()),
+            None => ("", head),
+        };
+        declarations.push_str(before);
+        if !selector.is_empty() {
+            nested.push((selector.to_string(), css[i + 1..end - 1].to_string()));
         }
-        if depth > 0 { break; }
-        nested.push((head, css[i + 1..end - 1].to_string()));
         i = end;
         start = end;
     }
-    if nested.is_empty() {
-        declarations.push_str(css);
-    } else {
-        // Declarations are the text preceding the first nested block.
-        let first = css.find('{').unwrap_or(css.len());
-        declarations.push_str(css[..first].trim());
-    }
+    declarations.push_str(css[start..].trim());
     (declarations, nested)
+}
+
+/// Combine a parent selector with a nested selector. Each parent in a
+/// selector list is combined independently; `&` is replaced in place, and a
+/// bare nested selector becomes a descendant selector.
+fn combine_selector(parent: &str, child: &str) -> String {
+    let child = child.trim();
+    split_top_level(parent).into_iter().filter_map(|p| {
+        let p = p.trim();
+        if p.is_empty() { return None; }
+        if child.contains('&') { Some(child.replace('&', p)) }
+        else { Some(format!("{p} {child}")) }
+    }).collect::<Vec<_>>().join(", ")
 }
 
 fn emit_rule(
@@ -154,13 +204,16 @@ fn expand_nested(
     let (decl_text, nested) = split_body(body);
     emit_rule(parent, &parse_declarations(&decl_text), media, container, supports, layer, sheet);
     for (child, child_body) in nested {
+        if child.starts_with('@') {
+            // Nested at-rules keep the enclosing selector as context.
+            let nested = format!("{} {{{}}}", child, child_body);
+            parse_scope(&nested, media.clone(), container.clone(),
+                supports.clone(), layer.clone(), Some(parent), sheet);
+            continue;
+        }
         for selector in split_top_level(&child) {
-            let selector = selector.trim();
-            let expanded = if selector.contains('&') {
-                selector.replace('&', parent)
-            } else {
-                format!("{parent} {selector}")
-            };
+            let expanded = combine_selector(parent, selector);
+            if expanded.is_empty() { continue; }
             expand_nested(&expanded, &child_body, media, container, supports, layer, sheet);
         }
     }
@@ -183,9 +236,71 @@ pub fn supports_ok(condition: &str) -> bool {
     if negate { !ok } else { ok }
 }
 
+/// Evaluate a basic `@container` condition against a known inline size.
+/// Supports named containers, `width`/`min-width`/`max-width` and `and`/`or`.
+/// Conditions that cannot be resolved are ignored rather than dropped.
+pub fn container_matches(condition: &str, width: f32) -> bool {
+    let condition = condition.trim();
+    let Some(open) = condition.find('(') else { return true; };
+    let condition = &condition[open..];
+    for (op, all) in [(" or ", false), (" and ", true)] {
+        if split_logical(condition, op).len() > 1 {
+            let parts = split_logical(condition, op);
+            let test = |p: &str| container_term(p, width);
+            return if all { parts.iter().all(|p| test(p)) } else { parts.iter().any(|p| test(p)) };
+        }
+    }
+    container_term(condition, width)
+}
+
+fn split_logical<'a>(s: &'a str, op: &str) -> Vec<&'a str> {
+    let bytes = s.as_bytes();
+    let needle = op.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && &bytes[i..i + needle.len()] == needle {
+            out.push(&s[start..i]);
+            i += needle.len();
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn container_term(term: &str, width: f32) -> bool {
+    let mut term = term.trim();
+    let negate = term.strip_prefix("not ").is_some();
+    if negate { term = term[4..].trim(); }
+    while term.starts_with('(') && term.ends_with(')') {
+        term = term[1..term.len() - 1].trim();
+    }
+    let Some((key, value)) = term.split_once(':') else { return true; };
+    let key = key.trim();
+    let Some(bound) = eval_length(value.trim(), 16.0, width) else { return true; };
+    let ok = match key {
+        "min-width" => width >= bound,
+        "max-width" => width <= bound,
+        "width" => (width - bound).abs() < 0.5,
+        _ => true,
+    };
+    if negate { !ok } else { ok }
+}
+
 fn parse_scope(
     css: &str, media: Option<String>, container: Option<String>,
-    supports: Option<String>, layer: Option<String>, sheet: &mut Stylesheet,
+    supports: Option<String>, layer: Option<String>, parent: Option<&str>,
+    sheet: &mut Stylesheet,
 ) {
     let bytes = css.as_bytes();
     let mut i = 0;
@@ -193,22 +308,14 @@ fn parse_scope(
     while i < bytes.len() {
         if bytes[i] != b'{' { i += 1; continue; }
         let head = css[start..i].trim();
-        let mut depth = 1usize;
-        let mut end = i + 1;
-        while end < bytes.len() && depth > 0 {
-            match bytes[end] {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                _ => {}
-            }
-            end += 1;
-        }
-        if depth > 0 { break; }
+        let Some(end) = find_block_end(bytes, i) else { break; };
         let body = &css[i + 1..end - 1];
         if let Some(condition) = head.strip_prefix("@media") {
-            parse_scope(body, Some(condition.trim().to_string()), container.clone(), supports.clone(), layer.clone(), sheet);
+            parse_scope(body, Some(condition.trim().to_string()), container.clone(),
+                supports.clone(), layer.clone(), parent, sheet);
         } else if let Some(condition) = head.strip_prefix("@container") {
-            parse_scope(body, media.clone(), Some(condition.trim().to_string()), supports.clone(), layer.clone(), sheet);
+            parse_scope(body, media.clone(), Some(condition.trim().to_string()),
+                supports.clone(), layer.clone(), parent, sheet);
         } else if let Some(name) = head.strip_prefix("@keyframes") {
             parse_keyframes(name.trim(), body, sheet);
         } else if let Some(name) = head.strip_prefix("@-webkit-keyframes") {
@@ -229,7 +336,8 @@ fn parse_scope(
             }
         } else if let Some(condition) = head.strip_prefix("@supports") {
             if supports_ok(condition.trim()) {
-                parse_scope(body, media.clone(), container.clone(), Some(condition.trim().to_string()), layer.clone(), sheet);
+                parse_scope(body, media.clone(), container.clone(),
+                    Some(condition.trim().to_string()), layer.clone(), parent, sheet);
             }
         } else if let Some(name) = head.strip_prefix("@layer") {
             let name = name.trim();
@@ -245,10 +353,17 @@ fn parse_scope(
                 if !sheet.layer_order.iter().any(|l| l == name) {
                     sheet.layer_order.push(name.to_string());
                 }
-                parse_scope(body, media.clone(), container.clone(), supports.clone(), Some(name.to_string()), sheet);
+                parse_scope(body, media.clone(), container.clone(), supports.clone(),
+                    Some(name.to_string()), parent, sheet);
             }
         } else if !head.starts_with('@') {
-            expand_nested(head, body, &media, &container, &supports, &layer, sheet);
+            let selector = match parent {
+                Some(p) => combine_selector(p, head),
+                None => head.to_string(),
+            };
+            if !selector.is_empty() {
+                expand_nested(&selector, body, &media, &container, &supports, &layer, sheet);
+            }
         }
         i = end;
         start = end;
@@ -270,12 +385,42 @@ fn strip_comments(s: &str) -> String {
 pub fn parse_declarations_public(s: &str) -> Vec<(String, String)> { parse_declarations(s) }
 
 fn parse_declarations(s: &str) -> Vec<(String, String)> {
-    s.split(';').filter_map(|d| {
-        let (k, v) = d.split_once(':')?;
-        let k = k.trim().to_ascii_lowercase();
-        let v = v.trim().trim_end_matches(';').to_string();
-        if k.is_empty() || v.is_empty() { None } else { Some((k, v)) }
-    }).collect()
+    // Single pass; semicolons inside functions/strings do not split.
+    let bytes = s.as_bytes();
+    let mut bounds = Vec::with_capacity(8);
+    let mut depth = 0usize;
+    let mut quote = 0u8;
+    let mut start = 0;
+    for (i, c) in bytes.iter().copied().enumerate() {
+        if quote != 0 {
+            if c == quote && (i == 0 || bytes[i - 1] != b'\\') { quote = 0; }
+        } else {
+            match c {
+                b'"' | b'\'' => quote = c,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b';' if depth == 0 => { bounds.push(start..i); start = i + 1; }
+                _ => {}
+            }
+        }
+    }
+    bounds.push(start..bytes.len());
+    let mut out = Vec::with_capacity(bounds.len());
+    for range in bounds {
+        let d = &s[range];
+        let Some(colon) = d.find(':') else { continue; };
+        let k = d[..colon].trim();
+        if k.is_empty() { continue; }
+        let v = d[colon + 1..].trim();
+        if v.is_empty() { continue; }
+        let k = if k.bytes().any(|b| b.is_ascii_uppercase()) {
+            k.to_ascii_lowercase()
+        } else {
+            k.to_string()
+        };
+        out.push((k, v.to_string()));
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -338,38 +483,340 @@ impl Default for ComputedStyle {
     }
 }
 
-fn specificity(sel: &str) -> (u32, u32, u32) {
-    let mut ids = 0; let mut classes = 0; let mut tags = 0;
-    for part in sel.split(|c: char| c.is_whitespace() || c == '>' || c == '+' || c == ',') {
-        if part.starts_with('#') { ids += 1; }
-        else if part.starts_with('.') || part.starts_with('[') || part.starts_with(':') { classes += 1; }
-        else if !part.is_empty() { tags += 1; }
+/// A complex selector is a chain of compounds preceded by a combinator.
+/// The first combinator is `\0`; the rest are ' ', '>', '+' or '~'.
+fn split_complex(selector: &str) -> Vec<(char, String)> {
+    let bytes = selector.as_bytes();
+    let mut chunks: Vec<(char, &str)> = Vec::new();
+    let mut start = 0;
+    let mut pending = '\0';
+    let mut depth = 0usize;
+    let mut quote = 0u8;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quote != 0 {
+            if c == quote && (i == 0 || bytes[i - 1] != b'\\') { quote = 0; }
+        } else {
+            match c {
+                b'"' | b'\'' => quote = c,
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b'>' | b'+' | b'~' if depth == 0 => {
+                    let head = selector[start..i].trim();
+                    if !head.is_empty() { chunks.push((pending, head)); }
+                    pending = c as char;
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
     }
-    (ids, classes, tags)
+    let tail = selector[start..].trim();
+    if !tail.is_empty() { chunks.push((pending, tail)); }
+    let mut out: Vec<(char, String)> = Vec::new();
+    for (combinator, text) in chunks {
+        if text.is_empty() { continue; }
+        for (n, word) in split_ws_top(text).into_iter().enumerate() {
+            out.push((if n == 0 { combinator } else { ' ' }, word.to_string()));
+        }
+    }
+    if out.is_empty() { out.push(('\0', selector.trim().to_string())); }
+    out[0].0 = '\0';
+    out
+}
+
+fn match_selector_list(dom: &Dom, id: NodeId, selector: &str) -> bool {
+    split_top_level(selector).into_iter().any(|group| {
+        let group = group.trim();
+        !group.is_empty() && match_complex(dom, id, &split_complex(group))
+    })
+}
+
+fn match_complex(dom: &Dom, id: NodeId, chain: &[(char, String)]) -> bool {
+    if chain.is_empty() { return false; }
+    if !match_compound(dom, id, &chain.last().unwrap().1) { return false; }
+    let mut current = id;
+    for i in (1..chain.len()).rev() {
+        // The combinator on the right compound describes the step to its left.
+        let combinator = chain[i].0;
+        let compound = &chain[i - 1].1;
+        match combinator {
+            '>' => {
+                let Some(p) = dom.parent_element(current) else { return false; };
+                if !match_compound(dom, p, compound) { return false; }
+                current = p;
+            }
+            '+' => {
+                let Some(s) = dom.previous_element_sibling(current) else { return false; };
+                if !match_compound(dom, s, compound) { return false; }
+                current = s;
+            }
+            '~' => {
+                let mut found = false;
+                let mut s = dom.previous_element_sibling(current);
+                while let Some(node) = s {
+                    if match_compound(dom, node, compound) { found = true; current = node; break; }
+                    s = dom.previous_element_sibling(node);
+                }
+                if !found { return false; }
+            }
+            _ => {
+                let mut found = false;
+                let mut p = dom.nodes[current].parent;
+                while let Some(node) = p {
+                    p = dom.nodes[node].parent;
+                    if dom.is_element(node) && match_compound(dom, node, compound) {
+                        found = true; current = node; break;
+                    }
+                }
+                if !found { return false; }
+            }
+        }
+    }
+    true
+}
+
+fn read_paren(s: &str, open: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    let mut depth = 1usize;
+    let mut i = open + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => { depth -= 1; if depth == 0 { return Some((&s[open + 1..i], i + 1)); } }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_nth(spec: &str) -> Option<(isize, isize)> {
+    let s = spec.trim().to_ascii_lowercase().replace(' ', "");
+    match s.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    if let Ok(n) = s.parse::<isize>() { return Some((0, n)); }
+    let (a, b) = s.split_once('n')?;
+    let a = match a { "" | "+" => 1, "-" => -1, _ => a.parse::<isize>().ok()? };
+    let b = if b.is_empty() { 0 } else { b.trim_start_matches('+').parse::<isize>().ok()? };
+    Some((a, b))
+}
+
+fn nth_matches(position: usize, spec: &str) -> bool {
+    let Some((a, b)) = parse_nth(spec) else { return false; };
+    let pos = position as isize;
+    if a == 0 { pos == b } else {
+        let d = pos - b;
+        a != 0 && d % a == 0 && d / a >= 0
+    }
+}
+
+fn sibling_position(dom: &Dom, id: NodeId, of_type: bool) -> (usize, usize) {
+    let Some(parent) = dom.parent_element(id) else { return (0, 0); };
+    let children = dom.element_children(parent);
+    let tag = dom.tag(id);
+    let mut position = 0;
+    let mut count = 0;
+    for child in children {
+        let same = !of_type || dom.tag(child) == tag;
+        if same { count += 1; }
+        if child == id { position = count; }
+    }
+    (position, count)
+}
+
+fn attr_matches(dom: &Dom, id: NodeId, expr: &str) -> bool {
+    let expr = expr.trim();
+    let (lhs, rhs) = match expr.split_once('=') {
+        Some((l, r)) => (l.trim(), Some(r.trim())),
+        None => (expr, None),
+    };
+    let op_len = if lhs.ends_with(['~', '|', '^', '$', '*']) { 1 } else { 0 };
+    let (name, op) = if op_len == 1 { (&lhs[..lhs.len() - 1], &lhs[lhs.len() - 1..]) } else { (lhs, "") };
+    let Some(value) = dom.attr(id, name) else { return false; };
+    let Some(want) = rhs else { return true; };
+    let insensitive = want.ends_with(" i");
+    let want = want.trim_end_matches(" i").trim_matches(['"', '\'']).trim();
+    let equal = |a: &str, b: &str| if insensitive { a.eq_ignore_ascii_case(b) } else { a == b };
+    match op {
+        "" | "=" => equal(value, want),
+        "~" => !want.is_empty() && value.split_whitespace().any(|x| equal(x, want)),
+        "|" => value.split('-').any(|x| equal(x, want)),
+        "^" => !want.is_empty() && value.starts_with(want),
+        "$" => !want.is_empty() && value.ends_with(want),
+        "*" => !want.is_empty() && value.contains(want),
+        _ => false,
+    }
+}
+
+fn pseudo_matches(dom: &Dom, id: NodeId, name: &str, arg: Option<&str>) -> bool {
+    if let Some(inner) = arg {
+        match name {
+            "not" => return !match_selector_list(dom, id, inner),
+            "is" | "where" | "matches" => return match_selector_list(dom, id, inner),
+            "has" => return split_top_level(inner).into_iter().any(|part| {
+                let part = part.trim();
+                if let Some(rest) = part.strip_prefix('>') {
+                    return dom.element_children(id).iter().any(|&c| match_selector_list(dom, c, rest.trim()));
+                }
+                if let Some(rest) = part.strip_prefix('+') {
+                    return dom.next_element_sibling(id)
+                        .map_or(false, |s| match_selector_list(dom, s, rest.trim()));
+                }
+                if let Some(rest) = part.strip_prefix('~') {
+                    let mut s = dom.next_element_sibling(id);
+                    while let Some(node) = s {
+                        if match_selector_list(dom, node, rest.trim()) { return true; }
+                        s = dom.next_element_sibling(node);
+                    }
+                    return false;
+                }
+                dom.query_selector_all(part).into_iter()
+                    .any(|c| c != id && dom.is_ancestor(id, c))
+            }),
+            "nth-child" | "nth-last-child" => {
+                let (pos, count) = sibling_position(dom, id, false);
+                let p = if name.ends_with("last-child") { count - pos + 1 } else { pos };
+                return p > 0 && nth_matches(p, inner);
+            }
+            "nth-of-type" | "nth-last-of-type" => {
+                let (pos, count) = sibling_position(dom, id, true);
+                let p = if name.ends_with("last-of-type") { count - pos + 1 } else { pos };
+                return p > 0 && nth_matches(p, inner);
+            }
+            _ => return true,
+        }
+    }
+    let (pos, count) = sibling_position(dom, id, false);
+    let (pos_type, count_type) = sibling_position(dom, id, true);
+    match name {
+        "first-child" => pos == 1,
+        "last-child" => pos == count && count > 0,
+        "only-child" => count == 1,
+        "first-of-type" => pos_type == 1,
+        "last-of-type" => pos_type == count_type && count_type > 0,
+        "only-of-type" => count_type == 1,
+        "empty" => dom.nodes[id].children.is_empty(),
+        "root" => dom.nodes[id].parent == Some(dom.root) || id == dom.root,
+        "checked" => dom.attr(id, "checked").is_some(),
+        "disabled" => dom.attr(id, "disabled").is_some(),
+        "enabled" => dom.attr(id, "disabled").is_none(),
+        _ => true,
+    }
+}
+
+fn match_compound(dom: &Dom, id: NodeId, compound: &str) -> bool {
+    if !dom.is_element(id) { return false; }
+    let bytes = compound.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'*')) { end += 1; }
+    let tag = &compound[..end];
+    if !tag.is_empty() && tag != "*"
+        && !dom.tag(id).map(|t| t.eq_ignore_ascii_case(tag)).unwrap_or(false) { return false; }
+    let mut i = end;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'.' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b' ' | b'>' | b'+' | b'~') { i += 1; }
+                let class = &compound[start..i];
+                if !dom.attr(id, "class").map_or(false, |c| c.split_whitespace().any(|x| x == class)) { return false; }
+            }
+            b'#' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b' ' | b'>' | b'+' | b'~') { i += 1; }
+                if dom.attr(id, "id") != Some(&compound[start..i]) { return false; }
+            }
+            b'[' => {
+                let Some(close) = compound[i..].find(']') else { return false; };
+                if !attr_matches(dom, id, &compound[i + 1..i + close]) { return false; }
+                i += close + 1;
+            }
+            b':' => {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b':' { i += 1; } // pseudo-element
+                let start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(' | b' ' | b'>' | b'+' | b'~') { i += 1; }
+                let name = compound[start..i].to_ascii_lowercase();
+                let arg = if bytes.get(i) == Some(&b'(') {
+                    let Some((inner, next)) = read_paren(compound, i) else { return false; };
+                    i = next;
+                    Some(inner)
+                } else { None };
+                if !pseudo_matches(dom, id, &name, arg) { return false; }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn specificity(sel: &str) -> (u32, u32, u32) {
+    fn compound_sp(compound: &str) -> (u32, u32, u32) {
+        let bytes = compound.as_bytes();
+        let mut end = 0;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'*')) { end += 1; }
+        let head = &compound[..end];
+        let mut ids = 0;
+        let mut classes = 0;
+        let mut tags = if !head.is_empty() && &compound[..end] != "*" && !head.starts_with('#') { 1 } else { 0 };
+        let mut i = end;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'.' | b'[' => { classes += 1; i += 1; }
+                b'#' => { ids += 1; i += 1; }
+                b':' => {
+                    i += 1;
+                    if bytes.get(i) == Some(&b':') { i += 1; }
+                    let start = i;
+                    while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(' | b' ' | b'>' | b'+' | b'~') { i += 1; }
+                    let name = compound[start..i].to_ascii_lowercase();
+                    if bytes.get(i) == Some(&b'(') {
+                        let Some((inner, next)) = read_paren(compound, i) else { break; };
+                        i = next;
+                        match name.as_str() {
+                            "where" => {}
+                            "is" | "not" | "has" | "matches" => {
+                                for arg in split_top_level(inner) {
+                                    let sp = specificity(arg.trim());
+                                    ids = ids.max(sp.0);
+                                    classes = classes.max(sp.1);
+                                    tags = tags.max(sp.2);
+                                }
+                            }
+                            _ => classes += 1,
+                        }
+                    } else { classes += 1; }
+                }
+                _ => i += 1,
+            }
+        }
+        (ids, classes, tags)
+    }
+    let mut best = (0, 0, 0);
+    for group in split_top_level(sel) {
+        let mut ids = 0; let mut classes = 0; let mut tags = 0;
+        for (_, compound) in split_complex(group.trim()) {
+            let (i, c, t) = compound_sp(&compound);
+            ids += i;
+            classes += c;
+            tags += t;
+        }
+        let sp = (ids, classes, tags);
+        if sp > best { best = sp; }
+    }
+    best
 }
 
 pub fn matches_selector(dom: &Dom, id: NodeId, selector: &str) -> bool {
-    let selector = selector.trim();
-    if selector.is_empty() { return false; }
-    for group in selector.split(',') {
-        let group = group.trim();
-        if group.contains('>') {
-            let parts: Vec<&str> = group.split('>').map(str::trim).collect();
-            if parts.len() >= 2 && dom.matches(id, parts.last().unwrap()) {
-                let mut parent = dom.nodes[id].parent;
-                let mut ok = false;
-                for part in parts[..parts.len() - 1].iter().rev() {
-                    while let Some(p) = parent {
-                        parent = dom.nodes[p].parent;
-                        if dom.matches(p, part) { ok = true; break; }
-                    }
-                    if !ok { break; }
-                }
-                if ok { return true; }
-            }
-        } else if dom.matches(id, group) { return true; }
-    }
-    false
+    match_selector_list(dom, id, selector)
 }
 
 /// Conservative prefilter for rule lists; advanced selectors always pass.
@@ -377,7 +824,7 @@ pub fn quick_possible(
     selector: &str, tag: Option<&str>, classes: Option<&str>, id: Option<&str>,
 ) -> bool {
     if selector.contains(":is(") || selector.contains(":where(") || selector.contains(":not(")
-        || selector.contains(":nth") || selector.contains("first-of-type")
+        || selector.contains(":has(") || selector.contains(":nth") || selector.contains("first-of-type")
         || selector.contains("last-of-type") || selector.contains("only-child") {
         return true;
     }
@@ -417,14 +864,14 @@ fn clean_value(value: &str) -> &str {
 
 /// Cheap prefilter: the rightmost simple selector must match the element.
 fn may_match(dom: &Dom, id: NodeId, selector: &str) -> bool {
-    let last = selector.rsplit(|c: char| c.is_whitespace() || c == '>' || c == '+' || c == ',')
+    if selector.contains(":has(") || selector.contains(":is(") || selector.contains(":where(")
+        || selector.contains(":not(") || selector.contains(":nth") || selector.contains('[') {
+        return true;
+    }
+    let last = selector.rsplit(|c: char| c.is_whitespace() || c == '>' || c == '+' || c == ',' || c == '~')
         .find(|s| !s.is_empty()).unwrap_or("");
     let head = last.split([':', '[']).next().unwrap_or("");
-    if let Some(cls) = head.strip_prefix('.') {
-        return dom.attr(id, "class").map(|c| c.split_whitespace().any(|x| x == cls)).unwrap_or(false);
-    }
-    if let Some(i) = head.strip_prefix('#') { return dom.attr(id, "id") == Some(i); }
-    if head.is_empty() || head == "*" { return true; }
+    if head.is_empty() || head == "*" || head.contains('.') || head.contains('#') { return true; }
     if let Some(tag) = dom.tag(id) { return tag.eq_ignore_ascii_case(head); }
     true
 }
@@ -449,6 +896,11 @@ pub fn compute(dom: &Dom, id: NodeId, sheets: &[Stylesheet], parent: Option<&Com
     for (si, sheet) in sheets.iter().enumerate() {
         for rule in &sheet.rules {
             if !may_match(dom, id, &rule.selector) { continue; }
+            if let Some(condition) = &rule.container {
+                if let Some(width) = parent.and_then(|p| p.width) {
+                    if !container_matches(condition, width) { continue; }
+                }
+            }
             if matches_selector(dom, id, &rule.selector) {
                 candidates.push((si, specificity(&rule.selector), rule));
             }
@@ -475,7 +927,7 @@ pub fn compute(dom: &Dom, id: NodeId, sheets: &[Stylesheet], parent: Option<&Com
     }
     if let Some(tag) = dom.tag(id) {
         const BLOCK: &[&str] = &[
-            "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "header",
+            "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "header",
             "footer", "nav", "main", "section", "article", "form", "pre", "blockquote",
             "table", "tr", "hr", "body", "html", "center",
         ];
@@ -509,9 +961,12 @@ fn apply(s: &mut ComputedStyle, key: &str, value: &str, parent: Option<&Computed
         else { x.parse::<f32>().ok() }
     };
     let base_font = parent.map(|p| p.font_size).unwrap_or(16.0);
+    // Mathematical functions (clamp/min/max/calc) use the same percent base
+    // as plain lengths; fall back to the fast path for simple values.
+    let clen = |x: &str, base: f32| eval_length(x, s.font_size, base).or_else(|| len(x, base));
     let edge = |x: &str, base: f32| -> Edge {
-        let parts: Vec<&str> = x.split_whitespace().collect();
-        let vals: Vec<f32> = parts.iter().map(|p| len(p, base).unwrap_or(0.0)).collect();
+        let parts = split_ws_top(x);
+        let vals: Vec<f32> = parts.iter().map(|p| clen(p, base).unwrap_or(0.0)).collect();
         match vals.len() {
             1 => Edge::all(vals[0]),
             2 => Edge { top: vals[0], right: vals[1], bottom: vals[0], left: vals[1] },
@@ -521,25 +976,25 @@ fn apply(s: &mut ComputedStyle, key: &str, value: &str, parent: Option<&Computed
     };
     match key {
         "display" => s.display = match v { "none" => Display::None, "block" => Display::Block, "inline-block" => Display::InlineBlock, "flex" => Display::Flex, _ => Display::Inline },
-        "width" => s.width = len(v, 800.0).map(|x| x.max(0.0)),
-        "height" => s.height = len(v, 600.0).map(|x| x.max(0.0)),
-        "max-width" => s.max_width = len(v, 800.0),
-        "min-width" => s.min_width = len(v, 800.0),
+        "width" => s.width = clen(v, 800.0).map(|x| x.max(0.0)),
+        "height" => s.height = clen(v, 600.0).map(|x| x.max(0.0)),
+        "max-width" => s.max_width = clen(v, 800.0),
+        "min-width" => s.min_width = clen(v, 800.0),
         "margin" => s.margin = edge(v, 800.0),
-        "margin-top" => s.margin.top = len(v, 800.0).unwrap_or(0.0),
-        "margin-right" => s.margin.right = len(v, 800.0).unwrap_or(0.0),
-        "margin-bottom" => s.margin.bottom = len(v, 800.0).unwrap_or(0.0),
-        "margin-left" => s.margin.left = len(v, 800.0).unwrap_or(0.0),
+        "margin-top" => s.margin.top = clen(v, 800.0).unwrap_or(0.0),
+        "margin-right" => s.margin.right = clen(v, 800.0).unwrap_or(0.0),
+        "margin-bottom" => s.margin.bottom = clen(v, 800.0).unwrap_or(0.0),
+        "margin-left" => s.margin.left = clen(v, 800.0).unwrap_or(0.0),
         "padding" => s.padding = edge(v, s.font_size),
-        "padding-top" => s.padding.top = len(v, s.font_size).unwrap_or(0.0),
-        "padding-right" => s.padding.right = len(v, s.font_size).unwrap_or(0.0),
-        "padding-bottom" => s.padding.bottom = len(v, s.font_size).unwrap_or(0.0),
-        "padding-left" => s.padding.left = len(v, s.font_size).unwrap_or(0.0),
+        "padding-top" => s.padding.top = clen(v, s.font_size).unwrap_or(0.0),
+        "padding-right" => s.padding.right = clen(v, s.font_size).unwrap_or(0.0),
+        "padding-bottom" => s.padding.bottom = clen(v, s.font_size).unwrap_or(0.0),
+        "padding-left" => s.padding.left = clen(v, s.font_size).unwrap_or(0.0),
         "border" | "border-width" => {
             let w = v.split_whitespace().find(|p| len(p, 1.0).is_some()).and_then(|p| len(p, 1.0)).unwrap_or(1.0);
             s.border_width = Edge::all(w);
         }
-        "border-radius" => s.border_radius = len(v, s.font_size).unwrap_or(0.0),
+        "border-radius" => s.border_radius = clen(v, s.font_size).unwrap_or(0.0),
         "border-color" | "background-color" | "color" => {
             if let Some(c) = parse_color(v) {
                 if key == "color" { s.color = c; }
@@ -586,9 +1041,8 @@ fn apply(s: &mut ComputedStyle, key: &str, value: &str, parent: Option<&Computed
         "text-emphasis" => s.text_emphasis = v.into(),
         "text-decoration" => s.text_decoration = v.into(),
         "line-height" => {
-            if let Some(x) = v.strip_suffix('%') { s.line_height = x.parse::<f32>().unwrap_or(1.3) / 100.0 * base_font; }
-            else if let Ok(x) = v.parse::<f32>() { s.line_height = x * s.font_size; }
-            else if let Some(x) = len(v, base_font) { s.line_height = x; }
+            if let Ok(x) = v.parse::<f32>() { s.line_height = x * s.font_size; }
+            else if let Some(x) = clen(v, base_font) { s.line_height = x; }
         }
         "opacity" => s.opacity = v.parse().unwrap_or(1.0),
         "position" => s.position = v.into(),
@@ -602,6 +1056,36 @@ fn apply(s: &mut ComputedStyle, key: &str, value: &str, parent: Option<&Computed
 
 pub fn parse_color(v: &str) -> Option<u32> {
     let v = v.trim().to_ascii_lowercase();
+    if let Some(inner) = v.strip_prefix("color-mix(").and_then(|s| s.strip_suffix(')')) {
+        let mut parts = split_args(inner).into_iter().map(str::trim);
+        let space = parts.next()?;
+        if !space.starts_with("in ") { return None; }
+        let linear = space[3..].trim() == "srgb-linear";
+        let (ca, wa) = parse_mix_component(parts.next()?)?;
+        let (cb, wb) = parse_mix_component(parts.next()?)?;
+        let (wa, wb) = match (wa, wb) {
+            (Some(a), Some(b)) if a + b > 0.0 => (a, b),
+            (Some(a), None) => (a, 100.0 - a),
+            (None, Some(b)) => (100.0 - b, b),
+            _ => (50.0, 50.0),
+        };
+        let total = wa + wb;
+        if total <= 0.0 { return None; }
+        let (wa, wb) = (wa / total, wb / total);
+        let mix = |shift: u32| {
+            let a = ((ca >> shift) & 0xff) as f32;
+            let b = ((cb >> shift) & 0xff) as f32;
+            let channel = if linear {
+                let lin = |c: f32| { let c = c / 255.0; if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } };
+                let gamma = |c: f32| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+                (gamma(lin(a) * wa + lin(b) * wb) * 255.0).round() as u32
+            } else {
+                (a * wa + b * wb).round() as u32
+            };
+            channel.min(255) << shift
+        };
+        return Some(0xff00_0000 | mix(16) | mix(8) | mix(0));
+    }
     if let Some(hex) = v.strip_prefix('#') {
         return match hex.len() {
             3 => {
@@ -618,11 +1102,35 @@ pub fn parse_color(v: &str) -> Option<u32> {
         };
     }
     if let Some(rest) = v.strip_prefix("rgb(").and_then(|r| r.strip_suffix(')')) {
-        let p: Vec<u8> = rest.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-        if p.len() >= 3 { return Some(0xff00_0000 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32); }
+        if rest.contains(',') {
+            let p: Vec<f32> = rest.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if p.len() >= 3 {
+                let a = p.get(3).copied().unwrap_or(255.0);
+                let a = if rest.contains('%') && p.len() > 3 { a / 100.0 * 255.0 } else { a };
+                return Some(((a.round() as u32).clamp(0, 255) << 24)
+                    | ((p[0].round() as u32).clamp(0, 255) << 16)
+                    | ((p[1].round() as u32).clamp(0, 255) << 8)
+                    | (p[2].round() as u32).clamp(0, 255));
+            }
+        } else {
+            // Modern space-separated syntax: `rgb(255 0 0 / 50%)`.
+            let tokens: Vec<&str> = rest.split(|c: char| c.is_whitespace() || c == '/')
+                .filter(|t| !t.is_empty()).collect();
+            if tokens.len() >= 3 {
+                let p: Vec<f32> = tokens.iter().filter_map(|t| t.trim_end_matches('%').parse().ok()).collect();
+                if p.len() >= 3 {
+                    let a = p.get(3).copied().unwrap_or(255.0);
+                    let a = if tokens.get(3).map_or(false, |t| t.ends_with('%')) { a / 100.0 * 255.0 } else { a };
+                    return Some(((a.round() as u32).clamp(0, 255) << 24)
+                        | ((p[0].round() as u32).clamp(0, 255) << 16)
+                        | ((p[1].round() as u32).clamp(0, 255) << 8)
+                        | (p[2].round() as u32).clamp(0, 255));
+                }
+            }
+        }
     }
     let named = match v.as_str() {
-        "black" => 0xff00_0000, "white" => 0xffff_ffff, "red" => 0xff00_ff00, "green" => 0xff00_8000,
+        "black" => 0xff00_0000, "white" => 0xffff_ffff, "red" => 0xffff_0000, "green" => 0xff00_8000,
         "blue" => 0xff00_00ff, "yellow" => 0xffff_ff00, "gray" | "grey" => 0xff80_8080,
         "lightgray" | "lightgrey" => 0xffd3_d3d3, "darkgray" => 0xffa9_a9a9, "silver" => 0xffc0_c0c0,
         "transparent" => 0, "orange" => 0xffff_a500, "purple" => 0xff80_0080, "pink" => 0xffff_c0cb,
@@ -631,8 +1139,43 @@ pub fn parse_color(v: &str) -> Option<u32> {
     Some(named)
 }
 
+fn parse_mix_component(part: &str) -> Option<(u32, Option<f32>)> {
+    let (color, weight) = match part.rsplit_once(char::is_whitespace) {
+        Some((color, weight)) if weight.ends_with('%') => (color.trim(), weight.trim_end_matches('%').parse::<f32>().ok()),
+        _ => (part.trim(), None),
+    };
+    Some((parse_color(color)?, weight))
+}
+
 /// Evaluate a CSS length expression: calc/min/max/clamp with px, em, rem,
 /// %, vw and vh units. `percent_base` is the containing block dimension.
+/// Split on whitespace that is not inside a function call.
+fn split_ws_top(input: &str) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut quote = 0u8;
+    let mut start = 0usize;
+    for (i, c) in bytes.iter().copied().enumerate() {
+        if quote != 0 {
+            if c == quote && (i == 0 || bytes[i - 1] != b'\\') { quote = 0; }
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = c,
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            _ if c.is_ascii_whitespace() && depth == 0 => {
+                if i > start { out.push(&input[start..i]); }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < bytes.len() { out.push(&input[start..]); }
+    out
+}
+
 fn split_args(input: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0usize;
@@ -689,9 +1232,8 @@ pub fn eval_length(value: &str, font_base: f32, percent_base: f32) -> Option<f32
             "calc", "min", "max", "clamp", "round", "mod", "rem",
             "abs", "sign", "sin", "cos", "tan",
         ] {
-            let prefix = format!("{name}(");
-            if s[*pos..].starts_with(&prefix) {
-                let begin = *pos + prefix.len();
+            if s[*pos..].starts_with(name) && s.as_bytes().get(*pos + name.len()) == Some(&b'(') {
+                let begin = *pos + name.len() + 1;
                 let mut depth = 1usize;
                 let mut end = begin;
                 while end < s.len() && depth > 0 {

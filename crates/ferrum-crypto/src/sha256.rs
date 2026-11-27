@@ -55,34 +55,178 @@ impl Engine {
         }
     }
     fn compress(&mut self, block: &[u8; 64]) {
+        macro_rules! load {
+            ($w:expr, $b:expr, $i:literal) => {{
+                let o = $i * 4;
+                $w[$i] = u32::from_be_bytes([$b[o], $b[o + 1], $b[o + 2], $b[o + 3]]);
+            }};
+        }
+        macro_rules! sched {
+            ($w:expr, $i:literal) => {{
+                let x = $w[$i - 15];
+                let y = $w[$i - 2];
+                let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+                let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+                $w[$i] = $w[$i - 16].wrapping_add(s0).wrapping_add($w[$i - 7]).wrapping_add(s1);
+            }};
+        }
+        macro_rules! round {
+            ($v:expr, $w:expr, $i:literal) => {{
+                let s1 = $v[4].rotate_right(6) ^ $v[4].rotate_right(11) ^ $v[4].rotate_right(25);
+                let ch = ($v[4] & $v[5]) ^ ((!$v[4]) & $v[6]);
+                let t1 = $v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[$i]).wrapping_add($w[$i]);
+                let s0 = $v[0].rotate_right(2) ^ $v[0].rotate_right(13) ^ $v[0].rotate_right(22);
+                let maj = ($v[0] & $v[1]) ^ ($v[0] & $v[2]) ^ ($v[1] & $v[2]);
+                let t2 = s0.wrapping_add(maj);
+                $v[7] = $v[6];
+                $v[6] = $v[5];
+                $v[5] = $v[4];
+                $v[4] = $v[3].wrapping_add(t1);
+                $v[3] = $v[2];
+                $v[2] = $v[1];
+                $v[1] = $v[0];
+                $v[0] = t1.wrapping_add(t2);
+            }};
+        }
         let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g; g = f; f = e; e = d.wrapping_add(t1);
-            d = c; c = b; b = a; a = t1.wrapping_add(t2);
-        }
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+        load!(w, block, 0);
+        load!(w, block, 1);
+        load!(w, block, 2);
+        load!(w, block, 3);
+        load!(w, block, 4);
+        load!(w, block, 5);
+        load!(w, block, 6);
+        load!(w, block, 7);
+        load!(w, block, 8);
+        load!(w, block, 9);
+        load!(w, block, 10);
+        load!(w, block, 11);
+        load!(w, block, 12);
+        load!(w, block, 13);
+        load!(w, block, 14);
+        load!(w, block, 15);
+        sched!(w, 16);
+        sched!(w, 17);
+        sched!(w, 18);
+        sched!(w, 19);
+        sched!(w, 20);
+        sched!(w, 21);
+        sched!(w, 22);
+        sched!(w, 23);
+        sched!(w, 24);
+        sched!(w, 25);
+        sched!(w, 26);
+        sched!(w, 27);
+        sched!(w, 28);
+        sched!(w, 29);
+        sched!(w, 30);
+        sched!(w, 31);
+        sched!(w, 32);
+        sched!(w, 33);
+        sched!(w, 34);
+        sched!(w, 35);
+        sched!(w, 36);
+        sched!(w, 37);
+        sched!(w, 38);
+        sched!(w, 39);
+        sched!(w, 40);
+        sched!(w, 41);
+        sched!(w, 42);
+        sched!(w, 43);
+        sched!(w, 44);
+        sched!(w, 45);
+        sched!(w, 46);
+        sched!(w, 47);
+        sched!(w, 48);
+        sched!(w, 49);
+        sched!(w, 50);
+        sched!(w, 51);
+        sched!(w, 52);
+        sched!(w, 53);
+        sched!(w, 54);
+        sched!(w, 55);
+        sched!(w, 56);
+        sched!(w, 57);
+        sched!(w, 58);
+        sched!(w, 59);
+        sched!(w, 60);
+        sched!(w, 61);
+        sched!(w, 62);
+        sched!(w, 63);
+        let mut v = self.state;
+        round!(v, w, 0);
+        round!(v, w, 1);
+        round!(v, w, 2);
+        round!(v, w, 3);
+        round!(v, w, 4);
+        round!(v, w, 5);
+        round!(v, w, 6);
+        round!(v, w, 7);
+        round!(v, w, 8);
+        round!(v, w, 9);
+        round!(v, w, 10);
+        round!(v, w, 11);
+        round!(v, w, 12);
+        round!(v, w, 13);
+        round!(v, w, 14);
+        round!(v, w, 15);
+        round!(v, w, 16);
+        round!(v, w, 17);
+        round!(v, w, 18);
+        round!(v, w, 19);
+        round!(v, w, 20);
+        round!(v, w, 21);
+        round!(v, w, 22);
+        round!(v, w, 23);
+        round!(v, w, 24);
+        round!(v, w, 25);
+        round!(v, w, 26);
+        round!(v, w, 27);
+        round!(v, w, 28);
+        round!(v, w, 29);
+        round!(v, w, 30);
+        round!(v, w, 31);
+        round!(v, w, 32);
+        round!(v, w, 33);
+        round!(v, w, 34);
+        round!(v, w, 35);
+        round!(v, w, 36);
+        round!(v, w, 37);
+        round!(v, w, 38);
+        round!(v, w, 39);
+        round!(v, w, 40);
+        round!(v, w, 41);
+        round!(v, w, 42);
+        round!(v, w, 43);
+        round!(v, w, 44);
+        round!(v, w, 45);
+        round!(v, w, 46);
+        round!(v, w, 47);
+        round!(v, w, 48);
+        round!(v, w, 49);
+        round!(v, w, 50);
+        round!(v, w, 51);
+        round!(v, w, 52);
+        round!(v, w, 53);
+        round!(v, w, 54);
+        round!(v, w, 55);
+        round!(v, w, 56);
+        round!(v, w, 57);
+        round!(v, w, 58);
+        round!(v, w, 59);
+        round!(v, w, 60);
+        round!(v, w, 61);
+        round!(v, w, 62);
+        round!(v, w, 63);
+        v[0] = self.state[0].wrapping_add(v[0]);
+        v[1] = self.state[1].wrapping_add(v[1]);
+        v[2] = self.state[2].wrapping_add(v[2]);
+        v[3] = self.state[3].wrapping_add(v[3]);
+        v[4] = self.state[4].wrapping_add(v[4]);
+        v[5] = self.state[5].wrapping_add(v[5]);
+        v[6] = self.state[6].wrapping_add(v[6]);
+        v[7] = self.state[7].wrapping_add(v[7]);
+        self.state = v;
     }
     fn finish(mut self) -> Vec<u8> {
         let bit_len = self.len.wrapping_mul(8);

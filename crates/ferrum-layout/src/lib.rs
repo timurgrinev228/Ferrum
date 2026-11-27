@@ -1981,32 +1981,24 @@ fn layout_table(
         if (c >> 24) == 0 { 0xffb0_b0b0 } else { c }
     };
 
-    // Estimate row heights first; a spanned cell distributes its height over
-    // the rows it covers.
-    let mut row_heights = vec![0.0f32; rows.len().max(1)];
-    for placement in &placements {
-        let cell_w = desired.iter().skip(placement.col)
-            .take(placement.col_span).fold(0.0, |acc, v| acc + v)
-            + spacing * (placement.col_span - 1) as f32;
-        let lines = (placement.intrinsic / cell_w.max(1.0)).ceil().max(1.0);
-        let need = (lines * line_height(&placement.style)
-            + placement.style.padding.vertical() + placement.style.border_width.vertical())
-            / placement.row_span as f32;
-        for r in placement.row..placement.row + placement.row_span {
-            if r < row_heights.len() { row_heights[r] = row_heights[r].max(need); }
-        }
+    struct CellPass {
+        placement: usize,
+        idx: usize,
+        boxes: Range<usize>,
+        runs: Range<usize>,
+        shapes: Range<usize>,
+        texts: Range<usize>,
+        content_h: f32,
+        chrome: f32,
+        need: f32,
+        valign: String,
     }
-    let mut row_y = Vec::with_capacity(row_heights.len() + 1);
-    let mut cursor_y = table_y;
-    for h in &row_heights {
-        row_y.push(cursor_y);
-        cursor_y += *h + spacing;
-    }
-    row_y.push(cursor_y);
 
+    // Lay the cells out once at a provisional y to learn their real content
+    // height, then derive row heights and move the cells into place.
     let hide_empty = declared_string(dom, sheets, node, "empty-cells").as_deref() == Some("hide");
-    let mut placed: Vec<(usize, Vec<usize>, usize, usize)> = Vec::new();
-    for placement in &placements {
+    let mut passes: Vec<CellPass> = Vec::new();
+    for (pi, placement) in placements.iter().enumerate() {
         if hide_empty && dom.text_content(placement.node).trim().is_empty() { continue; }
         let mut cs = placement.style.clone();
         if dom.tag(placement.node) == Some("th") {
@@ -2020,30 +2012,77 @@ fn layout_table(
             .take(placement.col_span).fold(0.0, |a, v| a + v)
             + spacing * (placement.col_span - 1) as f32;
         let cell_x = x + col_offset;
-        let cell_y = row_y[placement.row];
-        let cell_h = row_y[(placement.row + placement.row_span).min(row_heights.len())] - cell_y
-            - spacing;
+        let box_start = l.boxes.len();
+        let run_start = l.runs.len();
+        let shape_start = l.svg_shapes.len();
+        let text_start = l.svg_texts.len();
         let idx = l.push_box(Box {
-            node: Some(placement.node), x: cell_x, y: cell_y,
-            width: cell_w.max(1.0), height: cell_h.max(1.0),
+            node: Some(placement.node), x: cell_x, y: table_y,
+            width: cell_w.max(1.0), height: 1.0,
             style: cs.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
         });
         l.boxes[parent_idx].children.push(idx);
-        let runs_before = l.runs.len();
-        let (content_h, _) = layout_children(l, dom, sheets, placement.node, cell_x, cell_y, cell_w, idx, None, 1);
-        let valign = declared_string(dom, sheets, placement.node, "vertical-align").unwrap_or_default();
-        let factor = match valign.as_str() {
+        let (content_h, _) = layout_children(l, dom, sheets, placement.node,
+            cell_x, table_y, cell_w, idx, None, 1);
+        let chrome = cs.padding.vertical() + cs.border_width.vertical();
+        let estimated = (placement.intrinsic / cell_w.max(1.0)).ceil().max(1.0)
+            * line_height(&cs);
+        let declared_h = declared_len(dom, sheets, placement.node, "height", cs.font_size)
+            .or(cs.height);
+        let need = declared_h.unwrap_or(content_h + chrome)
+            .max(estimated + chrome).max(line_height(&cs) + chrome);
+        passes.push(CellPass {
+            placement: pi, idx,
+            boxes: box_start..l.boxes.len(), runs: run_start..l.runs.len(),
+            shapes: shape_start..l.svg_shapes.len(), texts: text_start..l.svg_texts.len(),
+            content_h, chrome, need,
+            valign: declared_string(dom, sheets, placement.node, "vertical-align")
+                .unwrap_or_default(),
+        });
+    }
+
+    // A row-spanning cell distributes its height across the rows it covers.
+    let mut row_heights = vec![0.0f32; rows.len().max(1)];
+    for pass in &passes {
+        let placement = &placements[pass.placement];
+        let per = pass.need / placement.row_span as f32;
+        for r in placement.row..placement.row + placement.row_span {
+            if r < row_heights.len() { row_heights[r] = row_heights[r].max(per); }
+        }
+    }
+    let mut row_y = Vec::with_capacity(row_heights.len() + 1);
+    let mut cursor_y = table_y;
+    for h in &row_heights {
+        row_y.push(cursor_y);
+        cursor_y += *h + spacing;
+    }
+    row_y.push(cursor_y);
+
+    for pass in &passes {
+        let placement = &placements[pass.placement];
+        let target_y = row_y[placement.row];
+        let cell_h = row_y[(placement.row + placement.row_span).min(row_heights.len())]
+            - target_y - spacing;
+        let dy = target_y - table_y;
+        l.boxes[pass.idx].y = target_y;
+        l.boxes[pass.idx].height = cell_h.max(1.0);
+        for b in l.boxes[pass.boxes.start + 1..pass.boxes.end].iter_mut() { b.y += dy; }
+        for r in l.runs[pass.runs.clone()].iter_mut() { r.y += dy; }
+        for s in l.svg_shapes[pass.shapes.clone()].iter_mut() { s.y += dy; }
+        for t in l.svg_texts[pass.texts.clone()].iter_mut() { t.y += dy; }
+        let free = (cell_h - pass.chrome - pass.content_h).max(0.0);
+        let factor = match pass.valign.as_str() {
             "top" => 0.0,
             "bottom" => 1.0,
             _ => 0.5,
         };
-        let offset = (cell_h - content_h - cs.padding.vertical() - cs.border_width.vertical()).max(0.0) * factor;
+        let offset = free * factor;
         if offset > 0.0 {
-            for r in l.runs[runs_before..].iter_mut() { r.y += offset; }
+            for b in l.boxes[pass.boxes.start + 1..pass.boxes.end].iter_mut() { b.y += offset; }
+            for r in l.runs[pass.runs.clone()].iter_mut() { r.y += offset; }
+            for s in l.svg_shapes[pass.shapes.clone()].iter_mut() { s.y += offset; }
+            for t in l.svg_texts[pass.texts.clone()].iter_mut() { t.y += offset; }
         }
-        let mut span_rows = Vec::new();
-        for r in placement.row..placement.row + placement.row_span { span_rows.push(r); }
-        placed.push((idx, span_rows, placement.col, placement.col_span));
     }
 
     if collapsed {
@@ -2064,7 +2103,6 @@ fn layout_table(
             });
         }
     }
-    let _ = placed;
     let mut caption_extra = 0.0f32;
     if caption_side == "bottom" {
         emit_captions(l, cursor_y);
@@ -2623,8 +2661,37 @@ fn layout_flex_children(
     (consumed, x)
 }
 
-fn final_h_estimate(style: &ComputedStyle, _content_width: f32) -> f32 {
-    style.height.unwrap_or_else(|| style.line_height.max(line_height(style)))
+/// A float already placed in the current formatting context. `edge` is its
+/// inner edge in content coordinates (right edge for left floats, left edge
+/// for right floats), so wrapping text can be kept clear of it.
+#[derive(Clone, Copy, Debug)]
+struct FloatRect {
+    left: bool,
+    edge: f32,
+    top: f32,
+    bottom: f32,
+}
+
+fn active_float_insets(floats: &[FloatRect], y: f32, x: f32, content_width: f32) -> (f32, f32) {
+    let mut left = 0.0f32;
+    let mut right = 0.0f32;
+    for f in floats {
+        if f.bottom <= y + 0.5 || f.top > y + 0.5 { continue; }
+        if f.left {
+            left = left.max(f.edge - x);
+        } else {
+            right = right.max(x + content_width - f.edge);
+        }
+    }
+    (left.max(0.0), right.max(0.0))
+}
+
+/// Baseline of the text in a line box: the top-left of a run plus the font
+/// ascent. Inline boxes with `vertical-align:baseline` are placed against it.
+fn line_text_baseline(y: f32, style: &ComputedStyle, line_h: f32) -> f32 {
+    let th = line_height(style);
+    y + (line_h - th) * 0.5 + (th - style.font_size) * 0.75
+        + ferrum_render::font_ascent(style.font_size)
 }
 
 fn positioned_ancestor_rect(
@@ -2945,8 +3012,7 @@ fn layout_children(
     }
     let mut inline_buf: Vec<InlineItem> = Vec::new();
     let counter_snapshot = l.counter_values.get(&parent).cloned().unwrap_or_default();
-    let float_left = std::cell::Cell::new(0.0f32);
-    let float_right = std::cell::Cell::new(0.0f32);
+    let mut floats: Vec<FloatRect> = Vec::new();
 
     if let Some(prefix) = list_prefix {
         inline_buf.push(InlineItem::Text { node: parent, text: prefix, style: pstyle.clone() });
@@ -2959,11 +3025,12 @@ fn layout_children(
         }
     }
 
-    let flush_inline = |l: &mut Layout, buf: &mut Vec<InlineItem>, y: &mut f32| {
+    let flush_inline = |l: &mut Layout, buf: &mut Vec<InlineItem>, y: &mut f32, floats: &[FloatRect]| {
         if buf.is_empty() { return; }
         let nowrap = declared_string(dom, sheets, parent, "white-space").as_deref() == Some("nowrap");
-        let available = (content_width - float_left.get() - float_right.get()).max(1.0);
-        let inline_x = x + float_left.get();
+        let (float_l, float_r) = active_float_insets(floats, *y, x, content_width);
+        let available = (content_width - float_l - float_r).max(1.0);
+        let inline_x = x + float_l;
         let lines = if nowrap {
             let mut items = Vec::new();
             let mut total = 0.0f32;
@@ -3009,6 +3076,16 @@ fn layout_children(
         let shadow = declared_string(dom, sheets, parent, "text-shadow")
             .and_then(|v| parse_shadow(&v));
         for (line_index, line) in lines.into_iter().enumerate() {
+            let (font_top, font_bottom, baseline, text_fs) = {
+                let ts = line.items.iter().find_map(|li| match &buf[li.item_idx] {
+                    InlineItem::Text { style, .. } => Some(style),
+                    _ => None,
+                }).unwrap_or(&pstyle);
+                let th = line_height(ts);
+                let top = *y + (line.height - th) * 0.5;
+                (top, top + th,
+                 line_text_baseline(*y, ts, line.height), ts.font_size)
+            };
             let offset = match align.as_str() {
                 "center" => ((available - line.width) * 0.5).max(0.0),
                 "right" | "end" => (available - line.width).max(0.0),
@@ -3060,12 +3137,16 @@ fn layout_children(
                             .unwrap_or_default();
                         let middle = *y + (line.height - height) * 0.5;
                         let by = match valign.as_str() {
-                            "top" => *y,
-                            "bottom" => *y + line.height - height,
-                            "sub" => middle + style.font_size * 0.25,
-                            "super" => middle - style.font_size * 0.25,
-                            _ => middle,
-                        } + style.margin.top + off_y;
+                            "top" => *y + style.margin.top,
+                            "bottom" => *y + line.height - height - style.margin.bottom,
+                            "baseline" => baseline - height - style.margin.bottom,
+                            "sub" => baseline - height - style.margin.bottom + text_fs * 0.25,
+                            "super" => baseline - height - style.margin.bottom - text_fs * 0.25,
+                            "text-top" => font_top - style.margin.top,
+                            "text-bottom" => font_bottom - height - style.margin.bottom,
+                            "middle" => baseline - text_fs * 0.25 - height * 0.5 - style.margin.top,
+                            _ => middle + style.margin.top,
+                        } + off_y;
                         let dx = bx - ox;
                         let dy = by - oy;
                         l.boxes[box_idx].x = bx;
@@ -3102,7 +3183,7 @@ fn layout_children(
                     collect_inline(l, dom, sheets, child, &pstyle, &mut inline_buf, content_width, child);
                     continue;
                 }
-                flush_inline(l, &mut inline_buf, &mut y);
+                flush_inline(l, &mut inline_buf, &mut y, &floats);
 
                 let mut style = style;
                 let tag = tag.clone();
@@ -3161,26 +3242,36 @@ fn layout_children(
                 if sticky { l.sticky.push((child, rel_dx, rel_dy)); }
                 let (origin_x, origin_y, origin_w, origin_h) = positioned_ancestor_rect(
                     l, dom, sheets, parent, (x, y, content_width, 0.0));
+                // With both horizontal insets and an auto width the box spans
+                // the gap between them inside the containing block.
+                if absolute && offset_left.is_some() && offset_right.is_some()
+                    && declared_width.is_none() && percentile_w.is_none() && style.width.is_none() {
+                    box_width = (origin_w - offset_left.unwrap_or(0.0)
+                        - offset_right.unwrap_or(0.0)).max(1.0);
+                }
+                let static_x = x + margin_left;
+                let static_y = y + style.margin.top;
+                // Unset insets keep the box at its static-flow position.
                 let abs_x = if let Some(left) = offset_left {
                     origin_x + left
                 } else if let Some(right) = offset_right {
                     origin_x + (origin_w - box_width - right).max(0.0)
-                } else if offset_top.is_some() && offset_bottom.is_none() {
-                    // Static x: an element with only `top` keeps the position
-                    // it would have had in normal flow.
-                    x
-                } else { origin_x };
+                } else { static_x };
                 let abs_y = if let Some(top) = offset_top {
                     origin_y + top
-                } else if let Some(bottom) = offset_bottom {
-                    origin_y + (origin_h - final_h_estimate(&style, content_width) - bottom).max(0.0)
-                } else { origin_y };
-                let box_x = if absolute { abs_x } else { x + margin_left };
-                let box_y = if absolute { abs_y } else { y + style.margin.top };
+                } else { static_y };
+                let fit_bottom = absolute && offset_top.is_none() && offset_bottom.is_some();
+                let box_x = if absolute { abs_x } else { static_x };
+                let box_y = if absolute { abs_y } else { static_y };
 
                 let float_kind = declared_string(dom, sheets, child, "float").unwrap_or_default();
                 if float_kind == "left" || float_kind == "right" {
-                    let fx = if float_kind == "left" { x } else { x + content_width - box_width };
+                    let (fl, fr) = active_float_insets(&floats, y, x, content_width);
+                    let fx = if float_kind == "left" {
+                        (x + fl).min(x + content_width - box_width).max(x)
+                    } else {
+                        (x + content_width - fr - box_width).max(x + fl).min(x + content_width - box_width)
+                    };
                     let fy = y + style.margin.top;
                     let idx = l.push_box(Box {
                         node: Some(child), x: fx, y: fy, width: box_width, height: 0.0,
@@ -3190,11 +3281,12 @@ fn layout_children(
                     let (content_h, _) = layout_children(l, dom, sheets, child, fx, fy, box_width, idx, None, depth_counter + 1);
                     l.boxes[idx].height = style.height.unwrap_or(
                         content_h + style.padding.vertical() + style.border_width.vertical()).max(1.0);
-                    if float_kind == "left" {
-                        float_left.set(float_left.get() + box_width + 4.0);
-                    } else {
-                        float_right.set(float_right.get() + box_width + 4.0);
-                    }
+                    let bottom = fy + l.boxes[idx].height + style.margin.bottom;
+                    floats.push(FloatRect {
+                        left: float_kind == "left",
+                        edge: if float_kind == "left" { fx + box_width + 4.0 } else { fx - 4.0 },
+                        top: fy, bottom,
+                    });
                     continue;
                 }
 
@@ -3244,6 +3336,7 @@ fn layout_children(
                     continue;
                 }
 
+                let decorations_start = l.boxes.len();
                 // Soft shadow: several translucent boxes behind elevated cards.
                 let mut shadows: Vec<usize> = Vec::new();
                 if let Some((sx, sy, blur, color)) = declared_string(dom, sheets, child, "box-shadow")
@@ -3319,8 +3412,13 @@ fn layout_children(
                     i
                 });
                 let runs_before = l.runs.len();
-                let inner_shift = float_left.get();
-                let inner_width = (box_width - float_left.get() - float_right.get()).max(1.0);
+                let (float_l, float_r) = if absolute {
+                    (0.0, 0.0)
+                } else {
+                    active_float_insets(&floats, box_y, x, content_width)
+                };
+                let inner_shift = float_l.min(box_width);
+                let inner_width = (box_width - float_l - float_r).max(1.0);
                 let (h, _) = layout_children(l, dom, sheets, child,
                     box_x + inner_shift, box_y, inner_width, idx, prefix, depth_counter + 1);
                 let declared_height = declared_len(dom, sheets, child, "height", style.font_size);
@@ -3637,6 +3735,24 @@ fn layout_children(
                         }
                     }
                 }
+                if fit_bottom {
+                    let target_y = origin_y + (origin_h - final_h - offset_bottom.unwrap_or(0.0)).max(0.0);
+                    let dy = target_y - box_y;
+                    for b in l.boxes[decorations_start..].iter_mut() { b.y += dy; }
+                    for r in l.runs[runs_before..].iter_mut() { r.y += dy; }
+                    for r in l.background_images.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.gradients.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.clips.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.masks.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.blends.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.filters.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.scrolls.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.scroll_snaps.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.writing_modes.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.view_transitions.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.image_sources.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                    for r in l.anchors.iter_mut().filter(|r| r.node == child) { r.y += dy; }
+                }
                 if rel_dx != 0.0 || rel_dy != 0.0 {
                     for b in l.boxes[idx..].iter_mut() { b.x += rel_dx; b.y += rel_dy; }
                     for r in l.runs[runs_before..].iter_mut() { r.x += rel_dx; r.y += rel_dy; }
@@ -3653,7 +3769,7 @@ fn layout_children(
             });
         }
     }
-    flush_inline(l, &mut inline_buf, &mut y);
+    flush_inline(l, &mut inline_buf, &mut y, &floats);
     (y - inner_y, x)
 }
 

@@ -2,24 +2,48 @@
 
 use crate::sha256::{Sha256, sha256};
 
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        k[..32].copy_from_slice(&sha256(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
+/// HMAC-SHA256 context with the key schedule and both pads precomputed once.
+/// Every `digest` only hashes the message tail, so repeated messages under the
+/// same key (HKDF blocks, PBKDF2 rounds) never redo key expansion.
+struct HmacSha256 {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl HmacSha256 {
+    fn new(key: &[u8]) -> Self {
+        let mut k = [0u8; 64];
+        if key.len() > 64 {
+            k[..32].copy_from_slice(&sha256(key));
+        } else {
+            k[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for i in 0..64 {
+            ipad[i] ^= k[i];
+            opad[i] ^= k[i];
+        }
+        let mut inner = Sha256::new();
+        inner.update(&ipad);
+        let mut outer = Sha256::new();
+        outer.update(&opad);
+        Self { inner, outer }
     }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 { ipad[i] ^= k[i]; opad[i] ^= k[i]; }
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    inner.update(data);
-    let ih = inner.finish();
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&ih);
-    outer.finish()
+
+    #[inline]
+    fn digest(&self, data: &[u8]) -> [u8; 32] {
+        let mut inner = self.inner.clone();
+        inner.update(data);
+        let ih = inner.finish();
+        let mut outer = self.outer.clone();
+        outer.update(&ih);
+        outer.finish()
+    }
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    HmacSha256::new(key).digest(data)
 }
 
 pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
@@ -28,15 +52,24 @@ pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
 
 pub fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
-    let mut t = Vec::new();
+    if len == 0 {
+        return out;
+    }
+    let hmac = HmacSha256::new(prk);
+    // Single reusable input: [T (32) | info | counter].
+    let mut data = vec![0u8; 33 + info.len()];
+    data[32..32 + info.len()].copy_from_slice(info);
+    let counter_at = 32 + info.len();
     let mut counter = 1u8;
-    while out.len() < len {
-        let mut data = Vec::with_capacity(t.len() + info.len() + 1);
-        data.extend_from_slice(&t);
-        data.extend_from_slice(info);
-        data.push(counter);
-        t = hmac_sha256(prk, &data).to_vec();
+    loop {
+        data[counter_at] = counter;
+        // The first block has no preceding T; later blocks reuse the slot.
+        let t = if out.is_empty() { hmac.digest(&data[32..]) } else { hmac.digest(&data) };
         out.extend_from_slice(&t);
+        if out.len() >= len {
+            break;
+        }
+        data[..32].copy_from_slice(&t);
         counter = counter.wrapping_add(1);
     }
     out.truncate(len);
@@ -61,13 +94,25 @@ pub fn derive_secret(secret: &[u8], label: &str, transcript_hash: &[u8]) -> Vec<
 
 pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
+    if len == 0 {
+        return out;
+    }
+    let hmac = HmacSha256::new(password);
+    // Single reusable input: [salt | block index], only the index changes.
+    let mut data = Vec::with_capacity(salt.len() + 4);
+    data.extend_from_slice(salt);
+    data.extend_from_slice(&[0u8; 4]);
+    let index_at = salt.len();
     let blocks = (len + 31) / 32;
     for i in 1..=blocks {
-        let mut u = hmac_sha256(password, &[salt, &(i as u32).to_be_bytes()].concat());
-        let mut t = u;
+        data[index_at..].copy_from_slice(&(i as u32).to_be_bytes());
+        let mut t = hmac.digest(&data);
+        let mut u = t;
         for _ in 1..iterations {
-            u = hmac_sha256(password, &u);
-            for j in 0..32 { t[j] ^= u[j]; }
+            u = hmac.digest(&u);
+            for j in 0..32 {
+                t[j] ^= u[j];
+            }
         }
         out.extend_from_slice(&t);
     }
@@ -76,22 +121,42 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, len: usize) 
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() { return false; }
+    if a.len() != b.len() {
+        return false;
+    }
     let mut acc = 0u8;
-    for i in 0..a.len() { acc |= a[i] ^ b[i]; }
+    for i in 0..a.len() {
+        acc |= a[i] ^ b[i];
+    }
     acc == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoding::hex_decode;
     use crate::sha256::hex;
+
     #[test]
     fn hmac_vector() {
-        assert_eq!(hex(&hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog")),
-            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+        assert_eq!(
+            hex(&hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog")),
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        );
     }
+
+    #[test]
+    fn hmac_long_key_and_reuse() {
+        let long_key = [0xabu8; 130];
+        let hashed_key = sha256(&long_key);
+        // A key longer than the block size must be hashed down to 32 bytes.
+        assert_eq!(hex(&hmac_sha256(&long_key, b"payload")), hex(&hmac_sha256(&hashed_key, b"payload")));
+        // Same context, two messages: no state leakage between digests.
+        let ctx = HmacSha256::new(b"reusable");
+        assert_eq!(ctx.digest(b"one"), hmac_sha256(b"reusable", b"one"));
+        assert_eq!(ctx.digest(b"two"), hmac_sha256(b"reusable", b"two"));
+        assert_eq!(ctx.digest(b"one"), hmac_sha256(b"reusable", b"one"));
+    }
+
     #[test]
     fn hkdf_vector() {
         // RFC 5869 test case 1
@@ -103,9 +168,55 @@ mod tests {
         assert_eq!(hex(&hkdf_expand(&prk, &info, 42)),
             "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
     }
+
+    #[test]
+    fn hkdf_expand_lengths_and_reuse() {
+        let prk = [0x42u8; 32];
+        let info = b"context";
+        let full = hkdf_expand(&prk, info, 96);
+        assert_eq!(full.len(), 96);
+        // Independent runs must not share buffer state.
+        assert_eq!(hkdf_expand(&prk, info, 96), full);
+        assert_eq!(hkdf_expand(&prk, info, 0), Vec::<u8>::new());
+        assert_eq!(hkdf_expand(&prk, info, 1), full[..1]);
+        assert_eq!(hkdf_expand(&prk, info, 33), full[..33]);
+        // Counter/prefix bytes belong to each block, not to the next call.
+        assert_eq!(&full[32..64], &hkdf_expand(&prk, info, 64)[32..64]);
+        assert_eq!(hex(&hkdf_expand_label(&prk, "key", b"", 16)), hex(&hkdf_expand(&prk, &{
+            let mut v = Vec::new();
+            v.extend_from_slice(&16u16.to_be_bytes());
+            v.push(b"tls13 key".len() as u8);
+            v.extend_from_slice(b"tls13 key");
+            v.push(0);
+            v
+        }, 16)));
+    }
+
     #[test]
     fn pbkdf2_vector() {
         assert_eq!(hex(&pbkdf2_sha256(b"password", b"salt", 1, 32)),
             "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+    }
+
+    #[test]
+    fn pbkdf2_multiple_iterations_and_blocks() {
+        // RFC 6070 vectors for PBKDF2-HMAC-SHA256.
+        assert_eq!(hex(&pbkdf2_sha256(b"password", b"salt", 2, 32)),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+        assert_eq!(hex(&pbkdf2_sha256(b"password", b"salt", 4096, 32)),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+        // Multiple blocks and a partial final block.
+        let full = pbkdf2_sha256(b"password", b"salt", 2, 64);
+        assert_eq!(&full[..32], &pbkdf2_sha256(b"password", b"salt", 2, 32)[..]);
+        assert_eq!(pbkdf2_sha256(b"password", b"salt", 2, 40), full[..40]);
+        assert_eq!(pbkdf2_sha256(b"password", b"salt", 2, 0), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn constant_time_eq_cases() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(constant_time_eq(b"", b""));
     }
 }

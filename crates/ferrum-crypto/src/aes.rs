@@ -1,4 +1,9 @@
 //! AES-128/192/256 block cipher (FIPS 197), written from scratch.
+//!
+//! Encryption and decryption use precomputed T-tables: one SubBytes +
+//! ShiftRows + MixColumns round is four table lookups and four XORs per
+//! column. The expanded key schedule lives inline in the struct, so creating
+//! a cipher and processing a block allocate nothing.
 
 const SBOX: [u8; 256] = [
 0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
@@ -25,9 +30,139 @@ const INV: [u8; 256] = {
     inv
 };
 
+const RCON: [u8; 11] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 27, 54];
+
+const fn xtime(x: u8) -> u8 { (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 } }
+
+/// Pack four state bytes into a column word (byte 0 in the low bits).
+const fn word(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    b0 as u32 | (b1 as u32) << 8 | (b2 as u32) << 16 | (b3 as u32) << 24
+}
+
+/// TEi[x] is the contribution of SubBytes(x) in input byte position i
+/// to the four output bytes of MixColumns, after ShiftRows.
+const fn build_te(i: usize) -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut x = 0usize;
+    while x < 256 {
+        let s = SBOX[x];
+        let s2 = xtime(s);
+        let s3 = s2 ^ s;
+        t[x] = match i {
+            0 => word(s2, s,  s,  s3),
+            1 => word(s3, s2, s,  s),
+            2 => word(s,  s3, s2, s),
+            _ => word(s,  s,  s3, s2),
+        };
+        x += 1;
+    }
+    t
+}
+
+/// TDi[x] is the same for InvSubBytes/InvMixColumns.
+const fn build_td(i: usize) -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut x = 0usize;
+    while x < 256 {
+        let s = INV[x];
+        let s2 = xtime(s);
+        let s4 = xtime(s2);
+        let s8 = xtime(s4);
+        let s9 = s8 ^ s;
+        let s11 = s8 ^ s2 ^ s;
+        let s13 = s8 ^ s4 ^ s;
+        let s14 = s8 ^ s4 ^ s2;
+        t[x] = match i {
+            0 => word(s14, s9,  s13, s11),
+            1 => word(s11, s14, s9,  s13),
+            2 => word(s13, s11, s14, s9),
+            _ => word(s9,  s13, s11, s14),
+        };
+        x += 1;
+    }
+    t
+}
+
+const TE0: [u32; 256] = build_te(0);
+const TE1: [u32; 256] = build_te(1);
+const TE2: [u32; 256] = build_te(2);
+const TE3: [u32; 256] = build_te(3);
+
+const TD0: [u32; 256] = build_td(0);
+const TD1: [u32; 256] = build_td(1);
+const TD2: [u32; 256] = build_td(2);
+const TD3: [u32; 256] = build_td(3);
+
+#[inline(always)] fn b0(w: u32) -> usize { (w & 0xff) as usize }
+#[inline(always)] fn b1(w: u32) -> usize { ((w >> 8) & 0xff) as usize }
+#[inline(always)] fn b2(w: u32) -> usize { ((w >> 16) & 0xff) as usize }
+#[inline(always)] fn b3(w: u32) -> usize { (w >> 24) as usize }
+
+fn sub_word(w: u32) -> u32 {
+    word(SBOX[b0(w)], SBOX[b1(w)], SBOX[b2(w)], SBOX[b3(w)])
+}
+
+/// Equivalent inverse cipher: the inner round keys are InvMixColumns'd,
+/// so the same T-tables can be used for both directions.
+fn inv_mix_word(w: u32) -> u32 {
+    TD0[SBOX[b0(w)] as usize] ^ TD1[SBOX[b1(w)] as usize]
+        ^ TD2[SBOX[b2(w)] as usize] ^ TD3[SBOX[b3(w)] as usize]
+}
+
+#[inline(always)]
+fn enc_round(s: &mut [u32; 4], rk: &[u32; 4]) {
+    let (a, b, c, d) = (s[0], s[1], s[2], s[3]);
+    s[0] = TE0[b0(a)] ^ TE1[b1(b)] ^ TE2[b2(c)] ^ TE3[b3(d)] ^ rk[0];
+    s[1] = TE0[b0(b)] ^ TE1[b1(c)] ^ TE2[b2(d)] ^ TE3[b3(a)] ^ rk[1];
+    s[2] = TE0[b0(c)] ^ TE1[b1(d)] ^ TE2[b2(a)] ^ TE3[b3(b)] ^ rk[2];
+    s[3] = TE0[b0(d)] ^ TE1[b1(a)] ^ TE2[b2(b)] ^ TE3[b3(c)] ^ rk[3];
+}
+
+#[inline(always)]
+fn enc_final(s: &mut [u32; 4], rk: &[u32; 4]) {
+    let (a, b, c, d) = (s[0], s[1], s[2], s[3]);
+    s[0] = word(SBOX[b0(a)], SBOX[b1(b)], SBOX[b2(c)], SBOX[b3(d)]) ^ rk[0];
+    s[1] = word(SBOX[b0(b)], SBOX[b1(c)], SBOX[b2(d)], SBOX[b3(a)]) ^ rk[1];
+    s[2] = word(SBOX[b0(c)], SBOX[b1(d)], SBOX[b2(a)], SBOX[b3(b)]) ^ rk[2];
+    s[3] = word(SBOX[b0(d)], SBOX[b1(a)], SBOX[b2(b)], SBOX[b3(c)]) ^ rk[3];
+}
+
+#[inline(always)]
+fn dec_round(s: &mut [u32; 4], rk: &[u32; 4]) {
+    let (a, b, c, d) = (s[0], s[1], s[2], s[3]);
+    s[0] = TD0[b0(a)] ^ TD1[b1(d)] ^ TD2[b2(c)] ^ TD3[b3(b)] ^ rk[0];
+    s[1] = TD0[b0(b)] ^ TD1[b1(a)] ^ TD2[b2(d)] ^ TD3[b3(c)] ^ rk[1];
+    s[2] = TD0[b0(c)] ^ TD1[b1(b)] ^ TD2[b2(a)] ^ TD3[b3(d)] ^ rk[2];
+    s[3] = TD0[b0(d)] ^ TD1[b1(c)] ^ TD2[b2(b)] ^ TD3[b3(a)] ^ rk[3];
+}
+
+#[inline(always)]
+fn dec_final(s: &mut [u32; 4], rk: &[u32; 4]) {
+    let (a, b, c, d) = (s[0], s[1], s[2], s[3]);
+    s[0] = word(INV[b0(a)], INV[b1(d)], INV[b2(c)], INV[b3(b)]) ^ rk[0];
+    s[1] = word(INV[b0(b)], INV[b1(a)], INV[b2(d)], INV[b3(c)]) ^ rk[1];
+    s[2] = word(INV[b0(c)], INV[b1(b)], INV[b2(a)], INV[b3(d)]) ^ rk[2];
+    s[3] = word(INV[b0(d)], INV[b1(c)], INV[b2(b)], INV[b3(a)]) ^ rk[3];
+}
+
+#[inline(always)]
+fn load(block: &[u8; 16]) -> [u32; 4] {
+    std::array::from_fn(|i| {
+        u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap())
+    })
+}
+
+#[inline(always)]
+fn store(s: &[u32; 4]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..4 { out[i * 4..i * 4 + 4].copy_from_slice(&s[i].to_le_bytes()); }
+    out
+}
+
 #[derive(Clone)]
 pub struct Aes {
-    round_keys: Vec<[u8; 16]>,
+    enc_keys: [[u32; 4]; 15],
+    dec_keys: [[u32; 4]; 15],
     rounds: usize,
 }
 
@@ -35,105 +170,47 @@ impl Aes {
     pub fn new(key: &[u8]) -> Result<Self, &'static str> {
         let nk = match key.len() { 16 => 4, 24 => 6, 32 => 8, _ => return Err("bad AES key length") };
         let rounds = nk + 6;
-        let mut w = vec![[0u8; 4]; 4 * (rounds + 1)];
-        for i in 0..nk { w[i].copy_from_slice(&key[i * 4..i * 4 + 4]); }
-        for i in nk..4 * (rounds + 1) {
-            let mut t = w[i - 1];
-            if i % nk == 0 {
-                t.rotate_left(1);
-                for b in &mut t { *b = SBOX[*b as usize]; }
-                t[0] ^= RCON[i / nk];
-            } else if nk > 6 && i % nk == 4 {
-                for b in &mut t { *b = SBOX[*b as usize]; }
-            }
-            for j in 0..4 { w[i][j] = w[i - nk][j] ^ t[j]; }
+        let total = 4 * (rounds + 1);
+
+        let mut w = [[0u32; 4]; 15];
+        for i in 0..nk {
+            w[i / 4][i % 4] = u32::from_le_bytes(key[i * 4..i * 4 + 4].try_into().unwrap());
         }
-        let round_keys = (0..=rounds).map(|r| {
-            let mut k = [0u8; 16];
-            for c in 0..4 { k[c * 4..c * 4 + 4].copy_from_slice(&w[r * 4 + c]); }
-            k
-        }).collect();
-        Ok(Self { round_keys, rounds })
+        for i in nk..total {
+            let prev = w[(i - 1) / 4][(i - 1) % 4];
+            let t = if i % nk == 0 {
+                sub_word(prev.rotate_right(8)) ^ RCON[i / nk] as u32
+            } else if nk > 6 && i % nk == 4 {
+                sub_word(prev)
+            } else {
+                prev
+            };
+            w[i / 4][i % 4] = w[(i - nk) / 4][(i - nk) % 4] ^ t;
+        }
+
+        let mut enc_keys = [[0u32; 4]; 15];
+        enc_keys[..=rounds].copy_from_slice(&w[..=rounds]);
+        let mut dec_keys = [[0u32; 4]; 15];
+        for r in 1..rounds {
+            for c in 0..4 { dec_keys[r][c] = inv_mix_word(enc_keys[r][c]); }
+        }
+        Ok(Self { enc_keys, dec_keys, rounds })
     }
 
     pub fn encrypt(&self, block: &[u8; 16]) -> [u8; 16] {
-        let mut s = *block;
-        xor(&mut s, &self.round_keys[0]);
-        for r in 1..self.rounds {
-            sub(&mut s, &SBOX);
-            shift_rows(&mut s);
-            mix_columns(&mut s);
-            xor(&mut s, &self.round_keys[r]);
-        }
-        sub(&mut s, &SBOX);
-        shift_rows(&mut s);
-        xor(&mut s, &self.round_keys[self.rounds]);
-        s
+        let mut s = load(block);
+        for i in 0..4 { s[i] ^= self.enc_keys[0][i]; }
+        for r in 1..self.rounds { enc_round(&mut s, &self.enc_keys[r]); }
+        enc_final(&mut s, &self.enc_keys[self.rounds]);
+        store(&s)
     }
 
     pub fn decrypt(&self, block: &[u8; 16]) -> [u8; 16] {
-        let mut s = *block;
-        xor(&mut s, &self.round_keys[self.rounds]);
-        for r in (1..self.rounds).rev() {
-            inv_shift_rows(&mut s);
-            sub(&mut s, &INV);
-            xor(&mut s, &self.round_keys[r]);
-            inv_mix_columns(&mut s);
-        }
-        inv_shift_rows(&mut s);
-        sub(&mut s, &INV);
-        xor(&mut s, &self.round_keys[0]);
-        s
-    }
-}
-
-const RCON: [u8; 11] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 27, 54];
-
-fn xor(s: &mut [u8; 16], k: &[u8; 16]) { for i in 0..16 { s[i] ^= k[i]; } }
-fn sub(s: &mut [u8; 16], table: &[u8; 256]) { for b in s.iter_mut() { *b = table[*b as usize]; } }
-
-fn shift_rows(s: &mut [u8; 16]) {
-    // state[r + 4c] -> row r rotates left by r
-    let t = *s;
-    for r in 1..4 {
-        for c in 0..4 { s[r + 4 * c] = t[r + 4 * ((c + r) % 4)]; }
-    }
-}
-fn inv_shift_rows(s: &mut [u8; 16]) {
-    let t = *s;
-    for r in 1..4 {
-        for c in 0..4 { s[r + 4 * c] = t[r + 4 * ((c + 4 - r) % 4)]; }
-    }
-}
-fn xtime(x: u8) -> u8 { (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 } }
-fn mix_columns(s: &mut [u8; 16]) {
-    for c in 0..4 {
-        let i = c * 4;
-        let (a, b, cc, d) = (s[i], s[i+1], s[i+2], s[i+3]);
-        let x = a ^ b ^ cc ^ d;
-        s[i] = a ^ x ^ xtime(a ^ b);
-        s[i+1] = b ^ x ^ xtime(b ^ cc);
-        s[i+2] = cc ^ x ^ xtime(cc ^ d);
-        s[i+3] = d ^ x ^ xtime(d ^ a);
-    }
-}
-fn gmul(mut x: u8, mut m: u8) -> u8 {
-    let mut r = 0;
-    while m != 0 {
-        if m & 1 != 0 { r ^= x; }
-        x = xtime(x);
-        m >>= 1;
-    }
-    r
-}
-fn inv_mix_columns(s: &mut [u8; 16]) {
-    for c in 0..4 {
-        let i = c * 4;
-        let (a, b, cc, d) = (s[i], s[i+1], s[i+2], s[i+3]);
-        s[i]   = gmul(a,14) ^ gmul(b,11) ^ gmul(cc,13) ^ gmul(d,9);
-        s[i+1] = gmul(a,9)  ^ gmul(b,14) ^ gmul(cc,11) ^ gmul(d,13);
-        s[i+2] = gmul(a,13) ^ gmul(b,9)  ^ gmul(cc,14) ^ gmul(d,11);
-        s[i+3] = gmul(a,11) ^ gmul(b,13) ^ gmul(cc,9)  ^ gmul(d,14);
+        let mut s = load(block);
+        for i in 0..4 { s[i] ^= self.enc_keys[self.rounds][i]; }
+        for r in (1..self.rounds).rev() { dec_round(&mut s, &self.dec_keys[r]); }
+        dec_final(&mut s, &self.enc_keys[0]);
+        store(&s)
     }
 }
 
@@ -142,11 +219,18 @@ mod tests {
     use super::*;
     use crate::encoding::hex_decode;
     use crate::sha256::hex;
+
+    fn block(hex_str: &str) -> [u8; 16] {
+        let v = hex_decode(hex_str).unwrap();
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&v);
+        b
+    }
+
     #[test]
     fn fips197() {
         let key = hex_decode("000102030405060708090a0b0c0d0e0f").unwrap();
-        let pt = hex_decode("00112233445566778899aabbccddeeff").unwrap();
-        let mut b = [0u8; 16]; b.copy_from_slice(&pt);
+        let b = block("00112233445566778899aabbccddeeff");
         let aes = Aes::new(&key).unwrap();
         let ct = aes.encrypt(&b);
         assert_eq!(hex(&ct), "69c4e0d86a7b0430d8cdb78070b4c55a");
@@ -155,13 +239,72 @@ mod tests {
         let aes2 = Aes::new(&key2).unwrap();
         assert_eq!(hex(&aes2.encrypt(&b)), "132cf6b5593efc9d46f9f6c50b420fdf");
     }
+
+    #[test]
+    fn aes192() {
+        let key = hex_decode("000102030405060708090a0b0c0d0e0f1011121314151617").unwrap();
+        let b = block("00112233445566778899aabbccddeeff");
+        let aes = Aes::new(&key).unwrap();
+        let ct = aes.encrypt(&b);
+        assert_eq!(hex(&ct), "dda97ca4864cdfe06eaf70a0ec0d7191");
+        assert_eq!(aes.decrypt(&ct), b);
+    }
+
     #[test]
     fn aes256() {
         let key = hex_decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").unwrap();
-        let pt = hex_decode("00112233445566778899aabbccddeeff").unwrap();
-        let mut b = [0u8; 16]; b.copy_from_slice(&pt);
+        let b = block("00112233445566778899aabbccddeeff");
         let aes = Aes::new(&key).unwrap();
-        assert_eq!(hex(&aes.encrypt(&b)), "8ea2b7ca516745bfeafc49904b496089");
-        assert_eq!(aes.decrypt(&aes.encrypt(&b)), b);
+        let ct = aes.encrypt(&b);
+        assert_eq!(hex(&ct), "8ea2b7ca516745bfeafc49904b496089");
+        assert_eq!(aes.decrypt(&ct), b);
+    }
+
+    // NIST SP 800-38A, F.1.1 / F.1.2 (ECB, AES-128 and AES-256).
+    #[test]
+    fn sp800_38a_ecb() {
+        let k128 = hex_decode("2b7e151628aed2a6abf7158809cf4f3c").unwrap();
+        let a = Aes::new(&k128).unwrap();
+        for (pt, ct) in [
+            ("6bc1bee22e409f96e93d7e117393172a", "3ad77bb40d7a3660a89ecaf32466ef97"),
+            ("ae2d8a571e03ac9c9eb76fac45af8e51", "f5d3d58503b9699de785895a96fdbaaf"),
+            ("30c81c46a35ce411e5fbc1191a0a52ef", "43b1cd7f598ece23881b00e3ed030688"),
+        ] {
+            let b = block(pt);
+            let e = a.encrypt(&b);
+            assert_eq!(hex(&e), ct);
+            assert_eq!(a.decrypt(&e), b);
+        }
+
+        let k256 = hex_decode("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4").unwrap();
+        let a = Aes::new(&k256).unwrap();
+        for (pt, ct) in [
+            ("6bc1bee22e409f96e93d7e117393172a", "f3eed1bdb5d2a03c064b5a7e3db181f8"),
+            ("ae2d8a571e03ac9c9eb76fac45af8e51", "591ccb10d410ed26dc5ba74a31362870"),
+        ] {
+            let b = block(pt);
+            let e = a.encrypt(&b);
+            assert_eq!(hex(&e), ct);
+            assert_eq!(a.decrypt(&e), b);
+        }
+    }
+
+    #[test]
+    fn roundtrip_and_invalid_keys() {
+        for len in [16, 24, 32] {
+            let key: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+            let aes = Aes::new(&key).unwrap();
+            let clone = aes.clone();
+            for n in 0u8..32 {
+                let b = std::array::from_fn(|i| n.wrapping_mul(17).wrapping_add((i as u8).wrapping_mul(31)));
+                let e = aes.encrypt(&b);
+                assert_ne!(e, b);
+                assert_eq!(aes.decrypt(&e), b);
+                assert_eq!(clone.encrypt(&b), e);
+            }
+        }
+        for len in [0, 1, 15, 17, 23, 25, 31, 33] {
+            assert!(Aes::new(&vec![0u8; len]).is_err());
+        }
     }
 }

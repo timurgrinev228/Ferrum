@@ -1,6 +1,8 @@
 //! DEFLATE/gzip/zlib decompression and CRC/Adler checksums, from scratch.
 //! RFC 1951, RFC 1952, RFC 1950.
 
+use std::sync::OnceLock;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompressError {
     BadHeader,
@@ -18,23 +20,43 @@ impl std::fmt::Display for CompressError {
 }
 impl std::error::Error for CompressError {}
 
+const fn crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+static CRC_TABLE: [u32; 256] = crc_table();
+
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-        }
+        crc = CRC_TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }
 
 pub fn adler32(data: &[u8]) -> u32 {
+    // 5552 is the largest chunk whose partial sums cannot overflow u32.
     let mut a = 1u32;
     let mut b = 0u32;
-    for &v in data {
-        a = (a + v as u32) % 65521;
-        b = (b + a) % 65521;
+    for chunk in data.chunks(5552) {
+        for &v in chunk {
+            a += v as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
     }
     (b << 16) | a
 }
@@ -60,14 +82,16 @@ pub fn deflate_stored(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x78, 0x01];
+    let mut out = Vec::with_capacity(data.len() + 11);
+    out.extend_from_slice(&[0x78, 0x01]);
     out.extend_from_slice(&deflate_stored(data));
     out.extend_from_slice(&adler32(data).to_be_bytes());
     out
 }
 
 pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    let mut out = Vec::with_capacity(data.len() + 18);
+    out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]);
     out.extend_from_slice(&deflate_stored(data));
     out.extend_from_slice(&crc32(data).to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -76,7 +100,7 @@ pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
 
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, CompressError> {
     let mut br = BitReader::new(data);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(data.len().saturating_mul(2).min(1 << 20));
     loop {
         let final_block = br.bit()? != 0;
         let btype = br.bits(2)?;
@@ -88,15 +112,9 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, CompressError> {
                 if (len ^ 0xffff) != nlen {
                     return Err(CompressError::BadBlock);
                 }
-                for _ in 0..len {
-                    out.push(br.bits(8)? as u8);
-                }
+                out.extend_from_slice(br.read_bytes(len)?);
             }
-            1 => {
-                let lit = fixed_litlens();
-                let dist = fixed_dists();
-                inflate_codes(&mut br, &mut out, &lit, &dist)?;
-            }
+            1 => inflate_codes(&mut br, &mut out, fixed_litlens(), fixed_dists())?,
             2 => {
                 let (lit, dist) = dynamic_tables(&mut br)?;
                 inflate_codes(&mut br, &mut out, &lit, &dist)?;
@@ -115,11 +133,16 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, CompressError> {
         return Err(CompressError::BadHeader);
     }
     let flg = data[3];
+    if flg & 0xe0 != 0 {
+        return Err(CompressError::BadHeader);
+    }
     let mut pos = 10;
     if flg & 4 != 0 {
         if pos + 2 > data.len() { return Err(CompressError::Truncated); }
         let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-        pos += 2 + xlen;
+        pos += 2;
+        if pos + xlen > data.len() { return Err(CompressError::Truncated); }
+        pos += xlen;
     }
     for mask in [8, 16] {
         if flg & mask != 0 {
@@ -128,8 +151,11 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, CompressError> {
             pos += 1;
         }
     }
-    if flg & 2 != 0 { pos += 2; }
-    if pos > data.len() { return Err(CompressError::Truncated); }
+    if flg & 2 != 0 {
+        if pos + 2 > data.len() { return Err(CompressError::Truncated); }
+        pos += 2;
+    }
+    if pos + 8 > data.len() { return Err(CompressError::Truncated); }
     let out = inflate(&data[pos..data.len() - 8])?;
     let want_crc = u32::from_le_bytes(data[data.len() - 8..data.len() - 4].try_into().unwrap());
     if crc32(&out) != want_crc { return Err(CompressError::Checksum); }
@@ -140,93 +166,150 @@ pub fn unzlib(data: &[u8]) -> Result<Vec<u8>, CompressError> {
     if data.len() < 6 || (data[0] & 0x0f) != 8 || ((data[0] as u16 * 256 + data[1] as u16) % 31) != 0 {
         return Err(CompressError::BadHeader);
     }
+    if data[1] & 0x20 != 0 {
+        return Err(CompressError::BadHeader); // preset dictionary is not available
+    }
     let out = inflate(&data[2..data.len() - 4])?;
     let want = u32::from_be_bytes(data[data.len() - 4..].try_into().unwrap());
     if adler32(&out) != want { return Err(CompressError::Checksum); }
     Ok(out)
 }
 
+/// Bit reader with a u64 accumulator: bits are consumed in LSB-first byte order,
+/// but Huffman codes are read MSB-first via `peek15`.
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    bit: u8,
+    buf: u64,
+    count: u32,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0, bit: 0 } }
-    fn bit(&mut self) -> Result<u32, CompressError> {
-        if self.pos >= self.data.len() { return Err(CompressError::Truncated); }
-        let v = (self.data[self.pos] >> self.bit) & 1;
-        self.bit += 1;
-        if self.bit == 8 { self.bit = 0; self.pos += 1; }
-        Ok(v as u32)
+    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0, buf: 0, count: 0 } }
+
+    #[inline]
+    fn drop_bits(&mut self, n: u32) {
+        self.buf >>= n;
+        self.count -= n;
     }
+
+    #[inline]
+    fn bit(&mut self) -> Result<u32, CompressError> { self.bits(1) }
+
+    #[inline]
     fn bits(&mut self, n: u8) -> Result<u32, CompressError> {
-        let mut v = 0u32;
-        for i in 0..n { v |= self.bit()? << i; }
+        while self.count < n as u32 {
+            if self.pos >= self.data.len() { return Err(CompressError::Truncated); }
+            self.buf |= (self.data[self.pos] as u64) << self.count;
+            self.pos += 1;
+            self.count += 8;
+        }
+        let v = (self.buf & ((1u64 << n) - 1)) as u32;
+        self.drop_bits(n as u32);
         Ok(v)
     }
+
+    /// Next 15 stream bits with the first-received bit in bit 0; `avail` is how
+    /// many of them really came from the input (the rest are zero padding).
+    #[inline]
+    fn peek15(&mut self) -> (u16, u8) {
+        while self.count < 15 && self.pos < self.data.len() {
+            self.buf |= (self.data[self.pos] as u64) << self.count;
+            self.pos += 1;
+            self.count += 8;
+        }
+        if self.count >= 15 {
+            ((self.buf & 0x7fff) as u16, 15)
+        } else {
+            ((self.buf & ((1u64 << self.count) - 1)) as u16, self.count as u8)
+        }
+    }
+
+    /// Discard the partial byte and unread whole bytes left in the accumulator.
+    #[inline]
     fn align(&mut self) {
-        if self.bit != 0 { self.bit = 0; self.pos += 1; }
+        self.pos -= (self.count / 8) as usize;
+        self.count = 0;
+        self.buf = 0;
+    }
+
+    #[inline]
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], CompressError> {
+        if n > self.data.len().saturating_sub(self.pos) { return Err(CompressError::Truncated); }
+        let slice = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
     }
 }
 
+const TABLE_BITS: u8 = 15;
+const TABLE_SIZE: usize = 1 << TABLE_BITS;
+const SYM_MASK: u16 = 0x1ff;
+
+/// Canonical Huffman code decoded by a single 15-bit table lookup.
+/// Entry layout: low 9 bits = symbol, high 7 bits = code length.
 struct Huffman {
-    counts: Vec<u16>,
-    symbols: Vec<u16>,
+    table: Vec<u16>,
 }
 
 impl Huffman {
     fn new(lengths: &[u8]) -> Result<Self, CompressError> {
-        let mut counts = vec![0u16; 16];
-        for &l in lengths { if l > 15 { return Err(CompressError::BadHuffman); } counts[l as usize] += 1; }
-        counts[0] = 0;
-        let mut next_code = vec![0u16; 16];
+        let mut counts = [0u16; 16];
+        for &l in lengths {
+            if l > TABLE_BITS { return Err(CompressError::BadHuffman); }
+            counts[l as usize] += 1;
+        }
+        counts[0] = 0; // zero-length symbols do not participate in code assignment
+        let mut next_code = [0u16; 16];
         let mut code = 0u32;
-        for bits in 1..16 {
+        for bits in 1..=TABLE_BITS as usize {
             code = (code + counts[bits - 1] as u32) << 1;
+            if code > TABLE_SIZE as u32 { return Err(CompressError::BadHuffman); }
             next_code[bits] = code as u16;
         }
-        // Canonical codes are indexed by code value, which may be much larger
-        // than the number of symbols when lengths are sparse.
-        let mut symbols = vec![0u16; 1 << 15];
+        let mut table = vec![0u16; TABLE_SIZE];
         for (sym, &l) in lengths.iter().enumerate() {
-            if l > 0 {
-                symbols[next_code[l as usize] as usize] = sym as u16;
-                next_code[l as usize] += 1;
-            }
+            if l == 0 { continue; }
+            let l = l as usize;
+            let span = 1usize << (TABLE_BITS as usize - l);
+            let base = next_code[l] as usize * span;
+            if base + span > TABLE_SIZE { return Err(CompressError::BadHuffman); }
+            let entry = sym as u16 | ((l as u16) << 9);
+            table[base..base + span].fill(entry);
+            next_code[l] += 1;
         }
-        Ok(Self { counts, symbols })
+        Ok(Self { table })
     }
+
+    #[inline]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, CompressError> {
-        let mut code = 0u32;
-        for len in 1..=15 {
-            code |= br.bit()?;
-            let count = self.counts[len] as usize;
-            let idx = code as usize - self.first_code(len);
-            if idx < count {
-                return Ok(self.symbols[self.offset(len) + idx]);
-            }
-            code <<= 1;
-        }
-        Err(CompressError::BadHuffman)
+        let (peek, avail) = br.peek15();
+        // Table indices hold canonical (MSB-first) codes in the high bits;
+        // the bit reader exposes LSB-first stream order, hence the reversal.
+        let index = (peek.reverse_bits() >> 1) as usize;
+        let entry = self.table[index];
+        let len = (entry >> 9) as u8;
+        if len == 0 || len as u32 > avail as u32 { return Err(CompressError::BadHuffman); }
+        br.drop_bits(len as u32);
+        Ok(entry & SYM_MASK)
     }
-    fn first_code(&self, len: usize) -> usize {
-        let mut c = 0usize;
-        for l in 1..len { c = (c + self.counts[l] as usize) << 1; }
-        c
-    }
-    fn offset(&self, len: usize) -> usize { self.first_code(len) }
 }
 
-fn fixed_litlens() -> Huffman {
-    let mut l = vec![8u8; 288];
-    for v in &mut l[144..256] { *v = 9; }
-    for v in &mut l[256..280] { *v = 7; }
-    for v in &mut l[280..288] { *v = 8; }
-    Huffman::new(&l).unwrap()
+fn fixed_litlens() -> &'static Huffman {
+    static TABLE: OnceLock<Huffman> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut l = vec![8u8; 288];
+        for v in &mut l[144..256] { *v = 9; }
+        for v in &mut l[256..280] { *v = 7; }
+        for v in &mut l[280..288] { *v = 8; }
+        Huffman::new(&l).unwrap()
+    })
 }
-fn fixed_dists() -> Huffman { Huffman::new(&[5u8; 32]).unwrap() }
+
+fn fixed_dists() -> &'static Huffman {
+    static TABLE: OnceLock<Huffman> = OnceLock::new();
+    TABLE.get_or_init(|| Huffman::new(&[5u8; 32]).unwrap())
+}
 
 fn dynamic_tables(br: &mut BitReader<'_>) -> Result<(Huffman, Huffman), CompressError> {
     let hlit = br.bits(5)? as usize + 257;
@@ -268,6 +351,22 @@ const LEXT: [u8; 29] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,
 const DBASE: [usize; 30] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
 const DEXT: [u8; 30] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
 
+/// Append `len` bytes from `distance` back using exponentially growing copies
+/// over the existing window; no per-byte temporary buffer is built.
+#[inline]
+fn append_match(out: &mut Vec<u8>, distance: usize, len: usize) -> Result<(), CompressError> {
+    if distance == 0 || distance > out.len() { return Err(CompressError::BadDistance); }
+    let start = out.len() - distance;
+    let target = out.len().checked_add(len).ok_or(CompressError::BadBlock)?;
+    out.reserve(len);
+    while out.len() < target {
+        let avail = out.len() - start;
+        let n = avail.min(target - out.len());
+        out.extend_from_within(start..start + n);
+    }
+    Ok(())
+}
+
 fn inflate_codes(br: &mut BitReader<'_>, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman) -> Result<(), CompressError> {
     loop {
         let sym = lit.decode(br)? as usize;
@@ -281,11 +380,7 @@ fn inflate_codes(br: &mut BitReader<'_>, out: &mut Vec<u8>, lit: &Huffman, dist:
             let ds = dist.decode(br)? as usize;
             if ds >= 30 { return Err(CompressError::BadDistance); }
             let distance = DBASE[ds] + br.bits(DEXT[ds])? as usize;
-            if distance > out.len() { return Err(CompressError::BadDistance); }
-            for _ in 0..len {
-                let b = out[out.len() - distance];
-                out.push(b);
-            }
+            append_match(out, distance, len)?;
         } else {
             return Err(CompressError::BadBlock);
         }

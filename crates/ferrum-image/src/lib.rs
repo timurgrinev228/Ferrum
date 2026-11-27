@@ -5,6 +5,12 @@ use ferrum_compress as compress;
 mod gif;
 mod jpeg;
 
+/// Hard ceiling for a single decoded dimension. Keeps hostile headers from
+/// turning a tiny file into a multi-gigabyte allocation.
+const MAX_DIM: usize = 1 << 15;
+/// Hard ceiling for decoded pixel count (256 MiB of RGBA at the limit).
+const MAX_PIXELS: usize = 64 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct Image { pub width: usize, pub height: usize, pub data: Vec<u8> }
 impl Image {
@@ -68,82 +74,206 @@ pub fn decode_webp(_data: &[u8]) -> Result<Image, ImageError> {
 fn be32(b: &[u8]) -> usize { u32::from_be_bytes(b.try_into().unwrap()) as usize }
 fn le16(b: &[u8]) -> usize { u16::from_le_bytes(b.try_into().unwrap()) as usize }
 fn le32(b: &[u8]) -> usize { u32::from_le_bytes(b.try_into().unwrap()) as usize }
+fn i32le(b: &[u8]) -> i32 { i32::from_le_bytes(b.try_into().unwrap()) }
+
+fn checked_pixels(width: usize, height: usize) -> Result<usize, ImageError> {
+    if width == 0 || height == 0 {
+        return Err(ImageError::Parse("zero-sized image".into()));
+    }
+    if width > MAX_DIM || height > MAX_DIM {
+        return Err(ImageError::Unsupported("image dimensions too large".into()));
+    }
+    let pixels = width.checked_mul(height)
+        .ok_or_else(|| ImageError::Unsupported("image dimensions overflow".into()))?;
+    if pixels > MAX_PIXELS {
+        return Err(ImageError::Unsupported("image has too many pixels".into()));
+    }
+    Ok(pixels)
+}
+
+/// Paeth predictor: pick the neighbour closest to `a + b - c`, with the
+/// specified left/up/up-left tie order.
+#[inline]
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a as i32 + b as i32 - c as i32;
+    let pa = (p - a as i32).abs();
+    let pb = (p - b as i32).abs();
+    let pc = (p - c as i32).abs();
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+#[inline]
+fn defilter_byte(filter: u8, x: u8, a: u8, b: u8, c: u8) -> Result<u8, ImageError> {
+    let pred = match filter {
+        0 => 0,
+        1 => a,
+        2 => b,
+        3 => ((a as u16 + b as u16) / 2) as u8,
+        4 => paeth(a, b, c),
+        _ => return Err(ImageError::Parse("bad PNG filter".into())),
+    };
+    Ok(x.wrapping_add(pred))
+}
 
 pub fn decode_png(data: &[u8]) -> Result<Image, ImageError> {
     if !data.starts_with(b"\x89PNG\r\n\x1a\n") { return Err(ImageError::Parse("bad PNG signature".into())); }
-    let mut pos = 8;
-    let mut width = 0; let mut height = 0; let mut depth = 0; let mut color = 0; let mut interlace = 0;
+    let mut pos = 8usize;
+    let mut header: Option<(usize, usize, u8, u8)> = None; // (width, height, depth, color)
     let mut palette: Vec<u8> = Vec::new();
     let mut transparency: Vec<u8> = Vec::new();
-    let mut idat = Vec::new();
-    while pos + 8 <= data.len() {
+    let mut saw_trns = false;
+    let mut idat: Vec<u8> = Vec::new();
+    let mut saw_iend = false;
+
+    while pos < data.len() {
+        let head = pos.checked_add(8).ok_or_else(|| ImageError::Parse("chunk header overflow".into()))?;
+        if head > data.len() { return Err(ImageError::Parse("truncated chunk header".into())); }
         let len = be32(&data[pos..pos + 4]);
+        // pos + 12 + len must not overflow and must fit inside the file.
+        let end = head.checked_add(len).and_then(|e| e.checked_add(4))
+            .ok_or_else(|| ImageError::Parse("chunk length overflow".into()))?;
+        if end > data.len() { return Err(ImageError::Parse("truncated chunk".into())); }
         let typ = &data[pos + 4..pos + 8];
-        if pos + 12 + len > data.len() { return Err(ImageError::Parse("truncated chunk".into())); }
-        let body = &data[pos + 8..pos + 8 + len];
-        let want = compress::crc32(&data[pos + 4..pos + 8 + len]);
-        let got = u32::from_be_bytes(data[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+        let body = &data[pos + 8..head + len];
+        let want = compress::crc32(&data[pos + 4..head + len]);
+        let got = u32::from_be_bytes(data[head + len..end].try_into().unwrap());
         if want != got { return Err(ImageError::Checksum); }
+
         match typ {
             b"IHDR" => {
-                width = be32(&body[..4]); height = be32(&body[4..8]);
-                depth = body[8]; color = body[9]; interlace = body[12];
+                if header.is_some() { return Err(ImageError::Parse("duplicate IHDR".into())); }
+                if len != 13 { return Err(ImageError::Parse("bad IHDR length".into())); }
+                let width = be32(&body[..4]);
+                let height = be32(&body[4..8]);
+                let depth = body[8];
+                let color = body[9];
+                let compression = body[10];
+                let filter_method = body[11];
+                let interlace = body[12];
+                if compression != 0 || filter_method != 0 {
+                    return Err(ImageError::Unsupported("PNG compression/filter method".into()));
+                }
+                if depth != 8 || interlace != 0 || !matches!(color, 0 | 2 | 3 | 4 | 6) {
+                    return Err(ImageError::Unsupported("PNG: need non-interlaced 8-bit".into()));
+                }
+                header = Some((width, height, depth, color));
             }
-            b"PLTE" => palette.extend_from_slice(body),
-            b"tRNS" => transparency.extend_from_slice(body),
-            b"IDAT" => idat.extend_from_slice(body),
-            b"IEND" => break,
-            _ => {}
+            b"PLTE" => {
+                if !palette.is_empty() { return Err(ImageError::Parse("duplicate PLTE".into())); }
+                if len == 0 || len % 3 != 0 || len > 256 * 3 {
+                    return Err(ImageError::Parse("bad PLTE length".into()));
+                }
+                palette.extend_from_slice(body);
+            }
+            b"tRNS" => {
+                if saw_trns { return Err(ImageError::Parse("duplicate tRNS".into())); }
+                saw_trns = true;
+                transparency.extend_from_slice(body);
+            }
+            b"IDAT" => {
+                if idat.len().checked_add(len).is_none() {
+                    return Err(ImageError::Parse("IDAT too large".into()));
+                }
+                idat.extend_from_slice(body);
+            }
+            b"IEND" => {
+                if len != 0 { return Err(ImageError::Parse("bad IEND length".into())); }
+                saw_iend = true;
+                break;
+            }
+            _ => {
+                // Unknown critical chunks must not be skipped (PNG spec).
+                if typ[0] & 0x20 == 0 {
+                    return Err(ImageError::Unsupported("unknown critical PNG chunk".into()));
+                }
+            }
         }
-        pos += 12 + len;
+        pos = end;
     }
-    if width == 0 || height == 0 || interlace != 0 || depth != 8 {
-        return Err(ImageError::Unsupported("PNG: need non-interlaced 8-bit".into()));
+
+    let (width, height, depth, color) = header.ok_or_else(|| ImageError::Parse("missing IHDR".into()))?;
+    if !saw_iend { return Err(ImageError::Parse("missing IEND".into())); }
+    if idat.is_empty() { return Err(ImageError::Parse("missing IDAT".into())); }
+    let _ = depth; // validated above; only 8-bit is supported.
+
+    if color == 3 && palette.is_empty() { return Err(ImageError::Parse("indexed PNG without palette".into())); }
+    match color {
+        0 | 4 => {
+            if saw_trns && (transparency.len() != 2 || transparency[0] != 0) {
+                return Err(ImageError::Parse("bad grayscale tRNS".into()));
+            }
+        }
+        2 => {
+            if saw_trns && (transparency.len() != 6
+                || transparency[0] != 0 || transparency[2] != 0 || transparency[4] != 0) {
+                return Err(ImageError::Parse("bad truecolour tRNS".into()));
+            }
+        }
+        3 => {
+            if transparency.len() > palette.len() / 3 {
+                return Err(ImageError::Parse("bad palette tRNS".into()));
+            }
+        }
+        6 => {
+            if !transparency.is_empty() { return Err(ImageError::Unsupported("tRNS with alpha channel".into())); }
+        }
+        _ => unreachable!(),
     }
-    let channels = match color { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => return Err(ImageError::Unsupported("PNG color type".into())) };
+
+    let channels = match color { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => unreachable!() };
+    checked_pixels(width, height)?;
+    let stride = width.checked_mul(channels)
+        .ok_or_else(|| ImageError::Unsupported("PNG row too wide".into()))?;
     let raw = compress::unzlib(&idat).map_err(|_| ImageError::Parse("inflate failed".into()))?;
-    let stride = width * channels;
-    if raw.len() < (stride + 1) * height { return Err(ImageError::Parse("short image data".into())); }
+    let needed = (stride.checked_add(1).ok_or_else(|| ImageError::Parse("PNG stride overflow".into()))?)
+        .checked_mul(height).ok_or_else(|| ImageError::Parse("PNG data size overflow".into()))?;
+    if raw.len() < needed { return Err(ImageError::Parse("short image data".into())); }
+
     let mut out = Image::new(width, height);
     let mut prev = vec![0u8; stride];
     let mut row = vec![0u8; stride];
     for y in 0..height {
-        let filter = raw[y * (stride + 1)];
-        let src = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
-        row.copy_from_slice(&src[..stride]);
+        let base = y * (stride + 1);
+        let filter = raw[base];
+        row.copy_from_slice(&raw[base + 1..base + 1 + stride]);
         for i in 0..stride {
             let a = if i >= channels { row[i - channels] } else { 0 };
             let b = prev[i];
             let c = if i >= channels { prev[i - channels] } else { 0 };
-            row[i] = match filter {
-                0 => row[i],
-                1 => row[i].wrapping_add(a),
-                2 => row[i].wrapping_add(b),
-                3 => row[i].wrapping_add(((a as u16 + b as u16) / 2) as u8),
-                4 => {
-                    let p = a as i32 + b as i32 - c as i32;
-                    let pa = (p - a as i32).abs(); let pb = (p - b as i32).abs(); let pc = (p - c as i32).abs();
-                    let pred = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c };
-                    row[i].wrapping_add(pred)
-                }
-                _ => return Err(ImageError::Parse("bad filter".into())),
-            };
+            row[i] = defilter_byte(filter, row[i], a, b, c)?;
         }
+
+        let dst = &mut out.data[y * width * 4..(y + 1) * width * 4];
         for x in 0..width {
             let i = x * channels;
             let px = match color {
-                0 => { let g = row[i]; [g, g, g, transparency.first().copied().unwrap_or(255)] }
-                2 => [row[i], row[i + 1], row[i + 2], 255],
+                0 => {
+                    let g = row[i];
+                    let alpha = if transparency.len() == 2 && g == transparency[1] { 0 } else { 255 };
+                    [g, g, g, alpha]
+                }
+                2 => {
+                    let alpha = if transparency.len() == 6
+                        && row[i] == transparency[1]
+                        && row[i + 1] == transparency[3]
+                        && row[i + 2] == transparency[5] { 0 } else { 255 };
+                    [row[i], row[i + 1], row[i + 2], alpha]
+                }
                 3 => {
-                    let idx = row[i] as usize * 3;
-                    if idx + 2 >= palette.len() { [0, 0, 0, 255] }
-                    else { [palette[idx], palette[idx + 1], palette[idx + 2], transparency.get(row[i] as usize).copied().unwrap_or(255)] }
+                    let idx = row[i] as usize;
+                    let p = idx * 3;
+                    if p + 2 >= palette.len() { [0, 0, 0, 255] }
+                    else {
+                        [palette[p], palette[p + 1], palette[p + 2],
+                         transparency.get(idx).copied().unwrap_or(255)]
+                    }
                 }
                 4 => { let g = row[i]; [g, g, g, row[i + 1]] }
                 6 => [row[i], row[i + 1], row[i + 2], row[i + 3]],
                 _ => unreachable!(),
             };
-            out.set(x, y, px);
+            let j = x * 4;
+            dst[j..j + 4].copy_from_slice(&px);
         }
         prev.copy_from_slice(&row);
     }
@@ -151,37 +281,155 @@ pub fn decode_png(data: &[u8]) -> Result<Image, ImageError> {
 }
 
 pub fn decode_bmp(data: &[u8]) -> Result<Image, ImageError> {
-    if data.len() < 54 { return Err(ImageError::Parse("short BMP".into())); }
+    if data.len() < 54 || &data[..2] != b"BM" { return Err(ImageError::Parse("short BMP".into())); }
     let offset = le32(&data[10..14]);
+    let dib = le32(&data[14..18]);
+    if dib < 40 { return Err(ImageError::Unsupported("BMP DIB header".into())); }
+    let dib_end = 14usize.checked_add(dib)
+        .ok_or_else(|| ImageError::Parse("BMP header overflow".into()))?;
+    if data.len() < dib_end { return Err(ImageError::Parse("truncated BMP header".into())); }
+
     let w = le32(&data[18..22]);
-    let h = le32(&data[22..26]);
+    let hs = i32le(&data[22..26]);
+    if hs == 0 { return Err(ImageError::Parse("zero-height BMP".into())); }
+    let h = hs.unsigned_abs() as usize;
+    let top_down = hs < 0;
     let bpp = le16(&data[28..30]);
-    if bpp != 24 && bpp != 32 { return Err(ImageError::Unsupported("BMP bit depth".into())); }
-    let stride = ((w * (bpp / 8) + 3) / 4) * 4;
-    if offset + stride * h > data.len() { return Err(ImageError::Parse("truncated BMP".into())); }
+    let compression = le32(&data[30..34]);
+    let colors_used = if dib >= 40 { le32(&data[46..50]) } else { 0 };
+    if compression != 0 && !(bpp == 32 && compression == 3) {
+        return Err(ImageError::Unsupported("BMP compression".into()));
+    }
+    if !matches!(bpp, 1 | 4 | 8 | 24 | 32) {
+        return Err(ImageError::Unsupported("BMP bit depth".into()));
+    }
+    checked_pixels(w, h)?;
+
+    let row_bytes = match bpp {
+        1 => w.checked_add(7).ok_or_else(|| ImageError::Parse("BMP row overflow".into()))? / 8,
+        4 => w.checked_add(1).ok_or_else(|| ImageError::Parse("BMP row overflow".into()))? / 2,
+        8 => w,
+        24 => w.checked_mul(3).ok_or_else(|| ImageError::Parse("BMP row overflow".into()))?,
+        32 => w.checked_mul(4).ok_or_else(|| ImageError::Parse("BMP row overflow".into()))?,
+        _ => unreachable!(),
+    };
+    let stride = row_bytes.checked_add(3)
+        .ok_or_else(|| ImageError::Parse("BMP stride overflow".into()))? & !3;
+    let needed = stride.checked_mul(h)
+        .ok_or_else(|| ImageError::Parse("BMP data size overflow".into()))?;
+    let end = offset.checked_add(needed)
+        .ok_or_else(|| ImageError::Parse("BMP offset overflow".into()))?;
+    if end > data.len() { return Err(ImageError::Parse("truncated BMP".into())); }
+
+    let palette: Vec<[u8; 4]> = if bpp <= 8 {
+        let count = if colors_used == 0 { 1usize << bpp } else { colors_used };
+        let max = (data.len() - dib_end) / 4;
+        if count > max || count > (1usize << bpp) {
+            return Err(ImageError::Parse("truncated BMP palette".into()));
+        }
+        (0..count).map(|i| {
+            let p = dib_end + i * 4;
+            // The fourth palette byte is reserved; BMP readers treat it as opaque.
+            [data[p + 2], data[p + 1], data[p + 0], if data[p + 3] == 0 { 255 } else { data[p + 3] }]
+        }).collect()
+    } else { Vec::new() };
+
     let mut img = Image::new(w, h);
     for y in 0..h {
-        let sy = h - 1 - y;
-        for x in 0..w {
-            let i = offset + sy * stride + x * (bpp / 8);
-            let (b, g, r, a) = if bpp == 24 { (data[i], data[i + 1], data[i + 2], 255) } else { (data[i], data[i + 1], data[i + 2], data[i + 3]) };
-            img.set(x, y, [r, g, b, a]);
+        let sy = if top_down { y } else { h - 1 - y };
+        let row_start = offset + sy * stride;
+        let dst = &mut img.data[y * w * 4..(y + 1) * w * 4];
+        match bpp {
+            1 | 4 | 8 => {
+                for x in 0..w {
+                    let idx = match bpp {
+                        8 => data[row_start + x] as usize,
+                        4 => {
+                            let byte = data[row_start + x / 2];
+                            if x % 2 == 0 { (byte >> 4) as usize } else { (byte & 0x0f) as usize }
+                        }
+                        _ => {
+                            let byte = data[row_start + x / 8];
+                            ((byte >> (7 - x % 8)) & 1) as usize
+                        }
+                    };
+                    let p = palette.get(idx).copied().unwrap_or([0, 0, 0, 255]);
+                    dst[x * 4..x * 4 + 4].copy_from_slice(&p);
+                }
+            }
+            24 => {
+                for x in 0..w {
+                    let i = row_start + x * 3;
+                    let j = x * 4;
+                    dst[j] = data[i + 2];
+                    dst[j + 1] = data[i + 1];
+                    dst[j + 2] = data[i];
+                    dst[j + 3] = 255;
+                }
+            }
+            32 => {
+                for x in 0..w {
+                    let i = row_start + x * 4;
+                    let j = x * 4;
+                    dst[j] = data[i + 2];
+                    dst[j + 1] = data[i + 1];
+                    dst[j + 2] = data[i];
+                    dst[j + 3] = data[i + 3];
+                }
+            }
+            _ => unreachable!(),
         }
     }
     Ok(img)
 }
 
-pub fn encode_png(img: &Image) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((img.width * 4 + 1) * img.height);
-    for y in 0..img.height {
-        raw.push(0);
-        for x in 0..img.width {
-            let p = img.get(x, y);
-            raw.extend_from_slice(&p);
-        }
+/// Write one scanline with the chosen PNG filter. The filter operates on the
+/// original (unfiltered) source bytes; `prev` is the previous original row.
+fn filter_row(src: &[u8], prev: &[u8], bpp: usize, filter: u8, out: &mut [u8]) -> u64 {
+    let mut score = 0u64;
+    for i in 0..src.len() {
+        let a = if i >= bpp { src[i - bpp] } else { 0 };
+        let b = if prev.is_empty() { 0 } else { prev[i] };
+        let c = if prev.is_empty() || i < bpp { 0 } else { prev[i - bpp] };
+        let pred = match filter {
+            0 => 0,
+            1 => a,
+            2 => b,
+            3 => ((a as u16 + b as u16) / 2) as u8,
+            4 => paeth(a, b, c),
+            _ => unreachable!(),
+        };
+        let v = src[i].wrapping_sub(pred);
+        out[i] = v;
+        score += (v as i8 as i16).unsigned_abs() as u64;
     }
+    score
+}
+
+pub fn encode_png(img: &Image) -> Vec<u8> {
+    if checked_pixels(img.width, img.height).is_err() { return Vec::new(); }
+    let stride = match img.width.checked_mul(4) { Some(s) => s, None => return Vec::new() };
+    let total = match stride.checked_mul(img.height) { Some(s) => s, None => return Vec::new() };
+    if img.data.len() < total { return Vec::new(); }
+
+    let mut raw = Vec::with_capacity((stride + 1) * img.height);
+    let mut scratch = vec![0u8; stride];
+    for y in 0..img.height {
+        let src = &img.data[y * stride..(y + 1) * stride];
+        let prev = if y == 0 { &[][..] } else { &img.data[(y - 1) * stride..y * stride] };
+        let mut best = (u64::MAX, 0u8);
+        let mut last = 0xFFu8;
+        for filter in 0..=4u8 {
+            let score = filter_row(src, prev, 4, filter, &mut scratch);
+            if score < best.0 { best = (score, filter); last = filter; }
+        }
+        if last != best.1 { filter_row(src, prev, 4, best.1, &mut scratch); }
+        raw.push(best.1);
+        raw.extend_from_slice(&scratch);
+    }
+
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut ihdr = Vec::new();
+    let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&(img.width as u32).to_be_bytes());
     ihdr.extend_from_slice(&(img.height as u32).to_be_bytes());
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
@@ -193,11 +441,13 @@ pub fn encode_png(img: &Image) -> Vec<u8> {
 
 fn chunk(out: &mut Vec<u8>, typ: &[u8; 4], body: &[u8]) {
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    // Type and body are contiguous, so CRC them in place instead of building
+    // another temporary buffer.
+    let crc_start = out.len();
     out.extend_from_slice(typ);
     out.extend_from_slice(body);
-    let mut crc_data = typ.to_vec();
-    crc_data.extend_from_slice(body);
-    out.extend_from_slice(&compress::crc32(&crc_data).to_be_bytes());
+    let crc = compress::crc32(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
 }
 
 #[cfg(test)]

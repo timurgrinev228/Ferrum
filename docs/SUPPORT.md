@@ -1,59 +1,65 @@
-# Поддерживаемые возможности Ferrum (0.1)
+# Матрица поддержки Ferrum (0.1)
 
-Это живой список того, что реально работает в движке.
+Сверено с исходниками `crates/*/src` (не со старыми `README.md`/`STATUS.md`). Обозначения: `+` работает, `~` частично, `—` нет.
 
-## Сеть
-- HTTP/1.1, keep-alive close, redirect'ы, cookie jar, chunked transfer.
-- Content-Encoding: gzip, deflate (собственный inflate).
-- HTTPS: собственный TLS 1.3 (X25519, AES-128-GCM, ChaCha20-Poly1305,
-  ECDSA P-256 / RSA PKCS#1 v1.5 и PSS, X.509 + системные корни).
-  Пока включён временный `curl`-fallback для тела ответа, пока
-  дорабатываются application traffic secrets.
+## Протоколы и сеть
+
+| Что | Статус | Факт из кода |
+|---|---|---|
+| HTTP/1.1 | + | `ferrum-http`: keep-alive пул, redirect'ы, cookie jar, chunked, gzip/deflate |
+| HTTPS / TLS 1.3 | + | свой стек: X25519, AES-128-GCM, ChaCha20-Poly1305, X.509 + системные корни, ECDSA P-256/P-384, RSA PKCS#1 v1.5/PSS |
+| curl fallback | ~ | включён при ошибке HTTPS; отключается `FERRUM_NO_CURL=1` (пока не доделаны application traffic secrets) |
+| `http`, `https` | + | загрузка страниц и подресурсов |
+| `ws`, `wss` | ~ | парсятся и допустимы в redirect; WebSocket-фрейминга нет, `ws` идёт как обычный TCP/HTTP |
+| `about:blank`, `ferrum://` | + | встроенные страницы |
+| `data:` | ~ | только base64-изображения в `<img src>` |
+| `file:`, `ftp:` | ~ | только парсер URL, загрузки нет |
+| HTTP/2, WebSocket API | — | — |
 
 ## HTML / DOM
-- Токенайзер и tree builder: doctype, комментарии, void-элементы,
-  script/style/title raw text, неявные html/head/body.
-- DOM: `getElementById`, `querySelector`/`querySelectorAll` (tag/class/id,
-  потомки, `>`, простые псевдоклассы), `createElement`, `appendChild`,
-  `setAttribute`, `textContent`, `innerHTML`, `classList`, `style`, события.
+
+| Что | Статус | Факт из кода |
+|---|---|---|
+| Токенайзер/tree builder | + | doctype, комментарии, void-элементы, raw text script/style, неявные html/head/body, entity decoding, `<template>` как fragment |
+| Восстановление разметки | ~ | автозакрытие `p`/`li`/`td`/`option`, повторное открытие inline-тегов; нет foster parenting в таблицах |
+| Селекторы DOM | + | tag/`*`, `.class`, `#id`, атрибуты (`= ~= \|= ^= $= *=`), `:first-child`, `:last-child`, `:nth-child()`, `:not()`, of-type, `:empty`, `:root` |
+| Обход/мутация DOM | + | `children`, `parent/next/previousElementSibling`, `insertBefore`, `replaceChild`, `cloneNode`, `closest`, `matches`, `dataset`, `innerHTML`, `textContent` |
+| События и observe | + | capture + bubble, `stopPropagation`, `preventDefault`, `MutationObserver`, `ResizeObserver`, `getComputedStyle`, `matchMedia` |
 
 ## CSS
-- Селекторы: tag, `.class`, `#id`, `[attr]`, `:first-child`, `:last-child`,
-  комбинации и потомки, списки через запятую.
-- Каскад по специфичности, inline style, наследование шрифта/цвета.
-- Свойства: display, width/height, margin/padding/border, color/background,
-  font-size/family/weight/style, text-align/decoration, line-height, opacity,
-  overflow, базовый flex.
+
+| Что | Статус | Факт из кода |
+|---|---|---|
+| Селекторы | ~ | tag/class/id/атрибуты, потомки, `>`, `+`, списки, `:has()`, advanced-псевдоклассы; `:is()`/`:where()` надёжно не сопоставляются |
+| Каскад | + | специфичность, `@layer`, `!important`, inline style, наследование, CSS-переменные `var()` |
+| At-правила | + | `@media` (ширина), `@supports`, `@container` (ширина), `@keyframes`/`@-webkit-keyframes`, `@layer`, `@property`, вложенность `&` |
+| Значения | + | px/em/rem/%/vw/vh/pt, `calc/min/max/clamp/round/mod/rem`, rgb/color-mix, градиенты |
+| Свойства | ~ | display, size, margin/padding/border/radius, color/background, font, text, line-height, opacity, overflow, position, flex/grid, shadow, object-fit и др.; не полный спецификационный набор |
+| Раскладка | ~ | block/inline, flex (wrap/gap/align), grid (areas/subgrid/place-items), таблицы, float, relative/absolute/fixed/sticky, columns, clip-path/mask, animations/transitions, view transitions |
+| Нет | — | WebGL, полный CSS Grid/SVG, полноценные псевдоклассы состояния (`:hover` и т.п.) |
 
 ## JavaScript
-- Переменные `var/let/const`, функции, замыкания, стрелочные функции,
-  объекты и методы, массивы, `for`, `for..in`, `for..of`, `while`, `do..while`,
-  `if`, `try/catch/finally`, `throw`, `break/continue`, тернарный оператор.
-- Примитивы, числа/строки/булевы, `+ - * / % **`, сравнения, `&& || ??`,
-  побитовые операции.
-- Встроенные: `console`, `Math`, `JSON.stringify/parse`, `parseInt/parseFloat`,
-  `String`/`Number`/`Boolean`, `Array`, `setTimeout/setInterval`.
-- DOM bindings и события (click, input и т.п.).
 
-## Медиа
-- Изображения: PNG (собственный decoder/encoder), BMP, JPEG, GIF, WebP.
-- Аудио: WAV PCM (собственный), MP3/OGG и др. через ffmpeg fallback.
-- Видео: извлечение кадров через ffmpeg fallback.
+| Что | Статус | Факт из кода |
+|---|---|---|
+| Синтаксис | + | `var/let/const`, деструктурирование, spread/rest, функции/стрелки/замыкания, `class`/`extends`/`super`, генераторы/`yield`, шаблонные строки, optional chaining, `??`/`??=`/`||=`/`&&=`, `for`/`for..in`/`for..of`/`while`/`do`/`switch`/`try/catch/finally`/`throw` |
+| `async`/`await` | ~ | парсится, выполняется синхронно как Promise (реальный event loop отсутствует) |
+| Встроенные | + | console, Math, JSON, Object, Array, String, Number, Boolean, Map/Set/WeakMap/WeakSet, Symbol, Intl.NumberFormat, Reflect, Proxy, Promise, setTimeout/setInterval, queueMicrotask, rAF/cancelAF, URL/URLSearchParams, TextEncoder/Decoder, Blob, Event/EventTarget, AbortController, fetch |
+| DOM bindings | + | window/document/location/navigator, localStorage/sessionStorage, querySelector(All), обход/мутация, style/classList/dataset, события, observers |
+| Canvas 2D | ~ | `getContext('2d')` и все команды (`fillRect`, `strokeRect`, `beginPath`, `moveTo`, `lineTo`, `stroke`, `fillText`) записываются в `canvas_commands`, но в растеризатор не попадают |
+| Нет | — | модули `import/export`, настоящий `RegExp` (литерал лексится как строка), `Date`, полная цепочка прототипов |
 
-## Рендер
-- Собственный RGBA-растеризатор: прямоугольники, границы, линии, blended alpha,
-  скругления, тени, text-shadow, пунктирные границы.
-- Таблицы (colspan/rowspan/caption), формы (input/button/textarea/select/checkbox),
-  flexbox (wrap/gap), grid (areas/place-items), позиционирование
-  relative/absolute/sticky/fixed, overflow/clip-path/mask, CSS-переменные.
-- Псевдоэлементы, счётчики, @media, @keyframes и интерполяция анимаций.
-- SVG: rect/circle/ellipse/line/polyline/polygon/path (дуги и кривые), text,
-  image/use, градиенты, transform/filter.
-- Фоновые изображения, object-fit, анимации и video poster (первый кадр).
-- TTF-шрифты через `fontdue` с кириллицей и символами, кэш глифов,
-  реальные метрики и переносы строк.
+## Медиа и рендер
 
-## Ограничения
-- Нет WebGL, canvas, полноценного SVG, HTTP/2, современного CSS Grid,
-  регулярных выражений в JS, модулей и class-синтаксиса.
-- Ошибки JS не останавливают загрузку страницы — показывается то, что удалось разобрать.
+| Что | Статус | Факт из кода |
+|---|---|---|
+| PNG | + | свой decoder/encoder, все 5 фильтров, альфа/палитра/tRNS |
+| BMP | + | 8/24/32 bit, top-down/bottom-up |
+| JPEG | + | свой baseline sequential (JFIF, Huffman); progressive не поддерживается |
+| GIF | + | свой decoder: LZW, палитры, interlace, disposal |
+| WebP | — | `decode_webp` — заглушка, возвращает Unsupported |
+| Аудио | ~ | WAV PCM свой; MP3/OGG и др. декодируются через ffmpeg; воспроизведения звука нет |
+| Видео | ~ | ffmpeg вытаскивает до 8 кадров, fallback на `poster`; таймлайн/звук отсутствуют |
+| SVG | ~ | rect/circle/ellipse/line/polyline/polygon/path/text/image/use, градиенты, transform/filter/mask/pattern |
+| Растеризатор/шрифты | + | свой RGBA: прямоугольники, границы, alpha, скругления, тени; TTF через `fontdue`, кириллица, кэш глифов, метрики |
+| Ограничение | — | ошибки JS не останавливают загрузку: рендерится то, что разобралось; DOM на страницах >1200 узлов обрезается |

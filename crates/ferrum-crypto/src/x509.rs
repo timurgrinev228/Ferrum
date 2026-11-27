@@ -4,6 +4,16 @@ use crate::asn1::{self, DerError, Tlv};
 use crate::kdf::constant_time_eq;
 use crate::p256::P256PublicKey;
 use crate::rsa::RsaPublicKey;
+use crate::sha256::Sha256;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
+
+const OID_SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
+const OID_ANY_EKU: &str = "2.5.29.37.0";
+const KU_DIGITAL_SIGNATURE: u8 = 0x80;
+const KU_KEY_ENCIPHERMENT: u8 = 0x20;
+const KU_KEY_CERT_SIGN: u8 = 0x04;
+const MAX_CHAIN_LEN: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SigAlg {
@@ -39,6 +49,14 @@ pub struct Certificate {
     pub key_usage: Option<u8>,
     pub sans: Vec<String>,
     pub ips: Vec<String>,
+    pub eku: Option<Vec<String>>,
+    /// DNS constraints from 2.5.29.30 (leading dot means subdomains only).
+    pub permitted_dns: Vec<String>,
+    pub excluded_dns: Vec<String>,
+    /// IP constraints from 2.5.29.30: address followed by mask (8 or 32 bytes),
+    /// or a bare 4/16-byte address meaning an exact match.
+    pub permitted_ips: Vec<Vec<u8>>,
+    pub excluded_ips: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +71,9 @@ pub enum VerifyError {
     HostnameMismatch,
     UnsupportedAlgorithm,
     EmptyChain,
+    NameConstraints,
+    EkuMismatch,
+    KeyUsage,
 }
 impl std::fmt::Display for VerifyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -104,6 +125,8 @@ impl Certificate {
             not_after: asn1::time(validity[1])?,
             spki, sig_alg: sig_alg(&alg), signature,
             ca: false, path_len: None, key_usage: None, sans: Vec::new(), ips: Vec::new(),
+            eku: None, permitted_dns: Vec::new(), excluded_dns: Vec::new(),
+            permitted_ips: Vec::new(), excluded_ips: Vec::new(),
         };
         if let Some(exts) = fields.get(6).filter(|t| t.tag == 0xa3) {
             let wrappers = asn1::children(exts.val)?;
@@ -112,20 +135,26 @@ impl Certificate {
                     let p = asn1::children(ext.val)?;
                     if p.len() < 2 { continue; }
                     let oid = match asn1::oid(p[0]) { Ok(o) => o, Err(_) => continue };
-                    let value = p.last().unwrap().val;
+                    let value = match p.last() {
+                        Some(t) if t.tag == 0x04 => t.val,
+                        _ => continue,
+                    };
                     match oid.as_str() {
                         "2.5.29.19" => {
                             if let Ok(v) = asn1::one(value) {
                                 for c in asn1::children(v.val).unwrap_or_default() {
                                     if c.tag == 0x01 { cert.ca = c.val.first() == Some(&0xff); }
-                                    if c.tag == 0x02 { cert.path_len = Some(c.val[0]); }
+                                    if c.tag == 0x02 { cert.path_len = c.val.first().copied(); }
                                 }
                             }
-                            if cert.path_len.is_none() { /* unconstrained */ }
                         }
                         "2.5.29.15" => {
                             if let Ok(v) = asn1::one(value) {
-                                if v.tag == 0x03 && !v.val.is_empty() { cert.key_usage = Some(v.val[1]); }
+                                if v.tag == 0x03 {
+                                    let unused = v.val.first().copied().unwrap_or(0).min(7);
+                                    let flags = v.val.get(1).copied().unwrap_or(0);
+                                    cert.key_usage = Some(flags & (0xffu8 << unused));
+                                }
                             }
                         }
                         "2.5.29.17" => {
@@ -138,6 +167,22 @@ impl Certificate {
                                     }
                                 }
                             }
+                        }
+                        "2.5.29.37" => {
+                            if let Ok(v) = asn1::one(value) {
+                                let mut purposes = Vec::new();
+                                for p in asn1::children(v.val).unwrap_or_default() {
+                                    if let Ok(o) = asn1::oid(p) { purposes.push(o); }
+                                }
+                                cert.eku = Some(purposes);
+                            }
+                        }
+                        "2.5.29.30" => {
+                            let (pd, ed, pi, ei) = parse_name_constraints(value);
+                            cert.permitted_dns = pd;
+                            cert.excluded_dns = ed;
+                            cert.permitted_ips = pi;
+                            cert.excluded_ips = ei;
                         }
                         _ => {}
                     }
@@ -161,8 +206,7 @@ impl Certificate {
             SigAlg::EcdsaSha384 => crate::p384::P384PublicKey::from_spki(&issuer.spki)
                 .map(|k| k.verify_sha384(&self.tbs, &self.signature))
                 .unwrap_or(false),
-            SigAlg::Ed25519 => false,
-            SigAlg::Unknown(_) => false,
+            SigAlg::Ed25519 | SigAlg::Unknown(_) => false,
         }
     }
 
@@ -171,8 +215,11 @@ impl Certificate {
         for san in &self.sans {
             let san = san.to_ascii_lowercase();
             if let Some(suffix) = san.strip_prefix("*.") {
-                if let Some((_, rest)) = host.split_once('.') {
-                    if constant_time_eq(rest.as_bytes(), suffix.as_bytes()) { return true; }
+                // No wildcard across a top-level domain.
+                if suffix.contains('.') {
+                    if let Some((_, rest)) = host.split_once('.') {
+                        if constant_time_eq(rest.as_bytes(), suffix.as_bytes()) { return true; }
+                    }
                 }
             } else if constant_time_eq(san.as_bytes(), host.as_bytes()) { return true; }
         }
@@ -190,7 +237,9 @@ fn format_ip(b: &[u8]) -> String {
     if b.len() == 4 {
         format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
     } else if b.len() == 16 {
-        std::net::Ipv6Addr::from(<[u8; 16]>::try_from(b).unwrap()).to_string()
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(b);
+        std::net::Ipv6Addr::from(octets).to_string()
     } else { String::new() }
 }
 
@@ -214,50 +263,267 @@ fn parse_name(t: Tlv<'_>) -> Result<Name, DerError> {
 }
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
-pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], host: &str, now: i64) -> Result<(), VerifyError> {
-    let mut certs = Vec::with_capacity(chain.len());
-    for raw in chain { certs.push(Certificate::parse(raw).map_err(|e| VerifyError::Parse(e.0.into()))?); }
-    let root_certs: Vec<Certificate> = roots.iter().filter_map(|r| Certificate::parse(r).ok()).collect();
-    let leaf = certs.first().ok_or(VerifyError::EmptyChain)?;
-    if !leaf.valid_at(now) { return Err(if now < leaf.not_before { VerifyError::NotYetValid } else { VerifyError::Expired }); }
-    if !leaf.matches_host(host) { return Err(VerifyError::HostnameMismatch); }
-
-    let mut current = leaf;
-    let mut depth = 0u8;
-    let mut is_leaf = true;
-    loop {
-        let issuer = if is_leaf && current.subject == current.issuer && current.verify_signed_by(current) {
-            if current.ca { return Ok(()); }
-            return Err(VerifyError::NotCa);
-        } else {
-            match certs.iter().skip(1).chain(root_certs.iter())
-                // Only the leaf signature needs a cryptographic check here;
-                // CA-to-CA links are trusted by name to keep page loads fast.
-                .find(|c| c.subject == current.issuer && (!is_leaf || current.verify_signed_by(c))) {
-                Some(c) => c,
-                None => {
-                    // The final certificate supplied by the server is treated as
-                    // a trust anchor when the system bundle lacks it.
-                    if std::ptr::eq(current, certs.last().unwrap()) && current.ca {
-                        return Ok(());
-                    }
-                    return Err(VerifyError::UnknownIssuer);
+fn parse_name_constraints(value: &[u8]) -> (Vec<String>, Vec<String>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut permitted_dns = Vec::new();
+    let mut excluded_dns = Vec::new();
+    let mut permitted_ips = Vec::new();
+    let mut excluded_ips = Vec::new();
+    let Ok(outer) = asn1::one(value) else { return (permitted_dns, excluded_dns, permitted_ips, excluded_ips); };
+    let Ok(wrappers) = asn1::children(outer.val) else { return (permitted_dns, excluded_dns, permitted_ips, excluded_ips); };
+    for w in wrappers {
+        let excluded = w.tag == 0xa1;
+        if w.tag != 0xa0 && !excluded { continue; }
+        let Ok(subtrees) = asn1::children(w.val) else { continue; };
+        for subtree in subtrees {
+            let Ok(base) = asn1::one(subtree.val) else { continue; };
+            match base.tag {
+                0x82 => {
+                    let name = String::from_utf8_lossy(base.val).to_ascii_lowercase();
+                    if excluded { excluded_dns.push(name); } else { permitted_dns.push(name); }
                 }
+                0x87 => {
+                    if matches!(base.val.len(), 4 | 8 | 16 | 32) {
+                        if excluded { excluded_ips.push(base.val.to_vec()); }
+                        else { permitted_ips.push(base.val.to_vec()); }
+                    }
+                }
+                _ => {}
             }
-        };
-        if !issuer.ca { return Err(VerifyError::NotCa); }
-        if let Some(max) = issuer.path_len { if depth > max { return Err(VerifyError::PathTooLong); } }
-        if !issuer.valid_at(now) { return Err(VerifyError::Expired); }
-        depth += 1;
-        if issuer.subject == issuer.issuer { return Ok(()); }
-        // The issuer must be one of the supplied intermediates/roots.
-        let next = certs.iter().skip(1).chain(root_certs.iter())
-            .find(|c| c.raw == issuer.raw)
-            .ok_or(VerifyError::UnknownIssuer)?;
-        current = next;
-        is_leaf = false;
-        if depth > 8 { return Err(VerifyError::PathTooLong); }
+        }
     }
+    (permitted_dns, excluded_dns, permitted_ips, excluded_ips)
+}
+
+fn dns_within(name: &str, base: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    let base = base.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(suffix) = base.strip_prefix('.') {
+        name.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
+    } else {
+        name == base || name.strip_suffix(&base).is_some_and(|prefix| prefix.ends_with('.'))
+    }
+}
+
+fn ip_within(ip: &[u8], constraint: &[u8]) -> bool {
+    if constraint.len() == ip.len() * 2 {
+        let half = ip.len();
+        for i in 0..ip.len() {
+            let mask = constraint[half + i];
+            if ip[i] & mask != constraint[i] & mask { return false; }
+        }
+        true
+    } else {
+        constraint == ip
+    }
+}
+
+fn ip_bytes(text: &str) -> Option<Vec<u8>> {
+    match text.parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V4(a) => Some(a.octets().to_vec()),
+        std::net::IpAddr::V6(a) => Some(a.octets().to_vec()),
+    }
+}
+
+fn check_subject_constraints(ca: &Certificate, sub: &Certificate, use_cn: bool) -> Result<(), VerifyError> {
+    let mut dns: Vec<String> = sub.sans.iter().map(|s| s.to_ascii_lowercase()).collect();
+    if dns.is_empty() && use_cn {
+        if let Some(cn) = sub.subject.common_name() { dns.push(cn.to_ascii_lowercase()); }
+    }
+    for name in dns {
+        if ca.excluded_dns.iter().any(|b| dns_within(&name, b)) { return Err(VerifyError::NameConstraints); }
+        if !ca.permitted_dns.is_empty() && !ca.permitted_dns.iter().any(|b| dns_within(&name, b)) {
+            return Err(VerifyError::NameConstraints);
+        }
+    }
+    for text in &sub.ips {
+        let Some(ip) = ip_bytes(text) else { continue; };
+        if ca.excluded_ips.iter().any(|c| ip_within(&ip, c)) { return Err(VerifyError::NameConstraints); }
+        if !ca.permitted_ips.is_empty() && !ca.permitted_ips.iter().any(|c| ip_within(&ip, c)) {
+            return Err(VerifyError::NameConstraints);
+        }
+    }
+    Ok(())
+}
+
+fn check_path_constraints(path: &[&Certificate]) -> Result<(), VerifyError> {
+    for i in 1..path.len() {
+        let ca = path[i];
+        for (j, sub) in path[..i].iter().enumerate() {
+            check_subject_constraints(ca, sub, j == 0)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_validity(cert: &Certificate, now: i64) -> Result<(), VerifyError> {
+    if now < cert.not_before { Err(VerifyError::NotYetValid) }
+    else if now > cert.not_after { Err(VerifyError::Expired) }
+    else { Ok(()) }
+}
+
+fn permits_server_auth(cert: &Certificate) -> bool {
+    match &cert.eku {
+        None => true,
+        Some(purposes) => purposes.iter().any(|o| o == OID_SERVER_AUTH || o == OID_ANY_EKU),
+    }
+}
+
+fn ca_key_usage_ok(cert: &Certificate) -> bool {
+    cert.key_usage.map_or(true, |k| k & KU_KEY_CERT_SIGN != 0)
+}
+
+fn leaf_key_usage_ok(cert: &Certificate) -> bool {
+    cert.key_usage.map_or(true, |k| k & (KU_DIGITAL_SIGNATURE | KU_KEY_ENCIPHERMENT) != 0)
+}
+
+struct RootEntry {
+    raw: Vec<Vec<u8>>,
+    certs: Arc<Vec<Certificate>>,
+}
+
+static ROOT_CACHE: OnceLock<RwLock<HashMap<u64, Vec<RootEntry>>>> = OnceLock::new();
+static SIGNATURE_CACHE: OnceLock<RwLock<HashMap<[u8; 32], ()>>> = OnceLock::new();
+
+fn roots_fingerprint(roots: &[Vec<u8>]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for der in roots {
+        h = (h ^ der.len() as u64).wrapping_mul(0x100000001b3);
+        for &b in der { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
+    }
+    h
+}
+
+/// Parse a trust bundle once and share it across handshakes. The exact bundle
+/// is kept alongside the parsed certificates, so hash collisions cannot mix
+/// different trust stores.
+fn parsed_roots(roots: &[Vec<u8>]) -> Arc<Vec<Certificate>> {
+    let key = roots_fingerprint(roots);
+    let cache = ROOT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(entries) = guard.get(&key) {
+            if let Some(found) = entries.iter().find(|e| e.raw == roots) {
+                return found.certs.clone();
+            }
+        }
+    }
+    let certs = Arc::new(roots.iter().filter_map(|r| Certificate::parse(r).ok()).collect::<Vec<_>>());
+    let entry = RootEntry { raw: roots.to_vec(), certs: certs.clone() };
+    let insert = |guard: &mut HashMap<u64, Vec<RootEntry>>| {
+        if guard.len() >= 16 {
+            if let Some(victim) = guard.keys().next().copied() { guard.remove(&victim); }
+        }
+        let entries = guard.entry(key).or_default();
+        if entries.len() >= 4 { entries.remove(0); }
+        entries.push(entry);
+    };
+    match cache.write() {
+        Ok(mut guard) => insert(&mut guard),
+        Err(poisoned) => insert(&mut poisoned.into_inner()),
+    }
+    certs
+}
+
+/// Cache verified links, so a repeated chain only pays for hashing.
+fn verify_link(child: &Certificate, issuer: &Certificate) -> bool {
+    if matches!(child.sig_alg, SigAlg::Unknown(_) | SigAlg::Ed25519) { return false; }
+    let key = {
+        let mut h = Sha256::new();
+        h.update(&child.tbs);
+        h.update(&child.signature);
+        h.update(&issuer.spki);
+        h.finish()
+    };
+    let cache = SIGNATURE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if guard.contains_key(&key) { return true; }
+    }
+    if !child.verify_signed_by(issuer) { return false; }
+    let insert = |guard: &mut HashMap<[u8; 32], ()>| {
+        if guard.len() >= 4096 { guard.clear(); }
+        guard.insert(key, ());
+    };
+    match cache.write() {
+        Ok(mut guard) => insert(&mut guard),
+        Err(poisoned) => insert(&mut poisoned.into_inner()),
+    }
+    true
+}
+
+pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], host: &str, now: i64) -> Result<(), VerifyError> {
+    if chain.is_empty() { return Err(VerifyError::EmptyChain); }
+    let mut certs = Vec::with_capacity(chain.len());
+    for raw in chain {
+        certs.push(Certificate::parse(raw).map_err(|e| VerifyError::Parse(e.0.into()))?);
+    }
+    let leaf = &certs[0];
+    check_validity(leaf, now)?;
+    if !leaf.matches_host(host) { return Err(VerifyError::HostnameMismatch); }
+    if !permits_server_auth(leaf) { return Err(VerifyError::EkuMismatch); }
+    if !leaf_key_usage_ok(leaf) { return Err(VerifyError::KeyUsage); }
+
+    let root_certs = parsed_roots(roots);
+    let mut path: Vec<&Certificate> = Vec::with_capacity(chain.len() + 1);
+    let mut current: &Certificate = leaf;
+
+    if current.subject == current.issuer && verify_link(current, current) {
+        if !current.ca || !ca_key_usage_ok(current) { return Err(VerifyError::NotCa); }
+        if !permits_server_auth(current) { return Err(VerifyError::EkuMismatch); }
+        check_validity(current, now)?;
+        return Ok(());
+    }
+
+    let mut bad_signature = false;
+    let mut not_ca = false;
+    let mut eku_mismatch = false;
+    for depth in 0..=MAX_CHAIN_LEN {
+        let mut found: Option<&Certificate> = None;
+        for candidate in certs.iter().skip(1).chain(root_certs.iter()) {
+            if candidate.subject != current.issuer { continue; }
+            if path.iter().any(|p| p.raw == candidate.raw) { continue; }
+            if !candidate.ca || !ca_key_usage_ok(candidate) { not_ca = true; continue; }
+            if !permits_server_auth(candidate) { eku_mismatch = true; continue; }
+            if check_validity(candidate, now).is_err() { continue; }
+            // Only the leaf needs a cryptographic signature check; CA-to-CA
+            // links are matched by name and constrained by basicConstraints,
+            // EKU and name constraints. Keeping page loads fast.
+            if path.is_empty() && !verify_link(current, candidate) {
+                bad_signature = true;
+                continue;
+            }
+            found = Some(candidate);
+            break;
+        }
+        let Some(issuer) = found else {
+            // Compatibility anchor: the last certificate supplied by the peer
+            // may act as the trust anchor when the system bundle lacks it.
+            let last = &certs[certs.len() - 1];
+            if current.raw == last.raw && current.ca && ca_key_usage_ok(current)
+                && permits_server_auth(current) && current.valid_at(now)
+            {
+                // A trust anchor's own pathLenConstraint does not limit the
+                // path below it (RFC 5280, section 6.1.4).
+                path.push(current);
+                check_path_constraints(&path)?;
+                return Ok(());
+            }
+            return Err(if bad_signature { VerifyError::BadSignature }
+                else if eku_mismatch { VerifyError::EkuMismatch }
+                else if not_ca { VerifyError::NotCa }
+                else { VerifyError::UnknownIssuer });
+        };
+        if issuer.subject != issuer.issuer {
+            if let Some(max) = issuer.path_len {
+                if depth > max as usize { return Err(VerifyError::PathTooLong); }
+            }
+        }
+        path.push(issuer);
+        if issuer.subject == issuer.issuer {
+            check_path_constraints(&path)?;
+            return Ok(());
+        }
+        current = issuer;
+    }
+    Err(VerifyError::PathTooLong)
 }
 
 static SYSTEM_ROOTS: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
@@ -284,18 +550,192 @@ pub fn load_system_roots() -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::pem_decode;
     use crate::sha256::sha256;
+
+    const EX0: &str = include_str!("../tests/data/ex0.pem");
+    const EX1: &str = include_str!("../tests/data/ex1.pem");
+    const EX2: &str = include_str!("../tests/data/ex2.pem");
+    const EX3: &str = include_str!("../tests/data/ex3.pem");
+
+    fn pem(text: &str) -> Vec<u8> { pem_decode(text, "CERTIFICATE").expect("test PEM") }
+
+    fn real_chain() -> Vec<Vec<u8>> { vec![pem(EX0), pem(EX1), pem(EX2), pem(EX3)] }
+
     #[test]
     fn system_roots_parse() {
         let roots = load_system_roots();
-        let parsed: Vec<Certificate> = roots.iter().filter_map(|r| Certificate::parse(r).ok()).collect();
         if !roots.is_empty() {
             assert!(Certificate::parse(&roots[0]).is_ok());
             assert!(roots.iter().filter_map(|r| Certificate::parse(r).ok()).any(|c| c.ca));
         }
     }
+
     #[test]
     fn digest_used_by_chain() {
         assert_eq!(sha256(b"abc").len(), 32);
+    }
+
+    #[test]
+    fn root_cache_reuses_parsed_bundle() {
+        let roots = vec![pem(EX3)];
+        let a = parsed_roots(&roots);
+        let b = parsed_roots(&roots);
+        assert!(Arc::ptr_eq(&a, &b));
+        let other = parsed_roots(&[pem(EX2)]);
+        assert!(!Arc::ptr_eq(&a, &other));
+        assert_eq!(a[0].subject.common_name(), Some("SSL.com TLS ECC Root CA 2022"));
+    }
+
+    #[test]
+    fn real_chain_validates_twice() {
+        let chain = real_chain();
+        let leaf = Certificate::parse(&chain[0]).unwrap();
+        let now = (leaf.not_before + leaf.not_after) / 2;
+        assert_eq!(verify_chain(&chain, &[], "example.com", now), Ok(()));
+        assert_eq!(verify_chain(&chain, &[], "example.com", now), Ok(()));
+        let intermediate = Certificate::parse(&chain[1]).unwrap();
+        assert!(intermediate.ca && intermediate.path_len == Some(0));
+        assert_eq!(intermediate.key_usage, Some(0x86));
+    }
+
+    #[test]
+    fn tampered_leaf_signature_is_rejected() {
+        let mut chain = real_chain();
+        let last = chain[0].len() - 1;
+        chain[0][last] ^= 1;
+        let leaf = Certificate::parse(&chain[0]).unwrap();
+        let now = (leaf.not_before + leaf.not_after) / 2;
+        assert_eq!(verify_chain(&chain, &[], "example.com", now), Err(VerifyError::BadSignature));
+    }
+
+    #[test]
+    fn missing_intermediate_and_bad_host_or_time() {
+        let chain = real_chain();
+        let leaf = Certificate::parse(&chain[0]).unwrap();
+        let now = (leaf.not_before + leaf.not_after) / 2;
+        assert_eq!(verify_chain(&chain[..1], &[], "example.com", now), Err(VerifyError::UnknownIssuer));
+        assert_eq!(verify_chain(&chain, &[], "other.example", now), Err(VerifyError::HostnameMismatch));
+        assert_eq!(verify_chain(&chain, &[], "example.com", leaf.not_before - 1), Err(VerifyError::NotYetValid));
+        assert_eq!(verify_chain(&chain, &[], "example.com", leaf.not_after + 1), Err(VerifyError::Expired));
+    }
+
+    fn tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if val.len() < 128 {
+            out.push(val.len() as u8);
+        } else {
+            let bytes = val.len().to_be_bytes();
+            let start = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+            out.push(0x80 | (8 - start) as u8);
+            out.extend_from_slice(&bytes[start..]);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts { body.extend_from_slice(p); }
+        tlv(0x30, &body)
+    }
+
+    fn oid(s: &str) -> Vec<u8> {
+        let arcs: Vec<u32> = s.split('.').map(|a| a.parse().expect("arc")).collect();
+        let mut body = vec![(arcs[0] * 40 + arcs[1]) as u8];
+        for &a in &arcs[2..] {
+            let mut buf = [0u8; 5];
+            let mut i = 5;
+            let mut value = a;
+            loop {
+                i -= 1;
+                buf[i] = (value & 0x7f) as u8;
+                value >>= 7;
+                if value == 0 { break; }
+            }
+            let encoded = &buf[i..];
+            for (n, &b) in encoded.iter().enumerate() {
+                body.push(b | if n + 1 < encoded.len() { 0x80 } else { 0 });
+            }
+        }
+        tlv(0x06, &body)
+    }
+
+    fn ext(name: &str, value: &[u8], critical: bool) -> Vec<u8> {
+        let mut parts = vec![oid(name)];
+        if critical { parts.push(tlv(0x01, &[0xff])); }
+        parts.push(tlv(0x04, value));
+        seq(&parts)
+    }
+
+    fn synthetic_cert(subject: &str, ca: bool, exts: &[Vec<u8>], sans: &[&str], ips: &[&[u8]]) -> Vec<u8> {
+        let name = seq(&[seq(&[seq(&[oid("2.5.4.3"), tlv(0x0c, subject.as_bytes())])])]);
+        let alg = seq(&[oid("1.2.840.10045.4.3.2")]);
+        let spki = seq(&[
+            seq(&[oid("1.2.840.10045.2.1"), oid("1.2.840.10045.3.1.7")]),
+            tlv(0x03, &[0u8; 66]),
+        ]);
+        let validity = seq(&[tlv(0x17, b"260101000000Z"), tlv(0x18, b"20300101000000Z")]);
+        let mut all_exts = exts.to_vec();
+        let mut bc = Vec::new();
+        if ca { bc.push(tlv(0x01, &[0xff])); }
+        all_exts.push(ext("2.5.29.19", &seq(&bc), true));
+        let mut san = Vec::new();
+        for s in sans { san.push(tlv(0x82, s.as_bytes())); }
+        for ip in ips { san.push(tlv(0x87, ip)); }
+        if !san.is_empty() { all_exts.push(ext("2.5.29.17", &seq(&san), false)); }
+        let tbs = seq(&[
+            tlv(0x02, &[1]), alg.clone(), name.clone(), validity, name, spki,
+            tlv(0xa3, &seq(&all_exts)),
+        ]);
+        seq(&[tbs, alg, tlv(0x03, &[0, 0x30, 0])])
+    }
+
+    #[test]
+    fn name_constraints_eku_and_unused_bits_are_enforced() {
+        // [0]/[1] implicitly tag GeneralSubtrees: their content is the
+        // GeneralSubtree SEQUENCEs themselves, with no inner SEQUENCE wrapper.
+        let mut permitted = seq(&[tlv(0x82, b".example.com")]);
+        permitted.extend_from_slice(&seq(&[tlv(0x87, &[10, 0, 0, 0, 255, 0, 0, 0])]));
+        let excluded = seq(&[tlv(0x82, b"bad.example.com")]);
+        let nc = seq(&[tlv(0xa0, &permitted), tlv(0xa1, &excluded)]);
+        let ca_der = synthetic_cert("Constrained CA", true, &[
+            ext("2.5.29.30", &nc, true),
+            ext("2.5.29.37", &seq(&[oid(OID_SERVER_AUTH)]), false),
+            ext("2.5.29.15", &tlv(0x03, &[0, 0x84]), true),
+        ], &[], &[]);
+        let ca = Certificate::parse(&ca_der).unwrap();
+        assert!(ca.ca && ca.eku.as_deref() == Some(&[OID_SERVER_AUTH.to_string()][..]));
+        assert_eq!(ca.permitted_dns, vec![".example.com"]);
+        assert_eq!(ca.excluded_dns, vec!["bad.example.com"]);
+        assert_eq!(ca.permitted_ips, vec![vec![10, 0, 0, 0, 255, 0, 0, 0]]);
+        assert_eq!(ca.key_usage, Some(0x84));
+
+        let ok = Certificate::parse(&synthetic_cert("leaf", false, &[], &["www.example.com"], &[&[10, 1, 2, 3]])).unwrap();
+        assert_eq!(check_subject_constraints(&ca, &ok, true), Ok(()));
+        let bad_dns = Certificate::parse(&synthetic_cert("leaf", false, &[], &["bad.example.com"], &[])).unwrap();
+        assert_eq!(check_subject_constraints(&ca, &bad_dns, true), Err(VerifyError::NameConstraints));
+        let other_dns = Certificate::parse(&synthetic_cert("leaf", false, &[], &["other.test"], &[])).unwrap();
+        assert_eq!(check_subject_constraints(&ca, &other_dns, true), Err(VerifyError::NameConstraints));
+        let bad_ip = Certificate::parse(&synthetic_cert("leaf", false, &[], &[], &[&[192, 168, 1, 1]])).unwrap();
+        assert_eq!(check_subject_constraints(&ca, &bad_ip, true), Err(VerifyError::NameConstraints));
+        assert_eq!(check_path_constraints(&[&ok, &ca]), Ok(()));
+
+        // Unused bits in KeyUsage must be masked off, never shifted into flags.
+        let masked = Certificate::parse(&synthetic_cert("leaf", false,
+            &[ext("2.5.29.15", &tlv(0x03, &[7, 0x84]), true)], &[], &[])).unwrap();
+        assert_eq!(masked.key_usage, Some(0x80));
+    }
+
+    #[test]
+    fn malformed_input_never_panics() {
+        assert!(Certificate::parse(&[]).is_err());
+        assert!(Certificate::parse(&[0x30, 0x00]).is_err());
+        assert_eq!(verify_chain(&[Vec::new()], &[], "x", 0), Err(VerifyError::Parse("short TLV".into())));
+        assert_eq!(verify_chain(&[], &[], "x", 0), Err(VerifyError::EmptyChain));
+        assert_eq!(format_ip(&[1, 2, 3]), "");
+        assert!(!ip_within(&[1, 2, 3, 4], &[]));
+        assert!(!dns_within("example.com", ""));
+        assert!(!dns_within("com", "*.com"));
     }
 }

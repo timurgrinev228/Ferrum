@@ -564,6 +564,20 @@ fn named_entity(name: &str) -> Option<&'static str> {
         "theta" => "θ", "iota" => "ι", "kappa" => "κ", "lambda" => "λ", "mu" => "μ",
         "nu" => "ν", "xi" => "ξ", "pi" => "π", "rho" => "ρ", "sigma" => "σ", "tau" => "τ",
         "upsilon" => "υ", "phi" => "φ", "chi" => "χ", "psi" => "ψ", "omega" => "ω",
+        "AElig" => "Æ", "Aacute" => "Á", "Acirc" => "Â", "Agrave" => "À", "Aring" => "Å",
+        "Atilde" => "Ã", "Auml" => "Ä", "Ccedil" => "Ç", "ETH" => "Ð", "Eacute" => "É",
+        "Ecirc" => "Ê", "Egrave" => "È", "Euml" => "Ë", "Iacute" => "Í", "Icirc" => "Î",
+        "Igrave" => "Ì", "Iuml" => "Ï", "Ntilde" => "Ñ", "Oacute" => "Ó", "Ocirc" => "Ô",
+        "Ograve" => "Ò", "Oslash" => "Ø", "Otilde" => "Õ", "Ouml" => "Ö", "THORN" => "Þ",
+        "Uacute" => "Ú", "Ucirc" => "Û", "Ugrave" => "Ù", "Uuml" => "Ü", "Yacute" => "Ý",
+        "aacute" => "á", "acirc" => "â", "aelig" => "æ", "agrave" => "à", "aring" => "å",
+        "atilde" => "ã", "auml" => "ä", "ccedil" => "ç", "eacute" => "é", "ecirc" => "ê",
+        "egrave" => "è", "eth" => "ð", "euml" => "ë", "iacute" => "í", "icirc" => "î",
+        "igrave" => "ì", "iuml" => "ï", "ntilde" => "ñ", "oacute" => "ó", "ocirc" => "ô",
+        "ograve" => "ò", "oslash" => "ø", "otilde" => "õ", "ouml" => "ö", "szlig" => "ß",
+        "thorn" => "þ", "uacute" => "ú", "ucirc" => "û", "ugrave" => "ù", "uuml" => "ü",
+        "yacute" => "ý", "yuml" => "ÿ", "OElig" => "Œ", "oelig" => "œ", "Scaron" => "Š",
+        "scaron" => "š", "Yuml" => "Ÿ", "fnof" => "ƒ", "circ" => "ˆ", "tilde" => "˜",
         "Alpha" => "Α", "Beta" => "Β", "Gamma" => "Γ", "Delta" => "Δ", "Pi" => "Π",
         "Sigma" => "Σ", "Omega" => "Ω", "forall" => "∀", "part" => "∂", "exist" => "∃",
         "empty" => "∅", "nabla" => "∇", "isin" => "∈", "notin" => "∉", "ni" => "∋",
@@ -627,6 +641,9 @@ pub fn parse(input: &str) -> Dom {
                     while stack.len() > 1 && dom.tag(*stack.last().unwrap()) == Some(tag.as_str()) {
                         stack.pop();
                     }
+                }
+                if tag == "option" || tag == "optgroup" {
+                    while stack.len() > 1 && matches!(dom.tag(*stack.last().unwrap()), Some("option" | "optgroup")) { stack.pop(); }
                 }
                 let parent = *stack.last().unwrap();
                 let id = dom.add(NodeKind::Element { tag: tag.clone(), attrs }, parent);

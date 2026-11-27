@@ -107,6 +107,7 @@ pub struct Interp {
     next_watcher_id: u64,
     resize_watchers: Vec<ResizeWatcher>,
     yield_stack: Vec<Vec<Value>>,
+    microtasks: Vec<Value>,
     pub pending_navigation: Option<String>,
     pub logs: Vec<String>,
     pub location: String,
@@ -124,7 +125,7 @@ impl Interp {
         let title = dom.title();
         let global = Env::new(None);
         let mut it = Self {
-            dom, sheets, global: global.clone(), listeners: Vec::new(), capture_listeners: Vec::new(), frames: Vec::new(), next_frame_id: 1, canvas_commands: Vec::new(), watchers: Vec::new(), mutation_records: Vec::new(), next_watcher_id: 1, resize_watchers: Vec::new(), yield_stack: Vec::new(), pending_navigation: None,
+            dom, sheets, global: global.clone(), listeners: Vec::new(), capture_listeners: Vec::new(), frames: Vec::new(), next_frame_id: 1, canvas_commands: Vec::new(), watchers: Vec::new(), mutation_records: Vec::new(), next_watcher_id: 1, resize_watchers: Vec::new(), yield_stack: Vec::new(), microtasks: Vec::new(), pending_navigation: None,
             logs: Vec::new(), title, location, cookies: String::new(), storage: HashMap::new(), session: HashMap::new(), seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), depth: 0,
         };
         it.install_globals();
@@ -203,6 +204,150 @@ impl Interp {
                 Ok(json_parse(&a.first().map(to_string).unwrap_or_default()).unwrap_or(Value::Null))
             })));
             g.define("JSON", Value::Object(json));
+            g.define("queueMicrotask", Value::Native(Rc::new(|it, a, _| {
+                if let Some(f @ (Value::Func(_) | Value::Native(_))) = a.first() { it.microtasks.push(f.clone()); }
+                Ok(Value::Undefined)
+            })));
+            let performance = JsObject::new(ObjKind::Plain);
+            performance.borrow_mut().props.insert("now".into(), Value::Native(Rc::new(|_, _, _| {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+                Ok(Value::Num(now))
+            })));
+            g.define("performance", Value::Object(performance));
+            g.define("TextEncoder", Value::Native(Rc::new(|_, _, _| {
+                let o = JsObject::new(ObjKind::Plain);
+                o.borrow_mut().props.insert("encoding".into(), Value::Str("utf-8".into()));
+                o.borrow_mut().props.insert("encode".into(), Value::Native(Rc::new(|_, a, _| {
+                    let text = a.first().map(to_string).unwrap_or_default();
+                    Ok(typed_array("Uint8Array", string_to_bytes(&text)))
+                })));
+                Ok(Value::Object(o))
+            })));
+            g.define("TextDecoder", Value::Native(Rc::new(|_, _, _| {
+                let o = JsObject::new(ObjKind::Plain);
+                o.borrow_mut().props.insert("decode".into(), Value::Native(Rc::new(|_, a, _| {
+                    let bytes = a.first().map(object_bytes).unwrap_or_default();
+                    Ok(Value::Str(String::from_utf8_lossy(&bytes).into_owned()))
+                })));
+                Ok(Value::Object(o))
+            })));
+            g.define("URLSearchParams", Value::Native(Rc::new(|_, a, _| {
+                let source = a.first().map(to_string).unwrap_or_default();
+                Ok(search_params_object(query_pairs(&source)))
+            })));
+            g.define("URL", Value::Native(Rc::new(|_, a, _| {
+                let raw = a.first().map(to_string).unwrap_or_default();
+                let parsed = ferrum_url::Url::parse(&raw).ok();
+                let o = JsObject::new(ObjKind::Plain);
+                {
+                    let mut b = o.borrow_mut();
+                    b.props.insert("href".into(), Value::Str(raw.clone()));
+                    b.props.insert("protocol".into(), Value::Str(parsed.as_ref().map(|u| format!("{}:", u.scheme)).unwrap_or_default()));
+                    b.props.insert("host".into(), Value::Str(parsed.as_ref().map(|u| u.host_str()).unwrap_or_default().into()));
+                    b.props.insert("pathname".into(), Value::Str(parsed.as_ref().map(|u| u.path.clone()).unwrap_or_default()));
+                    b.props.insert("search".into(), Value::Str(parsed.as_ref().and_then(|u| u.query.clone()).map(|q| format!("?{q}")).unwrap_or_default()));
+                }
+                let params = match &parsed { Some(u) => u.query.clone().unwrap_or_default(), None => String::new() };
+                o.borrow_mut().props.insert("searchParams".into(), search_params_object(query_pairs(&params)));
+                Ok(Value::Object(o))
+            })));
+            g.define("Blob", Value::Native(Rc::new(|_, a, _| {
+                let parts = a.first().cloned().unwrap_or(Value::Undefined);
+                let text = match &parts {
+                    Value::Object(o) if o.borrow().kind == ObjKind::Document => String::new(),
+                    Value::Object(o) => {
+                        let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                        (0..n).map(|i| to_string(&o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined))).collect::<Vec<_>>().join("")
+                    }
+                    other => to_string(other),
+                };
+                let mime = a.get(1).and_then(|v| match v { Value::Object(o) => o.borrow().props.get("type").cloned(), _ => None }).map(|v| to_string(&v)).unwrap_or_default();
+                let o = JsObject::new(ObjKind::Plain);
+                o.borrow_mut().props.insert("__text".into(), Value::Str(text.clone()));
+                o.borrow_mut().props.insert("size".into(), Value::Num(text.len() as f64));
+                o.borrow_mut().props.insert("type".into(), Value::Str(mime));
+                o.borrow_mut().props.insert("text".into(), Value::Native(Rc::new(|_, _, this| {
+                    Ok(match &this { Value::Object(o) => o.borrow().props.get("__text").cloned().unwrap_or(Value::Str(String::new())), _ => Value::Str(String::new()) })
+                })));
+                o.borrow_mut().props.insert("arrayBuffer".into(), Value::Native(Rc::new(|_, _, this| {
+                    let text = match &this { Value::Object(o) => match o.borrow().props.get("__text") { Some(Value::Str(s)) => s.clone(), _ => String::new() }, _ => String::new() };
+                    Ok(typed_array("Uint8Array", string_to_bytes(&text)))
+                })));
+                Ok(Value::Object(o))
+            })));
+            g.define("EventTarget", Value::Native(Rc::new(|_, _, _| {
+                let o = JsObject::new(ObjKind::Plain);
+                event_target_methods(&Value::Object(o.clone()));
+                Ok(Value::Object(o))
+            })));
+            g.define("AbortController", Value::Native(Rc::new(|_, _, _| {
+                let signal = JsObject::new(ObjKind::Plain);
+                signal.borrow_mut().props.insert("aborted".into(), Value::Bool(false));
+                event_target_methods(&Value::Object(signal.clone()));
+                let controller = JsObject::new(ObjKind::Plain);
+                controller.borrow_mut().props.insert("signal".into(), Value::Object(signal.clone()));
+                let signal_for_abort = signal.clone();
+                controller.borrow_mut().props.insert("abort".into(), Value::Native(Rc::new(move |it, _, _| {
+                    signal_for_abort.borrow_mut().props.insert("aborted".into(), Value::Bool(true));
+                    let event = JsObject::new(ObjKind::Plain);
+                    event.borrow_mut().props.insert("type".into(), Value::Str("abort".into()));
+                    event.borrow_mut().props.insert("target".into(), Value::Object(signal_for_abort.clone()));
+                    let dispatch = it.get_prop(Value::Object(signal_for_abort.clone()), "dispatchEvent").unwrap_or(Value::Undefined);
+                    let _ = it.call_value(&dispatch, Value::Object(signal_for_abort.clone()), &[Value::Object(event)]);
+                    Ok(Value::Undefined)
+                })));
+                Ok(Value::Object(controller))
+            })));
+            for name in ["ArrayBuffer", "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array"] {
+                let kind = name.to_string();
+                let ctor = JsObject::new(ObjKind::Plain);
+                let kind_for_ctor = kind.clone();
+                ctor.borrow_mut().props.insert("__construct".into(), Value::Native(Rc::new(move |_, a, _| {
+                    let first = a.first().cloned().unwrap_or(Value::Num(0.0));
+                    if kind_for_ctor == "ArrayBuffer" {
+                        let length = to_num(&first) as usize;
+                        let buffer = JsObject::new(ObjKind::Plain);
+                        buffer.borrow_mut().props.insert("__kind".into(), Value::Str("ArrayBuffer".into()));
+                        buffer.borrow_mut().props.insert("__bytes".into(), Value::Str(bytes_to_string(&vec![0u8; length])));
+                        buffer.borrow_mut().props.insert("byteLength".into(), Value::Num(length as f64));
+                        return Ok(Value::Object(buffer));
+                    }
+                    let unit = element_size(&kind_for_ctor);
+                    let bytes = match first {
+                        Value::Num(n) => vec![0u8; (n as usize) * unit],
+                        Value::Object(o) if o.borrow().props.get("__kind").and_then(|v| match v { Value::Str(s) => Some(s.as_str()), _ => None }) == Some("ArrayBuffer") => {
+                            match o.borrow().props.get("__bytes") { Some(Value::Str(s)) => string_to_bytes(s), _ => Vec::new() }
+                        }
+                        Value::Object(ref o) => {
+                            let count = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                            let mut bytes = vec![0u8; count * unit];
+                            for i in 0..count {
+                                let value = o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Num(0.0));
+                                typed_encode(&kind_for_ctor, &mut bytes, i, to_num(&value));
+                            }
+                            bytes
+                        }
+                        _ => Vec::new(),
+                    };
+                    Ok(typed_array(&kind_for_ctor, bytes))
+                })));
+                let kind_for_from = kind.clone();
+                ctor.borrow_mut().props.insert("from".into(), Value::Native(Rc::new(move |it, a, _| {
+                    let source = a.first().cloned().unwrap_or(Value::Undefined);
+                    let values = it.values(&source);
+                    let unit = element_size(&kind_for_from);
+                    let mut bytes = vec![0u8; values.len() * unit];
+                    for (i, value) in values.into_iter().enumerate() { typed_encode(&kind_for_from, &mut bytes, i, to_num(&value)); }
+                    Ok(typed_array(&kind_for_from, bytes))
+                })));
+                g.define(name, Value::Object(ctor));
+            }
+            for name in ["Map", "Set", "WeakMap", "WeakSet"] {
+                let kind = name.to_string();
+                g.define(name, Value::Native(Rc::new(move |_, a, _| {
+                    Ok(make_collection(&kind, a.first().cloned()))
+                })));
+            }
             g.define("Symbol", Value::Native(Rc::new(|_, a, _| {
                 let description = a.first().map(to_string).unwrap_or_default();
                 Ok(Value::Str(if description.is_empty() { "Symbol()".into() } else { format!("Symbol({description})") }))
@@ -259,6 +404,70 @@ impl Interp {
                 Ok(Value::Object(out))
             })));
             g.define("Object", Value::Object(object));
+            let object_global = match g.get("Object") { Some(Value::Object(o)) => o.clone(), _ => JsObject::new(ObjKind::Plain) };
+            object_global.borrow_mut().props.insert("freeze".into(), Value::Native(Rc::new(|_, a, _| {
+                if let Some(Value::Object(o)) = a.first() { o.borrow_mut().props.insert("__frozen".into(), Value::Bool(true)); return Ok(Value::Object(o.clone())); }
+                Ok(a.first().cloned().unwrap_or(Value::Undefined))
+            })));
+            object_global.borrow_mut().props.insert("seal".into(), Value::Native(Rc::new(|_, a, _| {
+                if let Some(Value::Object(o)) = a.first() { o.borrow_mut().props.insert("__sealed".into(), Value::Bool(true)); return Ok(Value::Object(o.clone())); }
+                Ok(a.first().cloned().unwrap_or(Value::Undefined))
+            })));
+            object_global.borrow_mut().props.insert("create".into(), Value::Native(Rc::new(|_, a, _| {
+                let o = JsObject::new(ObjKind::Plain);
+                if let Some(Value::Object(proto)) = a.first() { o.borrow_mut().props.insert("__proto__".into(), Value::Object(proto.clone())); }
+                Ok(Value::Object(o))
+            })));
+            object_global.borrow_mut().props.insert("getPrototypeOf".into(), Value::Native(Rc::new(|_, a, _| {
+                if let Some(Value::Object(o)) = a.first() { return Ok(o.borrow().props.get("__proto__").cloned().unwrap_or(Value::Null)); }
+                Ok(Value::Null)
+            })));
+            object_global.borrow_mut().props.insert("defineProperty".into(), Value::Native(Rc::new(|_, a, _| {
+                if let (Some(Value::Object(o)), Some(Value::Str(key))) = (a.first(), a.get(1)) {
+                    let value = match a.get(2) { Some(Value::Object(d)) => d.borrow().props.get("value").cloned().unwrap_or(Value::Undefined), other => other.cloned().unwrap_or(Value::Undefined) };
+                    o.borrow_mut().props.insert(key.clone(), value);
+                    return Ok(Value::Object(o.clone()));
+                }
+                Ok(Value::Undefined)
+            })));
+            let reflect = JsObject::new(ObjKind::Plain);
+            reflect.borrow_mut().props.insert("get".into(), Value::Native(Rc::new(|it, a, _| {
+                let target = a.first().cloned().unwrap_or(Value::Undefined);
+                let key = a.get(1).map(to_string).unwrap_or_default();
+                Ok(it.get_prop(target, &key).unwrap_or(Value::Undefined))
+            })));
+            reflect.borrow_mut().props.insert("set".into(), Value::Native(Rc::new(|it, a, _| {
+                let target = a.first().cloned().unwrap_or(Value::Undefined);
+                let key = a.get(1).map(to_string).unwrap_or_default();
+                let value = a.get(2).cloned().unwrap_or(Value::Undefined);
+                it.set_prop(target, &key, value);
+                Ok(Value::Bool(true))
+            })));
+            reflect.borrow_mut().props.insert("has".into(), Value::Native(Rc::new(|it, a, _| {
+                let target = a.first().cloned().unwrap_or(Value::Undefined);
+                let key = a.get(1).map(to_string).unwrap_or_default();
+                Ok(Value::Bool(it.get_prop(target, &key).is_some()))
+            })));
+            reflect.borrow_mut().props.insert("ownKeys".into(), Value::Native(Rc::new(|_, a, _| {
+                let mut keys: Vec<String> = match a.first() { Some(Value::Object(o)) => o.borrow().props.keys().filter(|k| !k.starts_with("__")).cloned().collect(), _ => Vec::new() };
+                keys.sort();
+                Ok(Value::Object(array_of(keys.into_iter().map(Value::Str).collect())))
+            })));
+            reflect.borrow_mut().props.insert("deleteProperty".into(), Value::Native(Rc::new(|_, a, _| {
+                if let (Some(Value::Object(o)), Some(Value::Str(key))) = (a.first(), a.get(1)) {
+                    return Ok(Value::Bool(o.borrow_mut().props.remove(key).is_some()));
+                }
+                Ok(Value::Bool(false))
+            })));
+            g.define("Reflect", Value::Object(reflect));
+            g.define("Proxy", Value::Native(Rc::new(|_, a, _| {
+                let target = a.first().cloned().unwrap_or(Value::Undefined);
+                let handler = a.get(1).cloned().unwrap_or(Value::Undefined);
+                let o = JsObject::new(ObjKind::Plain);
+                o.borrow_mut().props.insert("__proxy_target".into(), target);
+                o.borrow_mut().props.insert("__proxy_handler".into(), handler);
+                Ok(Value::Object(o))
+            })));
             for name in ["Event", "CustomEvent"] {
                 let n = name.to_string();
                 g.define(name, Value::Native(Rc::new(move |_, a, _| {
@@ -715,12 +924,18 @@ impl Interp {
     }
 
     pub fn run_timers(&mut self) {
+        self.run_microtasks();
         self.run_frames();
         self.deliver_mutations();
         self.deliver_resizes();
         let timers: Vec<Value> = self.listeners.iter().filter(|(_, t, _)| t == "timer").map(|(_, _, f)| f.clone()).collect();
         self.listeners.retain(|(_, t, _)| t != "timer");
         for f in timers { let _ = self.call_value(&f, Value::Undefined, &[]); }
+    }
+
+    fn run_microtasks(&mut self) {
+        let tasks = std::mem::take(&mut self.microtasks);
+        for f in tasks { let _ = self.call_value(&f, Value::Undefined, &[]); }
     }
 
     pub fn run_frames(&mut self) {
@@ -1064,15 +1279,25 @@ impl Interp {
     fn values(&mut self, obj: &Value) -> Vec<Value> {
         match obj {
             Value::Object(o) => {
-                let (kind, next) = {
+                let (kind, next, symbol_iterator) = {
                     let b = o.borrow();
-                    (b.kind, b.props.get("next").cloned())
+                    (b.kind, b.props.get("next").cloned(), b.props.get("Symbol.iterator").cloned())
                 };
                 if kind == ObjKind::Plain {
-                    if let Some(Value::Native(n)) = next {
+                    let mut target = Value::Object(o.clone());
+                    let mut next_fn = match next { Some(Value::Native(n)) => Some(n), _ => None };
+                    if next_fn.is_none() {
+                        if let Some(Value::Native(sym)) = symbol_iterator {
+                            if let Ok(Value::Object(iterator)) = sym(self, &[], target.clone()) {
+                                target = Value::Object(iterator.clone());
+                                next_fn = match iterator.borrow().props.get("next").cloned() { Some(Value::Native(n)) => Some(n), _ => None };
+                            }
+                        }
+                    }
+                    if let Some(n) = next_fn {
                         let mut out = Vec::new();
                         for _ in 0..10000 {
-                            let entry = match n(self, &[], Value::Object(o.clone())) { Ok(v) => v, Err(_) => break };
+                            let entry = match n(self, &[], target.clone()) { Ok(v) => v, Err(_) => break };
                             let Value::Object(e) = entry else { break };
                             let done = matches!(e.borrow().props.get("done"), Some(Value::Bool(true)));
                             if done { break; }
@@ -1272,7 +1497,7 @@ impl Interp {
                 self.get_prop(o, &k).ok_or_else(|| Value::Str(format!("undefined property {k}")))
             }
             Expr::OptionalCall { callee, args } => {
-                let f = self.eval(callee, env.clone(), this.clone())?;
+                let (f, recv) = self.resolve_call(callee, env.clone(), this.clone())?;
                 if matches!(f, Value::Undefined | Value::Null) { return Ok(Value::Undefined); }
                 let mut vals = Vec::new();
                 for a in args {
@@ -1281,10 +1506,6 @@ impl Interp {
                         vals.extend(self.values(&v));
                     } else { vals.push(self.eval(a, env.clone(), this.clone())?); }
                 }
-                let recv = match &**callee {
-                    Expr::Member { obj, .. } | Expr::Index { obj, .. } | Expr::OptionalMember { obj, .. } | Expr::OptionalIndex { obj, .. } => self.eval(obj, env, this)?,
-                    _ => Value::Undefined,
-                };
                 self.call_value(&f, recv, &vals)
             }
             Expr::Spread(inner) => self.eval(inner, env, this),
@@ -1294,7 +1515,7 @@ impl Interp {
                 Ok(Value::Str(out))
             }
             Expr::Call { callee, args } => {
-                let f = self.eval(callee, env.clone(), this.clone())?;
+                let (f, recv) = self.resolve_call(callee, env.clone(), this.clone())?;
                 let mut vals = Vec::new();
                 for a in args {
                     if let Expr::Spread(inner) = a {
@@ -1302,13 +1523,6 @@ impl Interp {
                         vals.extend(self.values(&v));
                     } else { vals.push(self.eval(a, env.clone(), this.clone())?); }
                 }
-                // Method calls need their object as `this`.
-                let recv = match &**callee {
-                    Expr::Member { obj, .. } | Expr::Index { obj, .. } | Expr::OptionalMember { obj, .. } | Expr::OptionalIndex { obj, .. } => {
-                        if matches!(&**obj, Expr::Ident(name) if name == "super") { this.clone() } else { self.eval(obj, env, this.clone())? }
-                    }
-                    _ => Value::Undefined,
-                };
                 self.call_value(&f, recv, &vals)
             }
             Expr::New { callee, args } => {
@@ -1355,6 +1569,28 @@ impl Interp {
                 Ok(())
             }
             _ => Err(Value::Str("invalid assignment target".into())),
+        }
+    }
+
+    fn resolve_call(&mut self, callee: &Expr, env: EnvRef, this: Value) -> Result<(Value, Value), Value> {
+        let is_super = |node: &Expr| matches!(node, Expr::Ident(name) if name == "super");
+        match callee {
+            Expr::Member { obj, prop, .. } | Expr::OptionalMember { obj, prop, .. } => {
+                let o = self.eval(obj, env, this.clone())?;
+                if matches!(o, Value::Undefined | Value::Null) { return Ok((Value::Undefined, Value::Undefined)); }
+                let f = self.get_prop(o.clone(), prop).ok_or_else(|| Value::Str(format!("undefined property {prop}")))?;
+                let recv = if is_super(obj) { this } else { o };
+                Ok((f, recv))
+            }
+            Expr::Index { obj, index } | Expr::OptionalIndex { obj, index } => {
+                let o = self.eval(obj, env.clone(), this.clone())?;
+                if matches!(o, Value::Undefined | Value::Null) { return Ok((Value::Undefined, Value::Undefined)); }
+                let key = to_string(&self.eval(index, env, this.clone())?);
+                let f = self.get_prop(o.clone(), &key).ok_or_else(|| Value::Str(format!("undefined property {key}")))?;
+                let recv = if is_super(obj) { this } else { o };
+                Ok((f, recv))
+            }
+            _ => Ok((self.eval(callee, env, this)?, Value::Undefined)),
         }
     }
 
@@ -1493,6 +1729,39 @@ impl Interp {
                         if let Some(f) = array_prop(key) { return Some(Value::Native(f)); }
                     }
                     ObjKind::Plain => {
+                        let proxy = {
+                            let b = o.borrow();
+                            (b.props.get("__proxy_target").cloned(), b.props.get("__proxy_handler").cloned())
+                        };
+                        if !matches!(key, "__proxy_target" | "__proxy_handler") {
+                            if let (Some(Value::Object(target)), Some(Value::Object(handler))) = proxy {
+                                drop(b);
+                                let trap = { handler.borrow().props.get("get").cloned() };
+                                return match trap {
+                                    Some(Value::Native(f)) => f(self, &[Value::Object(target), Value::Str(key.into()), v.clone()], Value::Object(handler)).ok(),
+                                    Some(f) => self.call_value(&f, Value::Object(handler), &[Value::Object(target), Value::Str(key.into()), v.clone()]).ok(),
+                                    None => self.get_prop(Value::Object(target), key),
+                                };
+                            }
+                        }
+                        let (kind, buffer) = {
+                            let b = o.borrow();
+                            (b.props.get("__kind").and_then(|v| match v { Value::Str(s) => Some(s.clone()), _ => None }), b.props.get("__buffer").cloned())
+                        };
+                        if key == "buffer" {
+                            if let Some(buffer) = buffer { return Some(buffer); }
+                        }
+                        if let Some(kind) = kind {
+                            if element_size(&kind) > 0 && key.chars().all(|c| c.is_ascii_digit()) {
+                                if let Ok(index) = key.parse::<usize>() {
+                                    if let Some(Value::Object(buf)) = buffer {
+                                        let bytes = match buf.borrow().props.get("__bytes") { Some(Value::Str(s)) => string_to_bytes(s), _ => Vec::new() };
+                                        return Some(Value::Num(typed_decode(&kind, &bytes, index)));
+                                    }
+                                }
+                            }
+                        }
+                        let b = o.borrow();
                         if key == "Symbol.iterator" && b.props.contains_key("next") {
                             return Some(Value::Native(Rc::new(move |_, _, this| Ok(this))));
                         }
@@ -1552,6 +1821,37 @@ impl Interp {
                         self.location = href.clone();
                         self.pending_navigation = Some(href);
                     }
+                }
+                ObjKind::Plain => {
+                    let proxy = {
+                        let b = o.borrow();
+                        (b.props.get("__proxy_target").cloned(), b.props.get("__proxy_handler").cloned())
+                    };
+                    if let (Some(Value::Object(target)), Some(Value::Object(handler))) = proxy {
+                        let trap = { handler.borrow().props.get("set").cloned() };
+                        match trap {
+                            Some(Value::Native(f)) => { let _ = f(self, &[Value::Object(target), Value::Str(key.into()), value], Value::Object(handler)); }
+                            Some(f) => { let _ = self.call_value(&f, Value::Object(handler), &[Value::Object(target), Value::Str(key.into()), value]); }
+                            None => self.set_prop(Value::Object(target), key, value),
+                        }
+                        return;
+                    }
+                    let frozen = matches!(o.borrow().props.get("__frozen"), Some(Value::Bool(true)));
+                    let sealed = matches!(o.borrow().props.get("__sealed"), Some(Value::Bool(true)));
+                    if frozen || (sealed && !o.borrow().props.contains_key(key)) { return; }
+                    let kind = { o.borrow().props.get("__kind").and_then(|v| match v { Value::Str(s) => Some(s.clone()), _ => None }) };
+                    if let Some(kind) = kind {
+                        if element_size(&kind) > 0 && key.chars().all(|c| c.is_ascii_digit()) {
+                            if let (Ok(index), Some(Value::Object(buf))) = (key.parse::<usize>(), o.borrow().props.get("__buffer").cloned()) {
+                                let bytes = match buf.borrow().props.get("__bytes") { Some(Value::Str(s)) => string_to_bytes(s), _ => Vec::new() };
+                                let mut raw = bytes;
+                                typed_encode(&kind, &mut raw, index, to_num(&value));
+                                buf.borrow_mut().props.insert("__bytes".into(), Value::Str(bytes_to_string(&raw)));
+                                return;
+                            }
+                        }
+                    }
+                    o.borrow_mut().props.insert(key.to_string(), value);
                 }
                 ObjKind::Array => {
                     if key == "length" {
@@ -2210,6 +2510,409 @@ fn xpath_evaluate(it: &mut Interp, context: NodeId, expr: &str) -> Value {
         *i += 1;
         Ok(value)
     })));
+    Value::Object(o)
+}
+
+fn object_bytes(value: &Value) -> Vec<u8> {
+    match value {
+        Value::Object(o) => {
+            let direct = { o.borrow().props.get("__bytes").cloned() };
+            let from_buffer = { o.borrow().props.get("__buffer").cloned() };
+            if let Some(Value::Str(s)) = direct { return string_to_bytes(&s); }
+            if let Some(Value::Object(buf)) = from_buffer {
+                if let Some(Value::Str(s)) = buf.borrow().props.get("__bytes") { return string_to_bytes(s); }
+            }
+            Vec::new()
+        }
+        Value::Str(s) => string_to_bytes(s),
+        _ => Vec::new(),
+    }
+}
+
+fn query_pairs(query: &str) -> Vec<(String, String)> {
+    query.trim_start_matches('?').split('&').filter(|part| !part.is_empty()).map(|part| {
+        let mut split = part.splitn(2, '=');
+        let key = split.next().unwrap_or("").replace('+', " ");
+        let value = split.next().unwrap_or("").replace('+', " ");
+        (key, value)
+    }).collect()
+}
+
+fn search_params_object(pairs: Vec<(String, String)>) -> Value {
+    let o = JsObject::new(ObjKind::Plain);
+    o.borrow_mut().props.insert("__pairs".into(), Value::Str(pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")));
+    o.borrow_mut().props.insert("get".into(), Value::Native(Rc::new(|_, a, this| {
+        let key = a.first().map(to_string).unwrap_or_default();
+        let pairs = match &this { Value::Object(o) => match o.borrow().props.get("__pairs") { Some(Value::Str(s)) => query_pairs(s), _ => Vec::new() }, _ => Vec::new() };
+        Ok(pairs.into_iter().find(|(k, _)| k == &key).map(|(_, v)| Value::Str(v)).unwrap_or(Value::Null))
+    })));
+    o.borrow_mut().props.insert("set".into(), Value::Native(Rc::new(|_, a, this| {
+        let key = a.first().map(to_string).unwrap_or_default();
+        let value = a.get(1).map(to_string).unwrap_or_default();
+        let mut pairs = match &this { Value::Object(o) => match o.borrow().props.get("__pairs") { Some(Value::Str(s)) => query_pairs(s), _ => Vec::new() }, _ => Vec::new() };
+        if let Some(entry) = pairs.iter_mut().find(|(k, _)| k == &key) { entry.1 = value; }
+        else { pairs.push((key, value)); }
+        if let Value::Object(o) = &this {
+            o.borrow_mut().props.insert("__pairs".into(), Value::Str(pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")));
+        }
+        Ok(Value::Undefined)
+    })));
+    o.borrow_mut().props.insert("toString".into(), Value::Native(Rc::new(|_, _, this| {
+        let pairs = match &this { Value::Object(o) => match o.borrow().props.get("__pairs") { Some(Value::Str(s)) => query_pairs(s), _ => Vec::new() }, _ => Vec::new() };
+        Ok(Value::Str(pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")))
+    })));
+    Value::Object(o)
+}
+
+fn event_target_methods(target: &Value) {
+    let Value::Object(o) = target else { return };
+    let add = Rc::new(|_: &mut Interp, a: &[Value], this: Value| {
+        let event_type = a.first().map(to_string).unwrap_or_default();
+        let Some(Value::Func(_) | Value::Native(_)) = a.get(1) else { return Ok(Value::Undefined) };
+        let Value::Object(o) = &this else { return Ok(Value::Undefined) };
+        let existing = { o.borrow().props.get("__listeners").cloned() };
+        let listeners = match existing {
+            Some(Value::Object(l)) => l,
+            _ => {
+                let l = JsObject::new(ObjKind::Plain);
+                l.borrow_mut().props.insert("length".into(), Value::Num(0.0));
+                o.borrow_mut().props.insert("__listeners".into(), Value::Object(l.clone()));
+                l
+            }
+        };
+        let index = to_num(listeners.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+        let entry = JsObject::new(ObjKind::Plain);
+        entry.borrow_mut().props.insert("type".into(), Value::Str(event_type));
+        entry.borrow_mut().props.insert("fn".into(), a.get(1).cloned().unwrap_or(Value::Undefined));
+        listeners.borrow_mut().props.insert(index.to_string(), Value::Object(entry));
+        listeners.borrow_mut().props.insert("length".into(), Value::Num((index + 1) as f64));
+        Ok(Value::Undefined)
+    });
+    let remove = Rc::new(|_: &mut Interp, a: &[Value], this: Value| {
+        let event_type = a.first().map(to_string).unwrap_or_default();
+        let Value::Object(o) = &this else { return Ok(Value::Undefined) };
+        let listeners = match o.borrow().props.get("__listeners") { Some(Value::Object(l)) => l.clone(), _ => return Ok(Value::Undefined) };
+        let n = to_num(listeners.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+        for i in 0..n {
+            let keep = match listeners.borrow().props.get(&i.to_string()) {
+                Some(Value::Object(entry)) => match entry.borrow().props.get("type") { Some(Value::Str(t)) => t != &event_type, _ => true },
+                _ => true,
+            };
+            if !keep { listeners.borrow_mut().props.remove(&i.to_string()); }
+        }
+        Ok(Value::Undefined)
+    });
+    let dispatch: NativeFn = Rc::new(|it, a, this| {
+        let event_type = match a.first() {
+            Some(Value::Object(e)) => match e.borrow().props.get("type") { Some(Value::Str(t)) => t.clone(), _ => return Ok(Value::Bool(false)) },
+            other => other.map(to_string).unwrap_or_default(),
+        };
+        let listeners = match &this {
+            Value::Object(o) => match o.borrow().props.get("__listeners") { Some(Value::Object(l)) => l.clone(), _ => return Ok(Value::Bool(true)) },
+            _ => return Ok(Value::Bool(true)),
+        };
+        let n = to_num(listeners.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+        for i in 0..n {
+            let entry = listeners.borrow().props.get(&i.to_string()).cloned();
+            if let Some(Value::Object(entry)) = entry {
+                let matches = match entry.borrow().props.get("type") { Some(Value::Str(t)) => t == &event_type, _ => false };
+                if !matches { continue; }
+                if let Some(f) = entry.borrow().props.get("fn").cloned() {
+                    let event = a.first().cloned().unwrap_or_else(|| {
+                        let e = JsObject::new(ObjKind::Plain);
+                        e.borrow_mut().props.insert("type".into(), Value::Str(event_type.clone()));
+                        e.borrow_mut().props.insert("target".into(), this.clone());
+                        Value::Object(e)
+                    });
+                    it.call_value(&f, this.clone(), &[event])?;
+                }
+            }
+        }
+        Ok(Value::Bool(true))
+    });
+    o.borrow_mut().props.insert("addEventListener".into(), Value::Native(add));
+    o.borrow_mut().props.insert("removeEventListener".into(), Value::Native(remove));
+    o.borrow_mut().props.insert("dispatchEvent".into(), Value::Native(dispatch));
+}
+
+fn bytes_to_string(bytes: &[u8]) -> String { bytes.iter().map(|&b| b as char).collect() }
+fn string_to_bytes(text: &str) -> Vec<u8> { text.chars().map(|c| c as u8).collect() }
+
+fn element_size(kind: &str) -> usize {
+    match kind { "Uint16Array" | "Int16Array" => 2, "Uint32Array" | "Int32Array" | "Float32Array" => 4, "Float64Array" => 8, _ => 1 }
+}
+
+fn typed_decode(kind: &str, bytes: &[u8], index: usize) -> f64 {
+    let size = element_size(kind);
+    let at = index * size;
+    if at + size > bytes.len() { return 0.0; }
+    let slice = &bytes[at..at + size];
+    match kind {
+        "Int8Array" => slice[0] as i8 as f64,
+        "Uint16Array" => u16::from_le_bytes([slice[0], slice[1]]) as f64,
+        "Int16Array" => i16::from_le_bytes([slice[0], slice[1]]) as f64,
+        "Uint32Array" => u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64,
+        "Int32Array" => i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64,
+        "Float32Array" => f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64,
+        "Float64Array" => f64::from_le_bytes([slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7]]),
+        _ => slice[0] as f64,
+    }
+}
+
+fn typed_encode(kind: &str, bytes: &mut Vec<u8>, index: usize, value: f64) {
+    let size = element_size(kind);
+    let at = index * size;
+    if at + size > bytes.len() { return; }
+    let encoded: Vec<u8> = match kind {
+        "Int8Array" => vec![value as i8 as u8],
+        "Uint16Array" => (value as u16).to_le_bytes().to_vec(),
+        "Int16Array" => (value as i16).to_le_bytes().to_vec(),
+        "Uint32Array" => (value as u32).to_le_bytes().to_vec(),
+        "Int32Array" => (value as i32).to_le_bytes().to_vec(),
+        "Float32Array" => (value as f32).to_le_bytes().to_vec(),
+        "Float64Array" => value.to_le_bytes().to_vec(),
+        _ => vec![value as u8],
+    };
+    bytes[at..at + size].copy_from_slice(&encoded);
+}
+
+fn typed_array(kind: &str, bytes: Vec<u8>) -> Value {
+    let size = element_size(kind);
+    let count = bytes.len() / size.max(1);
+    let buffer = JsObject::new(ObjKind::Plain);
+    buffer.borrow_mut().props.insert("__kind".into(), Value::Str("ArrayBuffer".into()));
+    buffer.borrow_mut().props.insert("__bytes".into(), Value::Str(bytes_to_string(&bytes)));
+    buffer.borrow_mut().props.insert("byteLength".into(), Value::Num(bytes.len() as f64));
+    let array = JsObject::new(ObjKind::Plain);
+    {
+        let mut b = array.borrow_mut();
+        b.props.insert("__kind".into(), Value::Str(kind.into()));
+        b.props.insert("__buffer".into(), Value::Object(buffer));
+        b.props.insert("__offset".into(), Value::Num(0.0));
+        b.props.insert("length".into(), Value::Num(count as f64));
+    }
+    let kind_owned = kind.to_string();
+    array.borrow_mut().props.insert("set".into(), Value::Native(Rc::new(move |it, a, this| {
+        let offset = a.get(1).map(to_num).unwrap_or(0.0) as usize;
+        if let Some(Value::Object(source)) = a.first() {
+            let values = it.values(&Value::Object(source.clone()));
+            for (i, value) in values.into_iter().enumerate() {
+                let index = offset + i;
+                if let Value::Object(target) = &this {
+                    let bytes = match target.borrow().props.get("__buffer") {
+                        Some(Value::Object(buf)) => match buf.borrow().props.get("__bytes") { Some(Value::Str(s)) => Some(s.clone()), _ => None },
+                        _ => None,
+                    };
+                    if let Some(text) = bytes {
+                        let mut raw = string_to_bytes(&text);
+                        typed_encode(&kind_owned, &mut raw, index, to_num(&value));
+                        if let Some(Value::Object(buf)) = target.borrow().props.get("__buffer") {
+                            buf.borrow_mut().props.insert("__bytes".into(), Value::Str(bytes_to_string(&raw)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Value::Undefined)
+    })));
+    let kind_owned = kind.to_string();
+    array.borrow_mut().props.insert("subarray".into(), Value::Native(Rc::new(move |_, a, this| {
+        let start = a.first().map(to_num).unwrap_or(0.0) as usize;
+        let total = match &this { Value::Object(o) => to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize, _ => 0 };
+        let end = a.get(1).map(to_num).unwrap_or(total as f64) as usize;
+        let bytes = match &this {
+            Value::Object(o) => match o.borrow().props.get("__buffer") {
+                Some(Value::Object(buf)) => match buf.borrow().props.get("__bytes") { Some(Value::Str(s)) => string_to_bytes(s), _ => Vec::new() },
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let unit = element_size(&kind_owned);
+        let from = (start * unit).min(bytes.len());
+        let to = (end * unit).min(bytes.len());
+        Ok(typed_array(&kind_owned, bytes[from..to].to_vec()))
+    })));
+    array.borrow_mut().props.insert("Symbol.iterator".into(), Value::Native(Rc::new(|it, _, this| {
+        let values = it.values(&this);
+        Ok(iterator_object(values))
+    })));
+    Value::Object(array)
+}
+
+fn collection_key(value: &Value) -> String {
+    match value {
+        Value::Undefined => "u".into(),
+        Value::Null => "z".into(),
+        Value::Bool(b) => format!("b:{b}"),
+        Value::Num(n) => format!("n:{:x}", n.to_bits()),
+        Value::Str(s) => format!("s:{s}"),
+        Value::Object(o) => format!("o:{:p}", Rc::as_ptr(o) as *const ()),
+        Value::Func(f) => format!("f:{:p}", Rc::as_ptr(f) as *const ()),
+        Value::Native(n) => format!("c:{:p}", Rc::as_ptr(n) as *const ()),
+    }
+}
+
+fn collection_parts(target: &Value) -> (Rc<RefCell<JsObject>>, Rc<RefCell<JsObject>>) {
+    if let Value::Object(o) = target {
+        let (entries, order) = {
+            let b = o.borrow();
+            (
+                match b.props.get("__entries") { Some(Value::Object(e)) => e.clone(), _ => JsObject::new(ObjKind::Plain) },
+                match b.props.get("__order") { Some(Value::Object(e)) => e.clone(), _ => JsObject::new(ObjKind::Array) },
+            )
+        };
+        (entries, order)
+    } else {
+        (JsObject::new(ObjKind::Plain), JsObject::new(ObjKind::Array))
+    }
+}
+
+fn collection_order(order: &Rc<RefCell<JsObject>>) -> Vec<String> {
+    let n = to_num(order.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+    (0..n).filter_map(|i| order.borrow().props.get(&i.to_string()).map(to_string)).collect()
+}
+
+fn collection_size(target: &Value) -> usize { collection_parts(target).0.borrow().props.len() }
+
+fn make_collection(kind: &str, initial: Option<Value>) -> Value {
+    let o = JsObject::new(ObjKind::Plain);
+    let entries = JsObject::new(ObjKind::Plain);
+    let order = JsObject::new(ObjKind::Array);
+    order.borrow_mut().props.insert("length".into(), Value::Num(0.0));
+    {
+        let mut b = o.borrow_mut();
+        b.props.insert("__kind".into(), Value::Str(kind.into()));
+        b.props.insert("__entries".into(), Value::Object(entries.clone()));
+        b.props.insert("__order".into(), Value::Object(order.clone()));
+    }
+    let weak = kind.starts_with("Weak");
+    let map_like = kind.ends_with("Map");
+    if let Some(Value::Object(source)) = initial {
+        let is_array = source.borrow().kind == ObjKind::Array;
+        let entries_from_source: Vec<(String, Value)> = {
+            let b = source.borrow();
+            if is_array {
+                let n = to_num(b.props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                (0..n).filter_map(|i| {
+                    let item = b.props.get(&i.to_string())?;
+                    match item {
+                        Value::Object(pair) if pair.borrow().kind == ObjKind::Array => {
+                            let k = pair.borrow().props.get("0").cloned()?;
+                            let v = pair.borrow().props.get("1").cloned()?;
+                            Some((collection_key(&k), v))
+                        }
+                        _ => Some((collection_key(item), if map_like { Value::Bool(true) } else { item.clone() })),
+                    }
+                }).collect()
+            } else {
+                b.props.iter().filter(|(k, _)| !k.starts_with("__"))
+                    .map(|(k, v)| (collection_key(&Value::Str(k.clone())), v.clone())).collect()
+            }
+        };
+        for (key, value) in entries_from_source {
+            let mut eb = entries.borrow_mut();
+            if !eb.props.contains_key(&key) {
+                let index = to_num(order.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                order.borrow_mut().props.insert(index.to_string(), Value::Str(key.clone()));
+                order.borrow_mut().props.insert("length".into(), Value::Num((index + 1) as f64));
+            }
+            eb.props.insert(key, value);
+        }
+    }
+    let initial_size = collection_size(&Value::Object(o.clone())) as f64;
+    o.borrow_mut().props.insert("size".into(), Value::Num(initial_size));
+    let set_value = Rc::new(move |it: &mut Interp, a: &[Value], this: Value| {
+        let key = a.first().cloned().unwrap_or(Value::Undefined);
+        let k = collection_key(&key);
+        let value = if map_like { a.get(1).cloned().unwrap_or(Value::Undefined) } else { key.clone() };
+        let (entries, order) = collection_parts(&this);
+        let is_new = !entries.borrow().props.contains_key(&k);
+        if is_new && !weak {
+            let index = to_num(order.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+            order.borrow_mut().props.insert(index.to_string(), Value::Str(k.clone()));
+            order.borrow_mut().props.insert("length".into(), Value::Num((index + 1) as f64));
+        }
+        entries.borrow_mut().props.insert(k.clone(), value);
+        if let Value::Object(o) = &this {
+            o.borrow_mut().props.insert("size".into(), Value::Num(entries.borrow().props.len() as f64));
+        }
+        let _ = it;
+        Ok(this)
+    });
+    let get_value: NativeFn = Rc::new(|_, a, this| {
+        let key = collection_key(a.first().unwrap_or(&Value::Undefined));
+        let (entries, _) = collection_parts(&this);
+        Ok(entries.borrow().props.get(&key).cloned().unwrap_or(Value::Undefined))
+    });
+    let has_value: NativeFn = Rc::new(|_, a, this| {
+        let key = collection_key(a.first().unwrap_or(&Value::Undefined));
+        let (entries, _) = collection_parts(&this);
+        Ok(Value::Bool(entries.borrow().props.contains_key(&key)))
+    });
+    let delete_value: NativeFn = Rc::new(|_, a, this| {
+        let key = collection_key(a.first().unwrap_or(&Value::Undefined));
+        let (entries, order) = collection_parts(&this);
+        let existed = entries.borrow_mut().props.remove(&key).is_some();
+        let kept: Vec<String> = collection_order(&order).into_iter().filter(|item| item != &key).collect();
+        order.borrow_mut().props.clear();
+        for (i, item) in kept.iter().enumerate() { order.borrow_mut().props.insert(i.to_string(), Value::Str(item.clone())); }
+        order.borrow_mut().props.insert("length".into(), Value::Num(kept.len() as f64));
+        if let Value::Object(o) = &this {
+            o.borrow_mut().props.insert("size".into(), Value::Num(entries.borrow().props.len() as f64));
+        }
+        Ok(Value::Bool(existed))
+    });
+    let clear_value: NativeFn = Rc::new(|_, _, this| {
+        let (entries, order) = collection_parts(&this);
+        entries.borrow_mut().props.clear();
+        order.borrow_mut().props.clear();
+        order.borrow_mut().props.insert("length".into(), Value::Num(0.0));
+        if let Value::Object(o) = &this { o.borrow_mut().props.insert("size".into(), Value::Num(0.0)); }
+        Ok(Value::Undefined)
+    });
+    let for_each: NativeFn = Rc::new(move |it, a, this| {
+        let callback = a.first().cloned().unwrap_or(Value::Undefined);
+        let (entries, order) = collection_parts(&this);
+        for key in collection_order(&order) {
+            let value = entries.borrow().props.get(&key).cloned().unwrap_or(Value::Undefined);
+            let original = Value::Str(key.strip_prefix("s:").unwrap_or(&key).to_string());
+            let args = if map_like { vec![value, original, this.clone()] } else { vec![value.clone(), value, this.clone()] };
+            it.call_value(&callback, Value::Undefined, &args)?;
+        }
+        Ok(Value::Undefined)
+    });
+    let entries_iter: NativeFn = Rc::new(move |_, _, this| {
+        let (entries, order) = collection_parts(&this);
+        let values = collection_order(&order).into_iter().map(|key| {
+            let value = entries.borrow().props.get(&key).cloned().unwrap_or(Value::Undefined);
+            if map_like {
+                Value::Object(array_of(vec![Value::Str(key.strip_prefix("s:").unwrap_or(&key).to_string()), value]))
+            } else { value }
+        }).collect();
+        Ok(iterator_object(values))
+    });
+    let keys_iter: NativeFn = Rc::new(move |_, _, this| {
+        let (_, order) = collection_parts(&this);
+        Ok(iterator_object(collection_order(&order).into_iter().map(|k| Value::Str(k.strip_prefix("s:").unwrap_or(&k).to_string())).collect()))
+    });
+    let values_iter: NativeFn = Rc::new(move |_, _, this| {
+        let (entries, order) = collection_parts(&this);
+        Ok(iterator_object(collection_order(&order).into_iter().map(|k| entries.borrow().props.get(&k).cloned().unwrap_or(Value::Undefined)).collect()))
+    });
+    {
+        let mut b = o.borrow_mut();
+        b.props.insert("set".into(), Value::Native(set_value.clone()));
+        b.props.insert("add".into(), Value::Native(set_value.clone()));
+        b.props.insert("get".into(), Value::Native(get_value));
+        b.props.insert("has".into(), Value::Native(has_value));
+        b.props.insert("delete".into(), Value::Native(delete_value));
+        b.props.insert("clear".into(), Value::Native(clear_value));
+        b.props.insert("forEach".into(), Value::Native(for_each));
+        b.props.insert("entries".into(), Value::Native(entries_iter.clone()));
+        b.props.insert("keys".into(), Value::Native(keys_iter));
+        b.props.insert("values".into(), Value::Native(values_iter));
+        b.props.insert("Symbol.iterator".into(), Value::Native(entries_iter));
+    }
     Value::Object(o)
 }
 

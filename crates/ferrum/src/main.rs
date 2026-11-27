@@ -216,7 +216,10 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     }
     if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width, nav_tx); }
 
+    let root = interp.dom.root;
+    let _ = interp.dispatch(root, "DOMContentLoaded");
     let layout = layout(&interp.dom, &interp.sheets, width);
+    let _ = interp.dispatch(root, "load");
     for (node, img) in images.iter_mut() {
         if let Some(b) = layout.boxes.iter().find(|b| b.node == Some(*node)) {
             if b.width > 0.0 && b.height > 0.0 && (img.width > b.width as usize * 2 || img.height > b.height as usize * 2) {
@@ -276,7 +279,7 @@ fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::s
     })
 }
 
-fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing: bool, selected: bool, loading: bool, suggestions: &[String]) {
+fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing: bool, selected: bool, loading: bool, suggestions: &[String], menu_open: bool) {
     let w = width as i32;
     // Tab strip
     r.rect(0, 0, w, TAB_H, 0xff202124);
@@ -334,6 +337,20 @@ fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing
     r.text(w - 82, TAB_H + 13, "*", 0xffe8eaed, 16.0, false);
     for x in [w - 42, w - 32, w - 22] { r.draw_circle(x, TAB_H + 22, 2, 0xffe8eaed); }
     if loading { r.rect(0, CHROME_H - 2, (w as f32 * 0.35) as i32, 2, 0xff8ab4f8); }
+    if menu_open {
+        let mw = 196;
+        let mx = w - mw - 8;
+        let my = CHROME_H;
+        let mh = 5 * 30 + 8;
+        r.rect(mx, my, mw, mh, 0xff292a2d);
+        r.border(mx, my, mw, mh, 0xff5f6368, 1);
+        let items = ["New tab", "Home", "Reload", "View source", "About Ferrum"];
+        for (i, item) in items.iter().enumerate() {
+            let iy = my + 4 + i as i32 * 30;
+            r.rect(mx + 2, iy, mw - 4, 28, 0xff292a2d);
+            r.text(mx + 12, iy + 8, item, 0xffe8eaed, 12.0, false);
+        }
+    }
     if editing && !suggestions.is_empty() {
         let sy = CHROME_H;
         let sh = (suggestions.len() * 26).min(200) as i32;
@@ -346,10 +363,10 @@ fn draw_chrome(r: &mut Raster, page: &Page, width: usize, address: &str, editing
     }
 }
 
-fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool, selected: bool, loading: bool, suggestions: &[String]) -> Raster {
+fn render_page(page: &Page, width: usize, height: usize, address: &str, browser: bool, editing: bool, selected: bool, loading: bool, suggestions: &[String], menu_open: bool) -> Raster {
     let bg = if page.url.scheme == "ferrum" { 0xff202124 } else { 0xfff5f5f5 };
     let mut r = Raster::new(width, height, bg);
-    if browser { draw_chrome(&mut r, page, width, address, editing, selected, loading, suggestions); }
+    if browser { draw_chrome(&mut r, page, width, address, editing, selected, loading, suggestions, menu_open); }
     let oy = if browser { CHROME_H } else { 0 };
     for b in &page.layout.boxes {
         draw_box(&mut r, page, b, oy);
@@ -481,7 +498,7 @@ fn main() {
                 println!();
             }
             if opts.headless || opts.screenshot.is_some() {
-                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false, false, false, &[]);
+                let raster = render_page(&page, opts.width, opts.height, &opts.url, !opts.headless, false, false, false, &[], false);
                 if let Some(path) = &opts.screenshot {
                     if let Err(e) = raster.save_png(path) { eprintln!("screenshot error: {e}"); }
                 }
@@ -539,6 +556,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         tx: std::sync::mpsc::Sender<Result<Page, String>>,
         rx: std::sync::mpsc::Receiver<Result<Page, String>>,
         pending: bool,
+        menu_open: bool,
     }
     impl<'a> App<'a> {
         fn suggestions(&self) -> Vec<String> {
@@ -633,6 +651,11 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                             _ => {}
                         }
                     }
+                    if matches!(logical_key, Key::Named(NamedKey::Escape)) && self.menu_open {
+                        self.menu_open = false;
+                        self.dirty = true;
+                        return;
+                    }
                     let mut consumed = false;
                     if self.editing {
                         if let Some(t) = text {
@@ -697,12 +720,35 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                     let (mx, my) = self.cursor;
                     let win_w = self.window.as_ref().map(|w| w.inner_size().width as f32).unwrap_or(self.opts.width as f32);
+                    if self.menu_open {
+                        let mx0 = win_w - 204.0;
+                        if mx >= mx0 && mx < win_w && my >= CHROME_H as f32 && my < CHROME_H as f32 + 158.0 {
+                            let idx = ((my - CHROME_H as f32 - 4.0) / 30.0) as usize;
+                            let t = match idx {
+                                0 | 1 => Some("ferrum://home".to_string()),
+                                2 => Some(self.address.clone()),
+                                3 => Some(format!("view-source:{}", self.page.url)),
+                                4 => Some("ferrum://home".to_string()),
+                                _ => None,
+                            };
+                            self.menu_open = false;
+                            if let Some(t) = t { self.navigate(t, idx != 2); }
+                            return;
+                        }
+                        self.menu_open = false;
+                        self.dirty = true;
+                    }
                     if my < TAB_H as f32 {
                         if (mx > 224.0 && mx < 245.0) || (mx > 246.0 && mx < 274.0) {
                             self.navigate("ferrum://home".into(), true);
                         }
                     } else if my < CHROME_H as f32 {
                         self.focused_input = None;
+                        if mx > win_w - 24.0 {
+                            self.menu_open = !self.menu_open;
+                            self.dirty = true;
+                            return;
+                        }
                         if mx > win_w - 140.0 && mx < win_w - 98.0 {
                             self.submit_address();
                         } else if mx < 38.0 {
@@ -807,7 +853,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 let size = win.inner_size();
                 let _ = surface.resize(std::num::NonZeroU32::new(size.width.max(1)).unwrap(), std::num::NonZeroU32::new(size.height.max(1)).unwrap());
                 if let Ok(mut buf) = surface.buffer_mut() {
-                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true, self.editing, self.selection, self.pending, &suggestions);
+                    let raster = render_page(self.page, size.width as usize, size.height as usize, &self.address, true, self.editing, self.selection, self.pending, &suggestions, self.menu_open);
                     for (dst, src) in buf.iter_mut().zip(raster.pixels.chunks_exact(4)) {
                         *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16 | (src[1] as u32) << 8 | src[2] as u32;
                     }
@@ -828,7 +874,7 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
     let mut app = App {
         client, page, opts, window: None, surface: None, context: None,
         address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0), mods: ModifiersState::empty(), focused_input: None, anim_clock: std::time::Instant::now(),
-        image_tx, image_rx, image_until: std::time::Instant::now(), history, hist_idx: 0, tx, rx, pending: false,
+        image_tx, image_rx, image_until: std::time::Instant::now(), history, hist_idx: 0, tx, rx, pending: false, menu_open: false,
     };
     event_loop.run_app(&mut app).unwrap();
 }

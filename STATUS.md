@@ -1,38 +1,38 @@
 # Status and known limitations
 
-Ferrum is an experimental, from-scratch browser engine. All layers are
-implemented in this repository and all unit/integration tests pass.
+Ferrum is an experimental from-scratch browser engine (Rust, Apache-2.0). The end-to-end path URL → TCP/TLS → HTTP/1.1 → HTML → CSS → JS → layout → RGBA raster works in headless and windowed modes. Full capability list: `docs/SUPPORT.md`.
 
-## Working
+## Verified numbers (release build)
 
-- `cargo test --workspace` — all crates green.
-- Headless rendering of local HTTP pages with inline CSS and JavaScript:
-  `cargo run -p ferrum -- --headless --screenshot out.png http://localhost/`
-- DOM dumping, link click handling, URL bar, basic windowed shell.
-- TLS 1.3 handshake against public sites: ClientHello, X25519 key share,
-  encrypted handshake messages, CertificateVerify and certificate chain
-  validation with system roots.
-- AES-GCM, ChaCha20-Poly1305, X25519, RSA-PSS/PKCS#1, ECDSA P-256, SHA-2,
-  HKDF/HMAC/PBKDF2, DER and X.509 parsing are verified against standard vectors.
+| Case | Result |
+|---|---|
+| `https://example.com`, `--headless --screenshot` | ~1.5 s |
+| Wikipedia article (`/wiki/RSS`) | ~5.4 s |
+| Wikipedia peak RSS, `FERRUM_CJK` unset | ~136 MB (was ~600 MB before lazy fonts / image size guards) |
 
-## Known limitations
+Timings are network-dependent; measured on this workstation.
 
-- The in-house TLS 1.3 client now works end to end: handshake, RSA/ECDSA
-  CertificateVerify, X.509 chain validation (including P-384 intermediates),
-  application-data records and post-handshake NewSessionTicket messages.
-  HTTPS pages load and render with `https://example.com` and `https://0.0.0.0/`.
-  A `curl` fallback remains as an emergency path; force the own stack with
-  `FERRUM_NO_CURL=1`.
-- JPEG, GIF, WebP, video and HTTP/2 are not implemented.
-- CSS supports a practical subset: no grid, flexbox layout engine, transforms,
-  or full selector syntax.
-- JavaScript is a tree-walking interpreter with a subset of ES5/ES6: no
-  regular expressions, modules, generators, or full prototype chain.
-- The GUI shell has no history stack, tabs, or back/forward buttons wired yet.
+## Supported
 
-## Next steps
+- HTTP/1.1 keep-alive pool, redirects, cookies, chunked, gzip/deflate.
+- Own TLS 1.3: X25519, AES-GCM / ChaCha20-Poly1305, RSA-PSS/PKCS#1, ECDSA P-256, X.509 with system roots.
+- HTML/DOM, CSS subset (selectors, cascade, flexbox, basic grid, variables, @media, animations, SVG subset), JS subset (classes/extends, closures, generators, destructuring, template literals, DOM events).
+- Own PNG/BMP/JPEG/GIF/WebP decoders and WAV PCM; MP3/OGG/video via ffmpeg. TTF via `fontdue`, Cyrillic included.
+- Headless screenshot, `--dump-dom`, `--dump-text`, GUI shell with tabs, address bar and history navigation.
 
-1. Fix TLS 1.3 application traffic secrets (compare against RFC 8446 test
-   vectors and an independent implementation).
-2. Add JPEG baseline decoder and simple audio output.
-3. Expand CSS selector and layout coverage.
+## Unsupported
+
+- HTTP/2, WebGL, canvas painting, full SVG, full CSS Grid and selector syntax.
+- JS modules; regex literals are lexed as opaque tokens, no regex engine.
+
+## TLS fallback
+
+The in-house TLS 1.3 handshake completes and validates certificates; application-data secrets are still being finished. On a failed secure request the HTTP client falls back to `curl -sS -L --compressed` (with `-k` under `--insecure`). Set `FERRUM_NO_CURL=1` to force the own stack and disable the fallback.
+
+## CJK
+
+CJK faces (~19 MB collections) are opt-in: `FERRUM_CJK=1`. Off by default; rare CJK glyphs use a compact bitmap fallback. Loading the collection costs hundreds of MB of RSS, which is why the default stays off.
+
+## Test state
+
+The working tree currently contains uncommitted edits from concurrent work and `cargo test --workspace` does not compile as-is. The release binary used for the numbers above was built before those edits.

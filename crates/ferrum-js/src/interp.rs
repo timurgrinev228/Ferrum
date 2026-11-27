@@ -73,6 +73,7 @@ pub struct Interp {
     pub pending_navigation: Option<String>,
     pub logs: Vec<String>,
     pub location: String,
+    pub cookies: String,
     pub seed: u64,
     onclick: HashMap<NodeId, Value>,
     depth: usize,
@@ -83,7 +84,7 @@ impl Interp {
         let global = Env::new(None);
         let mut it = Self {
             dom, sheets, global: global.clone(), listeners: Vec::new(), pending_navigation: None,
-            logs: Vec::new(), location, seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), depth: 0,
+            logs: Vec::new(), location, cookies: String::new(), seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), depth: 0,
         };
         it.install_globals();
         it
@@ -629,6 +630,7 @@ impl Interp {
         if let Value::Object(o) = &v {
             let kind = o.borrow().kind;
             match kind {
+                ObjKind::Document if key == "cookie" => { self.cookies = to_string(&value); }
                 ObjKind::Dom(id) => self.set_dom_prop(id, key, value),
                 ObjKind::Style(id) => {
                     let mut decls = parse_declarations_public(self.dom.attr(id, "style").unwrap_or(""));
@@ -684,6 +686,7 @@ impl Interp {
             "documentElement" => self.dom.document_element().map(|id| self.dom_value(id)),
             "title" => Some(Value::Str(self.dom.title())),
             "URL" => Some(Value::Str(self.location.clone())),
+            "cookie" => Some(Value::Str(self.cookies.clone())),
             "getElementById" => Some(Value::Native(Rc::new(|it, a, _| {
                 let id = a.first().map(to_string).unwrap_or_default();
                 Ok(it.dom.by_id(&id).map(|n| it.dom_value(n)).unwrap_or(Value::Null))

@@ -40,6 +40,7 @@ pub struct BackgroundImage {
 pub struct ImageHint {
     pub node: NodeId,
     pub rendering: String,
+    pub position: String,
 }
 
 #[derive(Clone, Debug)]
@@ -251,6 +252,10 @@ fn child_style(dom: &Dom, sheets: &[Stylesheet], node: NodeId, parent: &Computed
     }
     reset_if_inherited(&mut style.text_decoration, &parent.text_decoration, "none".into());
     reset_if_inherited(&mut style.background_image, &parent.background_image, String::new());
+    if declared_string(dom, sheets, node, "clip").map_or(false, |v| v.starts_with("rect("))
+        && style.height.unwrap_or(999.0) <= 2.0 {
+        style.display = Display::None;
+    }
     let decls = declarations(dom, sheets, node);
     apply_vars(&mut style, &decls, &css_variables(sheets));
     if style.opacity < 1.0 {
@@ -1000,10 +1005,10 @@ fn inset_len(dom: &Dom, sheets: &[Stylesheet], node: NodeId, side: &str, font_si
     if parts.is_empty() { return None; }
     let value = match (side, parts.len()) {
         (_, 1) => parts[0],
-        ("top" | "bottom", 2 | 3) => parts[0],
-        ("left" | "right", 2) => parts[1],
-        ("left" | "right", 3) => parts[1],
-        ("bottom", 3) => parts[1],
+        ("top", 2 | 3) => parts[0],
+        ("bottom", 2) => parts[0],
+        ("bottom", 3) => parts[2],
+        ("left" | "right", 2 | 3) => parts[1],
         ("bottom", 4) => parts[2],
         ("left", 4) => parts[3],
         ("right", 4) => parts[1],
@@ -1011,6 +1016,14 @@ fn inset_len(dom: &Dom, sheets: &[Stylesheet], node: NodeId, side: &str, font_si
         _ => return None,
     };
     len_str(value, font_size)
+}
+
+fn aspect_height(dom: &Dom, sheets: &[Stylesheet], node: NodeId, width: f32) -> Option<f32> {
+    let raw = declared_string(dom, sheets, node, "aspect-ratio")?;
+    let mut parts = raw.split('/');
+    let w = parts.next()?.trim().parse::<f32>().ok()?;
+    let h = parts.next()?.trim().parse::<f32>().ok()?;
+    if w <= 0.0 { None } else { Some(width * h / w) }
 }
 
 fn declared_percent(dom: &Dom, sheets: &[Stylesheet], node: NodeId, key: &str) -> Option<f32> {
@@ -1206,7 +1219,18 @@ fn control_text(dom: &Dom, sheets: &[Stylesheet], node: NodeId) -> (String, bool
     if tag == Some("textarea") {
         return (transform_text(dom, sheets, node, dom.text_content(node).trim().to_string()), false);
     }
-    if tag == Some("button") || tag == Some("select") {
+    if tag == Some("select") {
+        let mut chosen = None;
+        let mut first = None;
+        for child in &dom.nodes[node].children {
+            if dom.tag(*child) != Some("option") { continue; }
+            let text = dom.text_content(*child).trim().to_string();
+            if first.is_none() { first = Some(text.clone()); }
+            if dom.attr(*child, "selected").is_some() { chosen = Some(text); break; }
+        }
+        return (transform_text(dom, sheets, node, chosen.or(first).unwrap_or_default()), false);
+    }
+    if tag == Some("button") {
         return (transform_text(dom, sheets, node, collapse_ws(&dom.text_content(node))), false);
     }
     if let Some(value) = dom.attr(node, "value") {
@@ -1236,7 +1260,8 @@ fn control_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &Computed
         .map(|n| n.clamp(0.0, 100.0) / 100.0 * available);
     let w = css_pct.or(declared_w).unwrap_or_else(|| match tag {
         Some("textarea") => 220.0,
-        Some("button") | Some("select") => measure_styled(&text, fs, style.font_weight >= 600) + pad_h + border,
+        Some("select") => (measure_styled(&text, fs, style.font_weight >= 600) + pad_h + border + 18.0).min(200.0),
+        Some("button") => measure_styled(&text, fs, style.font_weight >= 600) + pad_h + border,
         _ => dom.attr(node, "size").and_then(|v| v.parse::<f32>().ok())
             .map(|n| n * fs * 0.62 + pad_h + border)
             .unwrap_or(160.0),
@@ -1390,6 +1415,7 @@ enum InlineItem {
         height: f32,
         x: f32,
         y: f32,
+        off_y: f32,
         boxes: Range<usize>,
         runs: Range<usize>,
         shapes: Range<usize>,
@@ -1501,55 +1527,104 @@ fn layout_flex_children(
 
     let n = items.len();
     if n == 0 { return (0.0, x); }
-    let mut main_total: f32 = items.iter()
-        .fold(0.0, |acc, i| acc + if column { i.h } else { i.w });
-    main_total += gap * (n - 1) as f32;
+    let wrap = declared_string(dom, sheets, parent, "flex-wrap")
+        .map_or(false, |v| v.contains("wrap"));
+    let row_gap = declared_len(dom, sheets, parent, "row-gap", pstyle.font_size)
+        .unwrap_or(gap).max(0.0);
     let parent_height = l.boxes[parent_idx].style.height
         .or_else(|| declared_len(dom, sheets, parent, "height", pstyle.font_size));
-    let container_main = if column { parent_height.unwrap_or(main_total).max(main_total) } else { content_width };
     let container_cross = if column { content_width } else {
         parent_height.unwrap_or_else(|| items.iter().map(|i| i.h).fold(0.0, f32::max))
     };
-    let free = (container_main - main_total).max(0.0);
-    let grow_sum: f32 = items.iter().map(|i| i.grow).sum();
-    let (lead, between) = if grow_sum > 0.0 {
-        (0.0, gap)
-    } else {
-        match justify.as_str() {
-            "center" => (free * 0.5, gap),
-            "flex-end" | "end" | "right" => (free, gap),
-            "space-between" => (0.0, gap + if n > 1 { free / (n - 1) as f32 } else { 0.0 }),
-            "space-around" => (free / (2.0 * n as f32), gap + free / n as f32),
-            _ => (0.0, gap),
-        }
-    };
 
-    let mut cursor = (if column { inner_y } else { x }) + lead;
-    for item in &items {
-        let extra = if grow_sum > 0.0 { free * item.grow / grow_sum } else { 0.0 };
-        let item_main = (if column { item.h } else { item.w }) + extra;
-        let item_cross = if column { item.w } else { item.h };
-        let cross_offset = if align == "center" {
-            (container_cross - item_cross) * 0.5
-        } else { 0.0 };
-        let stretch = align != "center" && align != "flex-start" && align != "start";
-        let bx = if column { x + cross_offset.max(0.0) } else { cursor };
-        let by = if column { cursor } else { inner_y + cross_offset.max(0.0) };
-        l.boxes[item.idx].x = bx;
-        l.boxes[item.idx].y = by;
-        if column {
-            if stretch { l.boxes[item.idx].width = content_width; }
-            l.boxes[item.idx].height = item_main;
-        } else {
-            l.boxes[item.idx].width = item_main;
-            if stretch { l.boxes[item.idx].height = container_cross; }
+    let mut lines: Vec<(Vec<usize>, f32)> = Vec::new();
+    if !column && wrap {
+        let mut current = Vec::new();
+        let mut used = 0.0f32;
+        for (i, item) in items.iter().enumerate() {
+            let add = item.w + if current.is_empty() { 0.0 } else { gap };
+            if !current.is_empty() && used + add > content_width {
+                lines.push((std::mem::take(&mut current), used));
+                used = 0.0;
+            }
+            used += item.w + if current.is_empty() { 0.0 } else { gap };
+            current.push(i);
         }
-        for i in item.boxes.clone() { l.boxes[i].x += bx; l.boxes[i].y += by; }
-        for i in item.runs.clone() { l.runs[i].x += bx; l.runs[i].y += by; }
-        cursor += item_main + between;
+        if !current.is_empty() { lines.push((current, used)); }
+    } else {
+        let total: f32 = items.iter()
+            .fold(0.0, |acc, i| acc + if column { i.h } else { i.w });
+        lines.push(((0..n).collect(), total + gap * (n - 1) as f32));
     }
 
-    let consumed = if column { cursor - inner_y } else { container_cross };
+    let line_heights: Vec<f32> = lines.iter().map(|(ids, _)| {
+        ids.iter().map(|i| items[*i].h).fold(0.0, f32::max)
+    }).collect();
+    let total_cross: f32 = line_heights.iter().fold(0.0, |a, h| a + h)
+        + row_gap * (lines.len() - 1) as f32;
+    let align_content = declared_string(dom, sheets, parent, "align-content").unwrap_or_default();
+    let (line_lead, line_between) = if lines.len() > 1 {
+        let extra = (parent_height.unwrap_or(total_cross) - total_cross).max(0.0);
+        match align_content.as_str() {
+            "center" => (extra * 0.5, row_gap),
+            "space-between" => (0.0, row_gap + if lines.len() > 1 { extra / (lines.len() - 1) as f32 } else { 0.0 }),
+            "space-around" => (extra / (2.0 * lines.len() as f32),
+                row_gap + extra / lines.len() as f32),
+            _ => (0.0, row_gap),
+        }
+    } else { (0.0, row_gap) };
+
+    let mut line_y = inner_y + line_lead;
+    let mut last_cursor = inner_y;
+    let mut last_between = 0.0f32;
+    for (line_index, (ids, line_used)) in lines.iter().enumerate() {
+        let line_free = (content_width - line_used).max(0.0);
+        let line_grow: f32 = ids.iter().map(|i| items[*i].grow).sum();
+        let (lead, between) = if line_grow > 0.0 {
+            (0.0, gap)
+        } else {
+            match justify.as_str() {
+                "center" => (line_free * 0.5, gap),
+                "flex-end" | "end" | "right" => (line_free, gap),
+                "space-between" => (0.0, gap + if ids.len() > 1 { line_free / (ids.len() - 1) as f32 } else { 0.0 }),
+                "space-around" => (line_free / (2.0 * ids.len() as f32), gap + line_free / ids.len() as f32),
+                _ => (0.0, gap),
+            }
+        };
+        let mut cursor = (if column { inner_y } else { x }) + lead;
+        for &li in ids {
+            let item = &items[li];
+            let extra = if line_grow > 0.0 { line_free * item.grow / line_grow } else { 0.0 };
+            let item_main = (if column { item.h } else { item.w }) + extra;
+            let item_cross = if column { item.w } else { item.h };
+            let cross_base = if lines.len() > 1 { line_heights[line_index] } else { container_cross };
+            let cross_offset = if align == "center" {
+                (cross_base - item_cross) * 0.5
+            } else { 0.0 };
+            let stretch = align != "center" && align != "flex-start" && align != "start";
+            let bx = if column { x + cross_offset.max(0.0) } else { cursor };
+            let by = if column { cursor } else { line_y + cross_offset.max(0.0) };
+            l.boxes[item.idx].x = bx;
+            l.boxes[item.idx].y = by;
+            if column {
+                if stretch { l.boxes[item.idx].width = content_width; }
+                l.boxes[item.idx].height = item_main;
+            } else {
+                l.boxes[item.idx].width = item_main;
+                if stretch { l.boxes[item.idx].height = line_heights[line_index]; }
+            }
+            for j in item.boxes.clone() { l.boxes[j].x += bx; l.boxes[j].y += by; }
+            for j in item.runs.clone() { l.runs[j].x += bx; l.runs[j].y += by; }
+            cursor += item_main + between;
+            last_cursor = cursor;
+            last_between = between;
+        }
+        line_y += line_heights[line_index] + line_between;
+    }
+
+    let consumed = if column { last_cursor - inner_y - last_between } else {
+        if lines.len() > 1 { line_y - line_between - inner_y } else { container_cross }
+    };
     (consumed, x)
 }
 
@@ -1787,7 +1862,7 @@ fn layout_children(
                         l.runs.push(Run { text, x: cursor + li.x_offset, y: ry, width: w, height: th, style, node });
                         l.boxes[parent_idx].runs.push(idx);
                     }
-                    InlineItem::Block { box_idx, style, width, height, x: ox, y: oy, boxes, runs, shapes, texts } => {
+                    InlineItem::Block { box_idx, style, width, height, x: ox, y: oy, off_y, boxes, runs, shapes, texts } => {
                         let bx = cursor + li.x_offset;
                         let valign = l.boxes[box_idx].node
                             .and_then(|n| declared_string(dom, sheets, n, "vertical-align"))
@@ -1796,7 +1871,7 @@ fn layout_children(
                             "top" => *y,
                             "bottom" => *y + line.height - height,
                             _ => *y + (line.height - height) * 0.5,
-                        } + style.margin.top;
+                        } + style.margin.top + off_y;
                         let dx = bx - ox;
                         let dy = by - oy;
                         l.boxes[box_idx].x = bx;
@@ -2025,8 +2100,10 @@ fn layout_children(
                 let extra_h = if box_sizing == "content-box" {
                     style.padding.vertical() + style.border_width.vertical()
                 } else { 0.0 };
+                let ratio_h = aspect_height(dom, sheets, child, box_width);
                 let final_h = style.height.or(declared_height)
                     .map(|v| v + extra_h)
+                    .or(ratio_h)
                     .unwrap_or(h + style.padding.vertical() + style.border_width.vertical())
                     .max(1.0);
                 l.boxes[idx].height = final_h;
@@ -2337,7 +2414,7 @@ fn collect_inline(
                 collect_svg(l, dom, node, 0.0, 0.0, w, h);
                 items.push(InlineItem::Block {
                     box_idx: idx, style: style.clone(), width: w, height: h,
-                    x: 0.0, y: 0.0, boxes: box_start..l.boxes.len(), runs: run_start..l.runs.len(),
+                    x: 0.0, y: 0.0, off_y: 0.0, boxes: box_start..l.boxes.len(), runs: run_start..l.runs.len(),
                     shapes: shape_start..l.svg_shapes.len(), texts: text_start..l.svg_texts.len(),
                 });
                 return;
@@ -2347,7 +2424,7 @@ fn collect_inline(
                 let (control_idx, runs) = make_control_box(l, dom, sheets, node, &style, 0.0, 0.0, w, h);
                 items.push(InlineItem::Block {
                     box_idx: control_idx, style: style.clone(), width: w, height: h,
-                    x: 0.0, y: 0.0, boxes: control_idx + 1..l.boxes.len(), runs,
+                    x: 0.0, y: 0.0, off_y: 0.0, boxes: control_idx + 1..l.boxes.len(), runs,
                     shapes: 0..0, texts: 0..0,
                 });
                 return;
@@ -2376,9 +2453,27 @@ fn collect_inline(
                     node,
                     rendering: declared_string(dom, sheets, node, "image-rendering")
                         .unwrap_or_default(),
+                    position: declared_string(dom, sheets, node, "object-position").unwrap_or_default(),
                 });
             }
             let (w, h) = atomic_size(dom, sheets, node, &style, available);
+            let mut image_off_y = 0.0f32;
+            if dom.tag(node) == Some("img")
+                && declared_string(dom, sheets, node, "object-fit").as_deref() == Some("contain") {
+                let slot = declared_len(dom, sheets, node, "height", style.font_size)
+                    .or(style.height)
+                    .or_else(|| dom.attr(node, "height").and_then(|v| v.parse().ok()))
+                    .unwrap_or(90.0);
+                let pos = declared_string(dom, sheets, node, "object-position").unwrap_or_default();
+                let factor = match pos.as_str() {
+                    "top" => 0.0,
+                    "bottom" => 1.0,
+                    p => p.strip_suffix('%').and_then(|v| v.parse::<f32>().ok())
+                        .map(|n| (n / 100.0).clamp(0.0, 1.0))
+                        .unwrap_or(0.5),
+                };
+                image_off_y = (slot - h) * factor;
+            }
             let idx = l.push_box(Box {
                 node: Some(node), x: 0.0, y: 0.0, width: w, height: h,
                 style: style.clone(), children: Vec::new(), runs: Vec::new(), z_index: 0,
@@ -2392,7 +2487,7 @@ fn collect_inline(
             }
             items.push(InlineItem::Block {
                 box_idx: idx, style: style.clone(), width: w,
-                height: l.boxes[idx].height, x: 0.0, y: 0.0,
+                height: l.boxes[idx].height, x: 0.0, y: 0.0, off_y: image_off_y,
                 boxes: box_start..l.boxes.len(), runs: run_start..l.runs.len(),
                 shapes: 0..0, texts: 0..0,
             });
@@ -2435,6 +2530,7 @@ fn atomic_size(dom: &Dom, sheets: &[Stylesheet], node: NodeId, style: &ComputedS
         .unwrap_or_else(|| measure_styled(&dom.text_content(node), style.font_size, style.font_weight >= 600)
             + style.padding.horizontal());
     let h = style.height.or_else(|| attr_dim("height"))
+        .or_else(|| aspect_height(dom, sheets, node, w))
         .unwrap_or_else(|| line_height(style) + style.padding.vertical());
     (w.max(1.0), h.max(1.0))
 }
@@ -2491,6 +2587,7 @@ fn wrap_inline(items: &[InlineItem], max_width: f32, break_all: bool, hyphens: b
                                     item: InlineItem::Text { node: *node, text: part, style: style.clone() },
                                     x_offset: 0.0, advance: pw,
                                 });
+                                height = height.max(lh);
                                 finish(&mut lines, &mut current, &mut width, &mut height);
                             }
                             chunk.push(ch);
@@ -2988,6 +3085,83 @@ mod tests {
         assert_eq!(cells.len(), 2);
         assert!(cells[1].x - cells[0].x - cells[0].width >= 7.0,
             "border-spacing missing: {} {} {}", cells[0].x, cells[0].width, cells[1].x);
+    }
+
+    #[test]
+    fn flex_wrap_creates_multiple_rows() {
+        let sheets = vec![ferrum_css::parse(
+            ".row{display:flex;flex-wrap:wrap;gap:8px;width:120px;height:100px;align-content:center}\
+             .row div{width:50px;height:20px}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='row'><div>a</div><div>b</div><div>c</div></div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let items: Vec<&Box> = l.boxes.iter()
+            .filter(|b| b.node.is_some_and(|n| dom.tag(n) == Some("div") && dom.attr(n, "class").is_none()))
+            .collect();
+        assert_eq!(items.len(), 3);
+        assert!(items[0].y == items[1].y && items[2].y > items[0].y, "third item should wrap");
+        let row = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.attr(n, "class") == Some("row"))).unwrap();
+        assert!(items[0].y > row.y + 4.0, "align-content:center should offset the rows");
+    }
+
+    #[test]
+    fn aspect_ratio_sets_height() {
+        let sheets = vec![ferrum_css::parse(".box{width:100px;aspect-ratio:2 / 1}")];
+        let dom = ferrum_html::parse("<html><body><div class='box'>x</div></body></html>");
+        let l = layout(&dom, &sheets, 300.0);
+        let box_ = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.attr(n, "class") == Some("box"))).unwrap();
+        assert!((box_.height - 50.0).abs() < 1.0, "aspect-ratio height: {}", box_.height);
+    }
+
+    #[test]
+    fn object_position_offsets_contained_image() {
+        let dom = ferrum_html::parse(
+            "<html><body><div><img width='60' height='45' style='width:100px;height:80px;object-fit:contain;object-position:bottom' src='x'></div></body></html>",
+        );
+        let l = layout(&dom, &[], 300.0);
+        let img = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.tag(n) == Some("img"))).unwrap();
+        assert!(img.y > 10.0, "object-position:bottom should push the image: {}", img.y);
+        assert!(l.image_hints.iter().any(|h| h.position == "bottom"));
+    }
+
+    #[test]
+    fn long_urls_break_without_destroying_short_words() {
+        let sheets = vec![ferrum_css::parse(".n{width:100px}")];
+        let dom = ferrum_html::parse(
+            "<html><body><div class='n'>https://example.com/очень/длинный/путь/к/странице</div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        let runs: Vec<&Run> = l.runs.iter().filter(|r| !r.text.trim().is_empty()).collect();
+        assert!(runs.len() > 2, "long URL should wrap into several runs");
+        assert!(runs.iter().all(|r| r.width <= 101.0), "runs must stay inside the box");
+    }
+
+    #[test]
+    fn select_renders_only_the_selected_option() {
+        let dom = ferrum_html::parse(
+            "<html><body><select><option>English (en-US)</option><option selected>Русский</option><option>日本語</option></select></body></html>",
+        );
+        let l = layout(&dom, &[], 400.0);
+        let texts: Vec<&str> = l.runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains("Русский")));
+        assert!(!texts.iter().any(|t| t.contains("English") || t.contains("日本語")));
+        let control = l.boxes.iter().find(|b| b.node.is_some_and(|n| dom.tag(n) == Some("select"))).unwrap();
+        assert!(control.width < 220.0, "select must not size to all options: {}", control.width);
+    }
+
+    #[test]
+    fn clipped_hidden_label_is_skipped() {
+        let sheets = vec![ferrum_css::parse(
+            ".hidden{clip:rect(0 0 0 0);height:1px;position:absolute;width:1px}",
+        )];
+        let dom = ferrum_html::parse(
+            "<html><body><label class='hidden'>Language</label><div>visible</div></body></html>",
+        );
+        let l = layout(&dom, &sheets, 300.0);
+        assert!(!l.runs.iter().any(|r| r.text.contains("Language")));
+        assert!(l.runs.iter().any(|r| r.text.contains("visible")));
     }
 
     #[test]

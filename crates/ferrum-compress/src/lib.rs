@@ -3,6 +3,8 @@
 
 use std::sync::OnceLock;
 
+pub mod stream;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompressError {
     BadHeader,
@@ -11,6 +13,10 @@ pub enum CompressError {
     BadDistance,
     Checksum,
     Truncated,
+    /// Decoded output would exceed the caller's ceiling ( decompression bomb).
+    LimitExceeded,
+    /// Codec or feature is not available.
+    Unsupported(String),
 }
 
 impl std::fmt::Display for CompressError {
@@ -99,6 +105,15 @@ pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, CompressError> {
+    inflate_inner(data, usize::MAX)
+}
+
+/// [`inflate`] with a hard ceiling on decoded bytes.
+pub fn inflate_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, CompressError> {
+    inflate_inner(data, limit)
+}
+
+fn inflate_inner(data: &[u8], limit: usize) -> Result<Vec<u8>, CompressError> {
     let mut br = BitReader::new(data);
     let mut out = Vec::with_capacity(data.len().saturating_mul(2).min(1 << 20));
     loop {
@@ -112,12 +127,15 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, CompressError> {
                 if (len ^ 0xffff) != nlen {
                     return Err(CompressError::BadBlock);
                 }
+                if out.len().checked_add(len).map_or(true, |n| n > limit) {
+                    return Err(CompressError::LimitExceeded);
+                }
                 out.extend_from_slice(br.read_bytes(len)?);
             }
-            1 => inflate_codes(&mut br, &mut out, fixed_litlens(), fixed_dists())?,
+            1 => inflate_codes(&mut br, &mut out, fixed_litlens(), fixed_dists(), limit)?,
             2 => {
                 let (lit, dist) = dynamic_tables(&mut br)?;
-                inflate_codes(&mut br, &mut out, &lit, &dist)?;
+                inflate_codes(&mut br, &mut out, &lit, &dist, limit)?;
             }
             _ => return Err(CompressError::BadBlock),
         }
@@ -129,6 +147,15 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, CompressError> {
 }
 
 pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, CompressError> {
+    gunzip_inner(data, usize::MAX)
+}
+
+/// [`gunzip`] with a hard ceiling on decoded bytes.
+pub fn gunzip_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, CompressError> {
+    gunzip_inner(data, limit)
+}
+
+fn gunzip_inner(data: &[u8], limit: usize) -> Result<Vec<u8>, CompressError> {
     if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
         return Err(CompressError::BadHeader);
     }
@@ -156,20 +183,29 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, CompressError> {
         pos += 2;
     }
     if pos + 8 > data.len() { return Err(CompressError::Truncated); }
-    let out = inflate(&data[pos..data.len() - 8])?;
+    let out = inflate_inner(&data[pos..data.len() - 8], limit)?;
     let want_crc = u32::from_le_bytes(data[data.len() - 8..data.len() - 4].try_into().unwrap());
     if crc32(&out) != want_crc { return Err(CompressError::Checksum); }
     Ok(out)
 }
 
 pub fn unzlib(data: &[u8]) -> Result<Vec<u8>, CompressError> {
+    unzlib_inner(data, usize::MAX)
+}
+
+/// [`unzlib`] with a hard ceiling on decoded bytes.
+pub fn unzlib_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, CompressError> {
+    unzlib_inner(data, limit)
+}
+
+fn unzlib_inner(data: &[u8], limit: usize) -> Result<Vec<u8>, CompressError> {
     if data.len() < 6 || (data[0] & 0x0f) != 8 || ((data[0] as u16 * 256 + data[1] as u16) % 31) != 0 {
         return Err(CompressError::BadHeader);
     }
     if data[1] & 0x20 != 0 {
         return Err(CompressError::BadHeader); // preset dictionary is not available
     }
-    let out = inflate(&data[2..data.len() - 4])?;
+    let out = inflate_inner(&data[2..data.len() - 4], limit)?;
     let want = u32::from_be_bytes(data[data.len() - 4..].try_into().unwrap());
     if adler32(&out) != want { return Err(CompressError::Checksum); }
     Ok(out)
@@ -367,10 +403,11 @@ fn append_match(out: &mut Vec<u8>, distance: usize, len: usize) -> Result<(), Co
     Ok(())
 }
 
-fn inflate_codes(br: &mut BitReader<'_>, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman) -> Result<(), CompressError> {
+fn inflate_codes(br: &mut BitReader<'_>, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman, limit: usize) -> Result<(), CompressError> {
     loop {
         let sym = lit.decode(br)? as usize;
         if sym < 256 {
+            if out.len() >= limit { return Err(CompressError::LimitExceeded); }
             out.push(sym as u8);
         } else if sym == 256 {
             return Ok(());
@@ -380,6 +417,9 @@ fn inflate_codes(br: &mut BitReader<'_>, out: &mut Vec<u8>, lit: &Huffman, dist:
             let ds = dist.decode(br)? as usize;
             if ds >= 30 { return Err(CompressError::BadDistance); }
             let distance = DBASE[ds] + br.bits(DEXT[ds])? as usize;
+            if out.len().checked_add(len).map_or(true, |n| n > limit) {
+                return Err(CompressError::LimitExceeded);
+            }
             append_match(out, distance, len)?;
         } else {
             return Err(CompressError::BadBlock);

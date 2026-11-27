@@ -1,6 +1,11 @@
 //! Codec dispatch: images, PCM WAV, MP3 (via ffmpeg), and video posters.
 
 use ferrum_image::{Image, decode as decode_image};
+pub mod container;
+pub use container::{
+    OpusInfo, VideoCodec, VideoInfo, cover_art, find_bytes, mjpeg_poster, mp4_info,
+    native_poster, opus_info, video_info, webm_info,
+};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -175,6 +180,42 @@ fn finish_command(mut child: Child, limit: usize) -> Result<CommandOut, CodecErr
     Ok(CommandOut { stdout: bytes, stderr, ok: status.success() })
 }
 
+/// ffmpeg on some rolling distributions is built against a newer libjxl than
+/// the one installed. Provide compatibility symlinks in a private temp dir so
+/// the fallback decoder works without touching system libraries.
+fn ffmpeg_command() -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    let mut paths: Vec<PathBuf> = std::env::var_os("LD_LIBRARY_PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let dir = std::env::temp_dir().join(format!("ferrum-codec-libs-{}", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_ok() {
+        for (available, wanted) in [
+            ("libjxl.so.0.13", "libjxl.so.0.12"),
+            ("libjxl_threads.so.0.13", "libjxl_threads.so.0.12"),
+        ] {
+            let target = dir.join(wanted);
+            if target.exists() || target.symlink_metadata().is_ok() { continue; }
+            for base in ["/usr/lib", "/usr/local/lib", "/lib"] {
+                let source = Path::new(base).join(available);
+                if source.exists() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::symlink;
+                        let _ = symlink(&source, &target);
+                    }
+                    break;
+                }
+            }
+        }
+        paths.push(dir);
+    }
+    if !paths.is_empty() {
+        if let Some(joined) = std::env::join_paths(paths).ok() { cmd.env("LD_LIBRARY_PATH", joined); }
+    }
+    cmd
+}
+
 fn ffmpeg_error(context: &str, out: &CommandOut) -> CodecError {
     let detail = out.stderr.trim();
     if detail.is_empty() { CodecError::Decode(context.into()) }
@@ -190,7 +231,7 @@ pub fn decode_audio_ffmpeg(data: &[u8]) -> Result<Audio, CodecError> {
         return Err(CodecError::Decode("no valid MP3 frames".into()));
     }
     let path = TempPath::new(data)?;
-    let child = Command::new("ffmpeg")
+    let child = ffmpeg_command()
         .args(["-nostdin", "-v", "error", "-i"]).arg(path.as_ref())
         .args(["-f", "s16le", "-acodec", "pcm_s16le", "-ac", "2", "-ar", "44100", "pipe:1"])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
@@ -210,7 +251,7 @@ pub fn decode_video_ffmpeg(data: &[u8], max_frames: usize) -> Result<Video, Code
     let mut frames = Vec::new();
     let mut last_error = String::new();
     for i in 0..max_frames {
-        let child = Command::new("ffmpeg")
+        let child = ffmpeg_command()
             .args(["-nostdin", "-v", "error", "-ss", &i.to_string(), "-i"]).arg(path.as_ref())
             .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"])
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
@@ -244,6 +285,13 @@ pub fn poster_frame(poster: &[u8], width: usize, height: usize) -> Result<Video,
 
 /// Video decode with an image fallback for broken or undecodable files.
 pub fn decode_video_with_poster(data: &[u8], poster: Option<&[u8]>, max_frames: usize) -> Result<Video, CodecError> {
+    // Container cover art is decoded natively: no external process needed.
+    if let Some(native) = native_poster(data) { return native; }
+    if let Some(poster) = mjpeg_poster(data) {
+        if let Ok(img) = poster {
+            return Ok(Video { width: img.width, height: img.height, frames: vec![img] });
+        }
+    }
     match decode_video_ffmpeg(data, max_frames) {
         Ok(video) => Ok(video),
         Err(err) => match poster {
@@ -267,7 +315,7 @@ pub fn decode_video_stream_with_poster<R: Read>(reader: R, poster: Option<&[u8]>
 
 /// Feed a reader straight into ffmpeg's stdin; no full input buffer is kept.
 pub fn decode_audio_pipe<R: Read + Send + 'static>(mut reader: R) -> Result<Audio, CodecError> {
-    let mut child = Command::new("ffmpeg")
+    let mut child = ffmpeg_command()
         .args(["-v", "error", "-i", "pipe:0", "-f", "s16le", "-acodec", "pcm_s16le",
                "-ac", "2", "-ar", "44100", "pipe:1"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()

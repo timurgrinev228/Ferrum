@@ -2,8 +2,13 @@
 
 use ferrum_compress as compress;
 
+mod apng;
 mod gif;
 mod jpeg;
+pub mod metadata;
+
+pub use apng::{Animation, AnimationFrame, decode_animation};
+pub use metadata::{Metadata, apply_orientation, decode_oriented, parse_metadata};
 
 /// Hard ceiling for a single decoded dimension. Keeps hostile headers from
 /// turning a tiny file into a multi-gigabyte allocation.
@@ -67,8 +72,28 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image, ImageError> { jpeg::decode(data
 
 pub fn decode_gif(data: &[u8]) -> Result<Image, ImageError> { gif::decode(data) }
 
-pub fn decode_webp(_data: &[u8]) -> Result<Image, ImageError> {
-    Err(ImageError::Unsupported("WebP decoding is not implemented (no external codecs)".into()))
+/// WebP is sniffed carefully before rejecting it: callers get a precise
+/// reason instead of a generic "unknown format" error. VP8 lossy and VP8X
+/// containers (including animated WebP) are recognised but not decoded.
+pub fn decode_webp(data: &[u8]) -> Result<Image, ImageError> {
+    if data.len() < 16 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return Err(ImageError::Parse("bad WebP container".into()));
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= data.len() {
+        let fourcc = &data[pos..pos + 4];
+        let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let end = pos + 8 + len + (len & 1);
+        if end > data.len() { return Err(ImageError::Parse("truncated WebP chunk".into())); }
+        match fourcc {
+            b"VP8 " => return Err(ImageError::Unsupported("WebP VP8 lossy requires a dedicated decoder".into())),
+            b"VP8L" => return Err(ImageError::Unsupported("WebP VP8L lossless requires a dedicated decoder".into())),
+            b"VP8X" => return Err(ImageError::Unsupported("WebP VP8X (extended/animated) is not decoded".into())),
+            _ => {}
+        }
+        pos = end;
+    }
+    Err(ImageError::Unsupported("WebP has no image chunk".into()))
 }
 
 fn be32(b: &[u8]) -> usize { u32::from_be_bytes(b.try_into().unwrap()) as usize }

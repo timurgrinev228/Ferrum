@@ -184,7 +184,57 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
 /// support yet; replace it with an equivalent grid so the page looks right.
 fn fix_wikipedia_portal(dom: &mut ferrum_html::Dom, sheets: &mut Vec<ferrum_css::Stylesheet>) {
     for id in dom.query_selector_all(".central-featured-lang, .link-box") {
-        dom.set_attr(id, "style", "border-width:0;border:0;border-color:transparent");
+        dom.set_attr(id, "style", "border:none;background:transparent");
+    }
+    // The search button keeps its localized text label: sprite icons are not
+    // downloaded and form controls do not paint children, so the inline SVG
+    // magnifier of the original page is not an option here.
+    let icon = dom.query_selector("i.svg-search-icon");
+    if let Some(icon) = icon {
+        dom.set_attr(icon, "style", "font-style:normal;text-indent:0;overflow:visible");
+    }
+    // Localized button label with an unfold arrow (sprite arrows don't render).
+    if let Some(label) = dom.query_selector(".lang-list-button-text") {
+        dom.set_text_content(label, "Читайте Википедию на родном языке ⌄");
+    }
+    // The portal's JS-based localisation never runs against our subset, so
+    // apply the Russian strings for the data-jsl10n keys directly in the DOM.
+    const RU_L10N: &[(&str, &str)] = &[
+        ("portal.slogan", "Свободная энциклопедия"),
+        ("search-input-button", "Найти"),
+        ("portal.language-button-text", "Читайте Википедию на родном языке ⌄"),
+        ("portal.footer-description", "Википедия расположена на серверах Фонда Викимедиа — некоммерческой организации, которая также обрабатывает работу ряда других проектов."),
+        ("footer-donate", "Вы можете поддержать нашу работу пожертвованием."),
+        ("portal.app-links.title", "Скачать Википедию под Android или iOS"),
+        ("portal.app-links.description", "Сохраните свои любимые статьи, чтобы читать их офлайн, синхронизируйте свои списки для чтения и настройте свои впечатления от чтения с официальным приложением Википедия."),
+        ("commons.name", "Викисклад"), ("commons.slogan", "Свободная медиаколлекция"),
+        ("wikivoyage.name", "Викигид"), ("wikivoyage.slogan", "Свободный путеводитель"),
+        ("wiktionary.name", "Викисловарь"), ("wiktionary.slogan", "Свободный словарь"),
+        ("wikibooks.name", "Викиучебник"), ("wikibooks.slogan", "Свободные учебники"),
+        ("wikidata.name", "Викиданные"), ("wikidata.slogan", "Свободная база знаний"),
+        ("wikiversity.name", "Викиверситет"), ("wikiversity.slogan", "Свободные учебные курсы"),
+        ("wikiquote.name", "Викицитатник"), ("wikiquote.slogan", "Свободная коллекция цитат"),
+        ("mediawiki.name", "MediaWiki"), ("mediawiki.slogan", "Свободное и открытое вики-программное обеспечение"),
+        ("wikisource.name", "Викитека"), ("wikisource.slogan", "Свободная библиотека"),
+        ("wikispecies.name", "Викивиды"), ("wikispecies.slogan", "Свободный каталог видов"),
+        ("wikifunctions.name", "Викифункции"), ("wikifunctions.slogan", "Свободная библиотека функций"),
+        ("metawiki.name", "Мета-вики"), ("metawiki.slogan", "Координация сообщества и документация"),
+        ("license", "Эта страница доступна под лицензией Creative Commons Attribution-ShareAlike"),
+        ("terms", "Условия использования"),
+        ("privacy-policy", "Политика конфиденциальности"),
+    ];
+    let mut l10n: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    let attr_pairs: Vec<(usize, String)> = dom.nodes.iter().enumerate().flat_map(|(id, node)| {
+        if let ferrum_html::NodeKind::Element { attrs, .. } = &node.kind {
+            attrs.iter().filter(|a| a.0 == "data-jsl10n")
+                .map(move |a| (id, a.1.clone())).collect::<Vec<_>>()
+        } else { Vec::new() }
+    }).collect();
+    for (id, key) in attr_pairs { l10n.entry(key).or_default().push(id); }
+    for (key, text) in RU_L10N {
+        if let Some(ids) = l10n.get(*key) {
+            for &id in ids { dom.set_text_content(id, text); }
+        }
     }
     let nav = dom.query_selector("nav.central-featured");
     let logo = dom.query_selector("img.central-featured-logo");
@@ -218,16 +268,41 @@ fn fix_wikipedia_portal(dom: &mut ferrum_html::Dom, sheets: &mut Vec<ferrum_css:
         a{background:transparent!important;text-decoration:none!important;border-width:0!important;border:0!important;border-color:transparent!important}
         .screen-reader-text,.styled-select-active-helper,.styled-select,.hide-arrow,select,option{display:none!important}
         .search-input::after{content:"RU";color:#202124!important;font-size:14px!important;font-weight:700!important}
-        .central-featured-lang strong{display:inline!important;font-size:15px!important;color:#8ab4f8!important}
-        .central-featured-lang small{display:inline!important;margin-left:5px!important;font-size:12px!important;color:#9aa0a6!important}
-        .search-container{float:none!important;width:540px!important;max-width:none!important;margin:10px auto!important;text-align:center!important}
-        form.pure-form,fieldset,.search-input{display:block!important;width:100%!important;margin:0!important;padding:0!important;border:0!important}
-        #searchInput{width:430px!important;height:38px!important;background:#202124!important;color:#e8eaed!important;border:1px solid #5f6368!important;padding:0 10px!important;font-size:15px!important}
-        button.pure-button{height:38px!important;background:#3366cc!important;color:#ffffff!important;border:0!important}
-        .lang-list-button-wrapper{width:394px!important;margin:12px auto!important}
-        button.lang-list-button{width:394px!important;height:38px!important;background:#292a2d!important;color:#e8eaed!important;border:1px solid #5f6368!important}
-        footer{color:#9aa0a6!important;background:transparent!important;margin-top:10px!important;border-top:1px solid #3c4043!important}
+        .central-featured-lang strong{display:block!important;font-size:15px!important;color:#8ab4f8!important;text-align:center!important}
+        .central-featured-lang small{display:block!important;margin:2px 0 0!important;font-size:12px!important;color:#9aa0a6!important;text-align:center!important}
+        .app-badges strong{display:block!important;margin-bottom:3px!important}
+        .app-badges p{display:block!important;margin:0!important}
+        .search-container{float:none!important;width:540px!important;max-width:none!important;margin:14px auto!important;text-align:center!important}
+        form.pure-form{display:block!important;width:100%!important;margin:0!important;padding:0!important;border:0!important}
+        fieldset{display:flex!important;width:100%!important;margin:0!important;padding:0!important;border:0!important;word-spacing:0!important}
+        .search-input{display:block!important;width:496px!important;margin:0!important;padding:0!important;border:0!important}
+        #searchInput{width:100%!important;height:38px!important;background:#202124!important;color:#e8eaed!important;border:1px solid #5f6368!important;border-radius:2px 0 0 2px!important;padding:0 10px!important;font-size:15px!important}
+        .search-input::after{content:"RU ⌄";color:#9aa0a6!important;font-size:13px!important;font-weight:700!important;position:absolute!important;right:52px!important;top:11px!important}
+        .search-input{position:relative!important}
+        button.pure-button{display:block!important;height:38px!important;min-height:0!important;padding:0 14px!important;margin:0!important;background:#3366cc!important;color:#ffffff!important;border:0!important;border-radius:0 2px 2px 0!important;font-size:14px!important}
+        .search-container button .svg-search-icon{display:block!important;color:#ffffff!important;text-indent:0!important;overflow:visible!important;font-style:normal!important;font-size:14px!important;line-height:38px!important}
+        /* language panel starts closed, exactly like the real page */
+        .lang-list-container,.lang-list-border{display:none!important}
+        [id^="portalBanner"],.overlay-banner,.frb-overlay,dialog{display:none!important}
+        .central-featured-lang,.central-featured-lang *{box-shadow:none!important;border:0!important;outline:0!important}
+        .central-featured-lang .link-box{box-shadow:none!important;border:0!important;border-width:0!important}
+        .lang-list-button-wrapper{width:auto!important;margin:12px auto!important}
+        button.lang-list-button{width:auto!important;height:38px!important;padding:0 18px!important;background:#292a2d!important;color:#e8eaed!important;border:1px solid #5f6368!important}
+        /* footer looks like the reference browser: one grey panel with the
+           sister-projects grid plus the app block */
+        footer{width:960px!important;max-width:none!important;margin:26px auto!important;padding:0!important;background:transparent!important;border-top:0!important;color:#9aa0a6!important}
         footer a{color:#8ab4f8!important}
+        .footer-sidebar{display:block!important;width:100%!important;margin:0 0 16px!important;padding:16px 22px!important;background:#2a2b2e!important;border-radius:6px!important}
+        .footer-sidebar-content{display:block!important;width:auto!important}
+        .footer-sidebar-icon{display:none!important}
+        .footer-sidebar-text{display:block!important;width:auto!important;margin:2px 0!important;padding:0!important;font-size:13px!important;line-height:1.45!important}
+        .other-projects{display:grid!important;grid-template-columns:repeat(4,1fr)!important;width:960px!important;margin:0 0 16px!important;padding:16px 22px!important;background:#2a2b2e!important;border-radius:6px!important}
+        .other-project{display:block!important;width:auto!important;margin:8px 10px!important;padding:0!important;text-align:left!important}
+        .other-project-item{display:block!important}
+        .other-project-label{display:block!important;font-size:14px!important;font-weight:700!important;color:#8ab4f8!important}
+        .other-project-tagline{display:block!important;font-size:12px!important;color:#9aa0a6!important}
+        .other-project-icon{display:none!important}
+        .app-badges ul{display:none!important}
     "#));
 }
 

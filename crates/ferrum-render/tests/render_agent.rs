@@ -44,6 +44,9 @@ fn kerning_is_applied_when_measuring() {
 
 #[test]
 fn subpixel_mode_keeps_coloured_edge_coverage() {
+    // Subpixel AA is opt-in since its RGB blit loses thin glyphs on dark
+    // backgrounds; the mode itself must still produce fringed text when
+    // explicitly requested.
     let gray = draw("Привет", 18.0, false);
     let lcd = draw("Привет", 18.0, true);
     let g = fringes(&gray);
@@ -51,10 +54,19 @@ fn subpixel_mode_keeps_coloured_edge_coverage() {
     assert!(ink(&lcd) > 50, "subpixel pass drew no text");
     assert!(s > 0, "subpixel raster has no RGB fringe");
     assert!(s > g, "subpixel fringe {s} should exceed grayscale fringe {g}");
-    if std::env::var_os("FERRUM_SUBPIXEL").is_none() {
-        assert!(has_subpixel_antialiasing(12.0));
-        assert!(!has_subpixel_antialiasing(64.0));
+    unsafe {
+        std::env::set_var("FERRUM_SUBPIXEL", "1");
     }
+    assert!(has_subpixel_antialiasing(12.0));
+    assert!(has_subpixel_antialiasing(64.0));
+    unsafe {
+        std::env::set_var("FERRUM_SUBPIXEL", "0");
+    }
+    assert!(!has_subpixel_antialiasing(12.0));
+    unsafe {
+        std::env::remove_var("FERRUM_SUBPIXEL");
+    }
+    assert!(!has_subpixel_antialiasing(12.0));
 }
 
 #[test]

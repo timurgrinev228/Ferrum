@@ -214,6 +214,9 @@ impl Client {
 
     pub fn request(&mut self, req: Request) -> Result<Response, HttpError> {
         let mut current = req;
+        // A real browser always sends content negotiation headers; without
+        // Accept-Language many sites serve the English variant of their UI.
+        current.headers.set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8");
         for _ in 0..=self.max_redirects {
             let response = self.request_once(&current)?;
             if matches!(response.status, 301 | 302 | 303 | 307 | 308) {

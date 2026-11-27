@@ -16,6 +16,7 @@ const GLYPH_CACHE_CAP: usize = 4096;
 const AUX_CACHE_CAP: usize = 8192;
 /// Subpixel coverage is kept for UI sizes; larger runs use grayscale to avoid
 /// coloured fringing on high-DPI panels.
+#[allow(dead_code)] // retained for the opt-in subpixel mode
 const SUBPIXEL_MAX_PX: f32 = 32.0;
 
 pub fn rgba(c: u32) -> [u8; 4] { [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8] }
@@ -200,10 +201,14 @@ pub fn glyph_cache_stats() -> (usize, usize, u64, u64) {
 /// Whether the default `Raster::text` path uses LCD subpixel coverage.
 /// `FERRUM_SUBPIXEL=0|off|false` forces grayscale; otherwise it is enabled
 /// only up to `SUBPIXEL_MAX_PX`.
+/// Subpixel AA is opt-in (`FERRUM_SUBPIXEL=1`): the RGB-coverage blit loses
+/// thin glyphs (i, u, diacritics) on dark backgrounds at several sizes, so
+/// grayscale coverage is the safe default.
 pub fn has_subpixel_antialiasing(size: f32) -> bool {
+    let _ = size;
     match std::env::var("FERRUM_SUBPIXEL") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
-        Err(_) => quantize(size) <= SUBPIXEL_MAX_PX,
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
+        Err(_) => false,
     }
 }
 

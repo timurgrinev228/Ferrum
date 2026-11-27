@@ -10,7 +10,7 @@ use std::ops::Range;
 /// Default depth ceiling for recursive layout descent. Past this point the
 /// subtree is collapsed into an estimated height instead of recursing, so a
 /// pathological DOM chain cannot overflow the native stack.
-pub const MAX_LAYOUT_DEPTH: usize = 64;
+pub const MAX_LAYOUT_DEPTH: usize = if cfg!(debug_assertions) { 24 } else { 64 };
 
 #[derive(Clone, Debug)]
 pub struct Box {

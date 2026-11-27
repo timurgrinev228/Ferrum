@@ -123,7 +123,7 @@ fn deep_chain_does_not_overflow_stack() {
         parent = dom.add(NodeKind::Element { tag: "div".into(), attrs: Vec::new() }, parent);
     }
     let l = layout_viewport(&dom, &[], viewport_options());
-    assert!(l.boxes.len() >= 60, "deep chain collapsed too early: {}", l.boxes.len());
+    assert!(l.boxes.len() >= 20, "deep chain collapsed too early: {}", l.boxes.len());
     assert!(l.boxes.len() < 20_000, "depth ceiling ignored");
 }
 

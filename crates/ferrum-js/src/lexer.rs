@@ -1,7 +1,7 @@
 //! JavaScript lexer: identifiers, numbers, strings, templates and punctuators.
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Kind { Ident, Num, Str, Template, Punct, Eof, Regex }
+pub enum Kind { Ident, Num, BigInt, Str, Template, Punct, Eof, Regex }
 
 #[derive(Clone, Debug)]
 pub struct Token { pub kind: Kind, pub text: String, pub num: f64, pub flags: String }
@@ -43,9 +43,15 @@ pub fn lex(src: &str) -> Vec<Token> {
             if c == b'0' && matches!(b.get(i + 1), Some(b'x') | Some(b'X')) {
                 i += 2;
                 while i < b.len() && b[i].is_ascii_hexdigit() { i += 1; }
+                let big = b.get(i) == Some(&b'n');
+                if big { i += 1; }
                 let text = String::from_utf8_lossy(&b[start..i]).into_owned();
-                let num = u64::from_str_radix(&text[2..], 16).unwrap_or(0) as f64;
-                out.push(Token { kind: Kind::Num, text, num, flags: String::new() });
+                if big {
+                    out.push(Token { kind: Kind::BigInt, text: text.trim_end_matches('n').into(), num: 0.0, flags: String::new() });
+                } else {
+                    let num = u64::from_str_radix(&text[2..], 16).unwrap_or(0) as f64;
+                    out.push(Token { kind: Kind::Num, text, num, flags: String::new() });
+                }
                 continue;
             }
             while i < b.len() && b[i].is_ascii_digit() { i += 1; }
@@ -55,9 +61,15 @@ pub fn lex(src: &str) -> Vec<Token> {
                 if matches!(b.get(i), Some(b'+') | Some(b'-')) { i += 1; }
                 while i < b.len() && b[i].is_ascii_digit() { i += 1; }
             }
+            let big = b.get(i) == Some(&b'n');
+            if big { i += 1; }
             let text = String::from_utf8_lossy(&b[start..i]).into_owned();
-            let num = text.parse().unwrap_or(0.0);
-            out.push(Token { kind: Kind::Num, text, num, flags: String::new() });
+            if big {
+                out.push(Token { kind: Kind::BigInt, text: text.trim_end_matches('n').into(), num: 0.0, flags: String::new() });
+            } else {
+                let num = text.trim_end_matches('n').parse().unwrap_or(0.0);
+                out.push(Token { kind: Kind::Num, text, num, flags: String::new() });
+            }
             continue;
         }
         if c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80 {
@@ -136,7 +148,7 @@ pub fn lex(src: &str) -> Vec<Token> {
             "===", "!==", ">>>", "**=", "<<=", ">>=", "&&=", "||=", "??=", "?.",
             "==", "!=", "<=", ">=", "&&", "||", "??", "=>", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
             "<<", ">>", "**", "...",
-            "+", "-", "*", "/", "%", "=", "<", ">", "!", "~", "?", ":", ";", ",", ".", "(", ")", "{", "}", "[", "]", "&", "|", "^",
+            "+", "-", "*", "/", "%", "=", "<", ">", "!", "~", "?", ":", ";", ",", ".", "(", ")", "{", "}", "[", "]", "&", "|", "^", "#", "@",
         ];
         let rest = &src[i..];
         let op = OPS.iter().find(|o| rest.starts_with(**o)).copied().unwrap_or("");

@@ -41,9 +41,18 @@ impl Parser {
         Ok(out)
     }
     fn statement(&mut self) -> PResult<Stmt> {
+        let mut decorators = Vec::new();
+        while self.is("@") { self.pos += 1; decorators.push(self.ident()?); }
+        let mut stmt = self.statement_body()?;
+        if !decorators.is_empty() {
+            if let Stmt::Class { decorators: ref mut d, .. } = stmt { *d = decorators; }
+        }
+        Ok(stmt)
+    }
+    fn statement_body(&mut self) -> PResult<Stmt> {
         if self.eat(";") { return Ok(Stmt::Empty); }
         if self.is("{") { return Ok(Stmt::Block(self.block()?)); }
-        if matches!(self.cur().kind, Kind::Str | Kind::Num | Kind::Template | Kind::Regex) {
+        if matches!(self.cur().kind, Kind::Str | Kind::Num | Kind::BigInt | Kind::Template | Kind::Regex) {
             let e = self.expr(0)?; self.eat(";"); return Ok(Stmt::Expr(e));
         }
         match self.cur().text.as_str() {
@@ -64,6 +73,8 @@ impl Parser {
                 else { Ok(Stmt::Function { name, params, body }) }
             }
             "class" => self.class_stmt(),
+            "import" if !matches!(self.toks.get(self.pos + 1).map(|t| t.text.as_str()), Some("(")) => self.import_stmt(),
+            "export" => self.export_stmt(),
             "switch" => self.switch_stmt(),
             "if" => {
                 self.pos += 1;
@@ -235,7 +246,7 @@ impl Parser {
                 "&" => ("&".into(), 8, false),
                 "==" | "!=" | "===" | "!==" => (self.cur().text.clone(), 9, false),
                 "<" | ">" | "<=" | ">=" => (self.cur().text.clone(), 10, false),
-                "<<" | ">>" => (self.cur().text.clone(), 11, false),
+                "<<" | ">>" | ">>>" => (self.cur().text.clone(), 11, false),
                 "+" | "-" => (self.cur().text.clone(), 12, false),
                 "*" | "/" | "%" => (self.cur().text.clone(), 13, false),
                 "**" => ("**".into(), 14, true),
@@ -253,6 +264,16 @@ impl Parser {
             }
             let next_min = if right_assoc { prec } else { prec + 1 };
             let right = self.expr(next_min)?;
+            if op == "**" {
+                if let Expr::Unary { op: unary_op, expr: inner } = left.clone() {
+                    if unary_op == "-" || unary_op == "+" {
+                        left = Expr::Unary { op: unary_op, expr: Box::new(Expr::Binary {
+                            op: "**".into(), left: inner, right: Box::new(right),
+                        }) };
+                        continue;
+                    }
+                }
+            }
             left = match op.as_str() {
                 "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "??=" | "||=" | "&&=" => Expr::Assign { op, left: Box::new(left), right: Box::new(right) },
                 "&&" | "||" | "??" => Expr::Logical { op, left: Box::new(left), right: Box::new(right) },
@@ -302,7 +323,10 @@ impl Parser {
         let mut e = self.primary()?;
         loop {
             if self.eat(".") {
-                e = Expr::Member { obj: Box::new(e), prop: self.ident()?, computed: false };
+                let prop = if self.eat("#") { format!("#{}", self.ident()?) } else { self.ident()? };
+                e = Expr::Member { obj: Box::new(e), prop, computed: false };
+            } else if self.eat("#") {
+                e = Expr::Member { obj: Box::new(e), prop: format!("#{}", self.ident()?), computed: false };
             } else if self.eat("[") {
                 let p = self.expr(0)?; self.expect("]")?;
                 e = Expr::Member { obj: Box::new(e), prop: String::new(), computed: true }.with_computed(p)?;
@@ -328,7 +352,10 @@ impl Parser {
                 continue;
             }
             if self.eat(".") {
-                e = Expr::Member { obj: Box::new(e), prop: self.ident()?, computed: false };
+                let prop = if self.eat("#") { format!("#{}", self.ident()?) } else { self.ident()? };
+                e = Expr::Member { obj: Box::new(e), prop, computed: false };
+            } else if self.eat("#") {
+                e = Expr::Member { obj: Box::new(e), prop: format!("#{}", self.ident()?), computed: false };
             } else if self.eat("[") {
                 let p = self.expr(0)?; self.expect("]")?;
                 e = Expr::Member { obj: Box::new(e), prop: String::new(), computed: true }.with_computed(p)?;
@@ -363,6 +390,14 @@ impl Parser {
         let t = self.cur().clone();
         match t.kind {
             Kind::Num => { self.pos += 1; Ok(Expr::Num(t.num)) }
+            Kind::BigInt => {
+                self.pos += 1;
+                let raw = t.text.trim_end_matches('n');
+                let value = if raw.starts_with("0x") || raw.starts_with("0X") {
+                    i128::from_str_radix(&raw[2..], 16).unwrap_or(0)
+                } else { raw.parse().unwrap_or(0) };
+                Ok(Expr::BigInt(value))
+            }
             Kind::Str => { self.pos += 1; Ok(Expr::Str(t.text)) }
             Kind::Regex => { self.pos += 1; Ok(Expr::RegexLit(t.text, t.flags.clone())) }
             Kind::Template => { self.pos += 1; parse_template(&t.text) }
@@ -371,6 +406,12 @@ impl Parser {
                 if t.text == "false" { self.pos += 1; return Ok(Expr::Bool(false)); }
                 if t.text == "null" { self.pos += 1; return Ok(Expr::Null); }
                 if t.text == "this" { self.pos += 1; return Ok(Expr::This); }
+                if t.text == "import" && matches!(self.toks.get(self.pos + 1).map(|t| t.text.as_str()), Some("(")) {
+                    self.pos += 1;
+                    let args = self.args()?;
+                    let spec = match args.first() { Some(Expr::Str(s)) => s.clone(), Some(e) => format!("{e:?}"), None => String::new() };
+                    return Ok(Expr::Import(spec));
+                }
                 if t.text == "function" {
                     self.pos += 1;
                     let generator = self.eat("*");
@@ -435,10 +476,14 @@ impl Parser {
                             if !self.eat(",") { break; }
                             continue;
                         }
-                        let key = if self.cur().kind == Kind::Str || self.cur().kind == Kind::Num {
+                        let key = if self.cur().kind == Kind::Str || self.cur().kind == Kind::Num || self.cur().kind == Kind::BigInt {
                             let k = self.cur().text.clone(); self.pos += 1; k
                         } else { self.ident()? };
-                        if self.eat(":") {
+                        if matches!(key.as_str(), "get" | "set") && self.cur().kind == Kind::Ident && self.toks.get(self.pos + 1).map(|t| t.text.as_str()) == Some("(") {
+                            let actual = self.ident()?;
+                            let (params, body) = self.function_tail()?;
+                            props.push((format!("__{}:{}", key, actual), Expr::Function { name: Some(actual), params, body }));
+                        } else if self.eat(":") {
                             props.push((key, self.expr(1)?));
                         } else if self.is("(") {
                             // Object method shorthand: foo(a) { ... }
@@ -464,19 +509,112 @@ impl Parser {
         self.expect("{")?;
         let mut methods = Vec::new();
         let mut statics = Vec::new();
+        let mut private_fields = Vec::new();
         while !self.is("}") && self.cur().kind != Kind::Eof {
+            let mut member_decorators = Vec::new();
+            while self.is("@") { self.pos += 1; member_decorators.push(self.ident()?); }
+            if self.is("#") {
+                self.pos += 1;
+                let field = self.ident()?;
+                let init = if self.eat("=") { Some(self.expr(1)?) } else { None };
+                self.eat(";");
+                private_fields.push((field, init));
+                continue;
+            }
             let is_static = self.eat("static");
-            let key = if self.cur().kind == Kind::Str || self.cur().kind == Kind::Num {
-                let k = self.cur().text.clone(); self.pos += 1; k
-            } else { self.ident()? };
-            let (params, body) = self.function_tail()?;
-            let function = Expr::Function { name: Some(key.clone()), params, body };
+            let (key, function) = if self.cur().kind == Kind::Str || self.cur().kind == Kind::Num || self.cur().kind == Kind::BigInt {
+                let k = self.cur().text.clone(); self.pos += 1;
+                let (params, body) = self.function_tail()?;
+                (k, Expr::Function { name: None, params, body })
+            } else if self.is("#") {
+                self.pos += 1;
+                let k = format!("#{}", self.ident()?);
+                let (params, body) = self.function_tail()?;
+                (k, Expr::Function { name: None, params, body })
+            } else {
+                let k = self.ident()?;
+                if matches!(k.as_str(), "get" | "set") && self.cur().kind == Kind::Ident {
+                    let actual = self.ident()?;
+                    let (params, body) = self.function_tail()?;
+                    (format!("__{}:{}", k, actual), Expr::Function { name: Some(actual.clone()), params, body })
+                } else {
+                    let (params, body) = self.function_tail()?;
+                    (k, Expr::Function { name: None, params, body })
+                }
+            };
+            let mut function = function;
+            for d in member_decorators.into_iter().rev() {
+                function = Expr::Decorate { decorator: d, inner: Box::new(function) };
+            }
             if is_static { statics.push((key, function)); } else { methods.push((key, function)); }
         }
         self.expect("}")?;
-        Ok(Stmt::Class { name, parent, methods, statics })
+        Ok(Stmt::Class { name, parent, methods, statics, private_fields, decorators: Vec::new() })
     }
 
+    fn module_spec(&mut self) -> PResult<String> {
+        if self.cur().kind == Kind::Str { let s = self.cur().text.clone(); self.pos += 1; Ok(s) }
+        else { Err(format!("expected module specifier, got {:?}", self.cur().text)) }
+    }
+    fn import_stmt(&mut self) -> PResult<Stmt> {
+        self.expect("import")?;
+        if self.cur().kind == Kind::Str {
+            let spec = self.module_spec()?; self.eat(";");
+            return Ok(Stmt::Import { spec, bindings: Vec::new(), default: None, namespace: None });
+        }
+        let mut default = None;
+        let mut namespace = None;
+        let mut bindings = Vec::new();
+        if self.cur().kind == Kind::Ident && !self.is("from") && !self.is("as") {
+            default = Some(self.ident()?);
+            self.eat(",");
+        }
+        if self.eat("*") {
+            self.expect("as")?; namespace = Some(self.ident()?);
+        } else if self.eat("{") {
+            while !self.is("}") && self.cur().kind != Kind::Eof {
+                let imported = self.ident()?;
+                let local = if self.eat("as") { self.ident()? } else { imported.clone() };
+                bindings.push((imported, local));
+                if !self.eat(",") { break; }
+            }
+            self.expect("}")?;
+        }
+        self.expect("from")?;
+        let spec = self.module_spec()?; self.eat(";");
+        Ok(Stmt::Import { spec, bindings, default, namespace })
+    }
+    fn export_stmt(&mut self) -> PResult<Stmt> {
+        self.expect("export")?;
+        if self.eat("default") {
+            let value = self.expr(1)?; self.eat(";");
+            return Ok(Stmt::Export { decl: None, names: Vec::new(), default: Some(value) });
+        }
+        if self.eat("{") {
+            let mut names = Vec::new();
+            while !self.is("}") && self.cur().kind != Kind::Eof {
+                let local = self.ident()?;
+                let exported = if self.eat("as") { self.ident()? } else { local.clone() };
+                names.push((local, exported));
+                if !self.eat(",") { break; }
+            }
+            self.expect("}")?;
+            if self.eat("from") { let _ = self.module_spec()?; }
+            self.eat(";");
+            return Ok(Stmt::Export { decl: None, names, default: None });
+        }
+        let decl = match self.cur().text.as_str() {
+            "var" | "let" | "const" => { let kind = self.cur().text.clone(); self.pos += 1; self.var_decl(&kind, true)? }
+            "function" => { self.pos += 1; let name = self.ident()?; let (params, body) = self.function_tail()?; Stmt::Function { name, params, body } }
+            "async" if matches!(self.toks.get(self.pos + 1).map(|t| t.text.as_str()), Some("function")) => {
+                self.pos += 1; self.pos += 1; let name = self.ident()?; let (params, body) = self.function_tail()?; Stmt::Function { name, params, body }
+            }
+            "class" => self.class_stmt()?,
+            other => return Err(format!("unsupported export {other}")),
+        };
+        let names = declared_names(&decl).into_iter().map(|n| (n.clone(), n)).collect();
+        Ok(Stmt::Export { decl: Some(Box::new(decl)), names, default: None })
+    }
     fn switch_stmt(&mut self) -> PResult<Stmt> {
         self.expect("switch")?;
         self.expect("(")?;
@@ -501,6 +639,24 @@ impl Parser {
         }
         self.expect("}")?;
         Ok(Stmt::Switch { expr, cases })
+    }
+}
+
+fn pat_names(pattern: &Pat, out: &mut Vec<String>) {
+    match pattern {
+        Pat::Ident(name) => out.push(name.clone()),
+        Pat::Rest(inner) => pat_names(inner, out),
+        Pat::Array(items) => for (item, _) in items { pat_names(item, out); },
+        Pat::Object(items) => for (_, item, _) in items { pat_names(item, out); },
+    }
+}
+
+fn declared_names(stmt: &Stmt) -> Vec<String> {
+    match stmt {
+        Stmt::Var { name, .. } | Stmt::Function { name, .. } | Stmt::GeneratorFunction { name, .. } | Stmt::Class { name, .. } => vec![name.clone()],
+        Stmt::VarPat { pattern, .. } => { let mut out = Vec::new(); pat_names(pattern, &mut out); out }
+        Stmt::Block(stmts) => stmts.iter().flat_map(declared_names).collect(),
+        _ => Vec::new(),
     }
 }
 

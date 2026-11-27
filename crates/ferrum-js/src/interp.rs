@@ -18,6 +18,7 @@ pub enum Value {
     Null,
     Bool(bool),
     Num(f64),
+    BigInt(i128),
     Str(String),
     Object(Rc<RefCell<JsObject>>),
     Func(Rc<Function>),
@@ -118,6 +119,12 @@ pub struct Interp {
     resize_watchers: Vec<ResizeWatcher>,
     yield_stack: Vec<Vec<Value>>,
     microtasks: Vec<Value>,
+    modules: HashMap<String, String>,
+    module_cache: HashMap<String, Value>,
+    current_module: Option<(String, Rc<RefCell<JsObject>>)>,
+    ast_cache: HashMap<String, Vec<Stmt>>,
+    builtin_cache: HashMap<(u8, String), Value>,
+    lazy_scripts: Vec<(String, String)>,
     pub pending_navigation: Option<String>,
     pub logs: Vec<String>,
     pub location: String,
@@ -127,6 +134,7 @@ pub struct Interp {
     pub session: HashMap<String, String>,
     pub seed: u64,
     onclick: HashMap<NodeId, Value>,
+    removed_attrs: HashMap<NodeId, Vec<String>>,
     depth: usize,
 }
 
@@ -136,7 +144,9 @@ impl Interp {
         let global = Env::new(None);
         let mut it = Self {
             dom, sheets, global: global.clone(), listeners: Vec::new(), capture_listeners: Vec::new(), frames: Vec::new(), next_frame_id: 1, canvas_commands: Vec::new(), watchers: Vec::new(), mutation_records: Vec::new(), next_watcher_id: 1, resize_watchers: Vec::new(), yield_stack: Vec::new(), microtasks: Vec::new(), pending_navigation: None,
-            logs: Vec::new(), title, location, cookies: String::new(), storage: HashMap::new(), session: HashMap::new(), seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), depth: 0,
+            logs: Vec::new(), title, location, cookies: String::new(), storage: HashMap::new(), session: HashMap::new(), seed: 0x9e37_79b9_7f4a_7c15, onclick: HashMap::new(), removed_attrs: HashMap::new(), depth: 0,
+            modules: HashMap::new(), module_cache: HashMap::new(), current_module: None,
+            ast_cache: HashMap::new(), builtin_cache: HashMap::new(), lazy_scripts: Vec::new(),
         };
         it.install_globals();
         it
@@ -207,13 +217,13 @@ impl Interp {
             })));
             g.define("setTimeout", Value::Native(Rc::new(|it, a, _| {
                 if let Some(Value::Func(f)) = a.first() {
-                    it.listeners.push((usize::MAX, "timer".into(), Value::Func(f.clone())));
+                    it.listeners.push((NodeId::from(usize::MAX), "timer".into(), Value::Func(f.clone())));
                 }
                 Ok(Value::Num(1.0))
             })));
             g.define("setInterval", Value::Native(Rc::new(|it, a, _| {
                 if let Some(Value::Func(f)) = a.first() {
-                    it.listeners.push((usize::MAX, "timer".into(), Value::Func(f.clone())));
+                    it.listeners.push((NodeId::from(usize::MAX), "timer".into(), Value::Func(f.clone())));
                 }
                 Ok(Value::Num(1.0))
             })));
@@ -369,30 +379,76 @@ impl Interp {
                     Ok(make_collection(&kind, a.first().cloned()))
                 })));
             }
+            g.define("BigInt", Value::Native(Rc::new(|_, a, _| {
+                let value = match a.first() {
+                    Some(Value::BigInt(n)) => *n,
+                    Some(Value::Num(n)) => *n as i128,
+                    Some(Value::Bool(b)) => if *b { 1 } else { 0 },
+                    Some(v) => to_string(v).trim().parse().unwrap_or(0),
+                    None => 0,
+                };
+                Ok(Value::BigInt(value))
+            })));
             g.define("Symbol", Value::Native(Rc::new(|_, a, _| {
                 let description = a.first().map(to_string).unwrap_or_default();
                 Ok(Value::Str(if description.is_empty() { "Symbol()".into() } else { format!("Symbol({description})") }))
             })));
             let intl = JsObject::new(ObjKind::Plain);
             intl.borrow_mut().props.insert("NumberFormat".into(), Value::Native(Rc::new(|_, a, _| {
-                let _locale = a.first().map(to_string).unwrap_or_default();
+                let locale = a.first().map(to_string).unwrap_or_else(|| "en-US".into());
+                let options = a.get(1).cloned();
                 let formatter = JsObject::new(ObjKind::Plain);
-                formatter.borrow_mut().props.insert("format".into(), Value::Native(Rc::new(|_, a, _| {
-                    let value = a.first().map(to_num).unwrap_or(0.0);
-                    let digits = 2usize;
-                    let rounded = format!("{value:.digits$}");
-                    let (integer, fraction) = rounded.split_once('.').unwrap_or((&rounded, ""));
-                    let negative = integer.starts_with('-');
-                    let raw = integer.trim_start_matches('-');
-                    let mut grouped = String::new();
-                    for (i, ch) in raw.chars().enumerate() {
-                        if i > 0 && (raw.len() - i) % 3 == 0 { grouped.push(','); }
-                        grouped.push(ch);
-                    }
-                    Ok(Value::Str(format!("{}{}{}", if negative { "-" } else { "" }, grouped,
-                        if fraction.is_empty() { String::new() } else { format!(".{fraction}") })))
+                formatter.borrow_mut().props.insert("format".into(), Value::Native(Rc::new(move |_, a, _| {
+                    Ok(Value::Str(format_number_locale(a.first().map(to_num).unwrap_or(0.0), &locale, options.as_ref())))
                 })));
                 Ok(Value::Object(formatter))
+            })));
+            intl.borrow_mut().props.insert("DateTimeFormat".into(), Value::Native(Rc::new(|_, _, _| {
+                let formatter = JsObject::new(ObjKind::Plain);
+                formatter.borrow_mut().props.insert("format".into(), Value::Native(Rc::new(|_, a, _| {
+                    let ms = a.first().map(date_value_ms).unwrap_or(0.0);
+                    Ok(Value::Str(date_iso(ms)))
+                })));
+                formatter.borrow_mut().props.insert("formatToParts".into(), Value::Native(Rc::new(|_, a, _| {
+                    let ms = a.first().map(date_value_ms).unwrap_or(0.0);
+                    let (y, m, d, _, _, _, _, _) = date_parts(ms);
+                    let parts = vec![
+                        ("year", y.to_string()), ("month", m.to_string()), ("day", d.to_string()),
+                    ];
+                    Ok(Value::Object(array_of(parts.into_iter().map(|(k, v)| {
+                        let o = JsObject::new(ObjKind::Plain);
+                        o.borrow_mut().props.insert("type".into(), Value::Str(k.into()));
+                        o.borrow_mut().props.insert("value".into(), Value::Str(v));
+                        Value::Object(o)
+                    }).collect())))
+                })));
+                Ok(Value::Object(formatter))
+            })));
+            intl.borrow_mut().props.insert("Collator".into(), Value::Native(Rc::new(|_, _, _| {
+                let collator = JsObject::new(ObjKind::Plain);
+                collator.borrow_mut().props.insert("compare".into(), Value::Native(Rc::new(|_, a, _| {
+                    let left = a.first().map(to_string).unwrap_or_default();
+                    let right = a.get(1).map(to_string).unwrap_or_default();
+                    Ok(Value::Num(match left.cmp(&right) { std::cmp::Ordering::Less => -1.0, std::cmp::Ordering::Equal => 0.0, std::cmp::Ordering::Greater => 1.0 }))
+                })));
+                Ok(Value::Object(collator))
+            })));
+            intl.borrow_mut().props.insert("Locale".into(), Value::Native(Rc::new(|_, a, _| {
+                let tag = a.first().map(to_string).unwrap_or_else(|| "en-US".into());
+                let mut parts = tag.split('-');
+                let o = JsObject::new(ObjKind::Plain);
+                o.borrow_mut().props.insert("baseName".into(), Value::Str(tag.clone()));
+                o.borrow_mut().props.insert("language".into(), Value::Str(parts.next().unwrap_or("en").into()));
+                o.borrow_mut().props.insert("region".into(), Value::Str(parts.find(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_uppercase())).unwrap_or("").into()));
+                Ok(Value::Object(o))
+            })));
+            intl.borrow_mut().props.insert("supportedValuesOf".into(), Value::Native(Rc::new(|_, a, _| {
+                let values: Vec<&str> = match a.first().map(to_string).as_deref() {
+                    Some("currency") => vec!["USD", "EUR", "RUB"],
+                    Some("calendar") => vec!["gregory", "iso8601"],
+                    _ => vec!["en", "de", "fr", "ru"],
+                };
+                Ok(Value::Object(array_of(values.into_iter().map(|v| Value::Str(v.into())).collect())))
             })));
             g.define("Intl", Value::Object(intl));
             let object = JsObject::new(ObjKind::Plain);
@@ -426,6 +482,13 @@ impl Interp {
             })));
             g.define("Object", Value::Object(object));
             let object_global = match g.get("Object") { Some(Value::Object(o)) => o.clone(), _ => JsObject::new(ObjKind::Plain) };
+            object_global.borrow_mut().props.insert("__construct".into(), Value::Native(Rc::new(|_, a, _| {
+                match a.first() {
+                    Some(Value::Object(o)) => Ok(Value::Object(o.clone())),
+                    Some(v) => Ok(Value::Object(JsObject::new(ObjKind::Plain))),
+                    None => Ok(Value::Object(JsObject::new(ObjKind::Plain))),
+                }
+            })));
             object_global.borrow_mut().props.insert("freeze".into(), Value::Native(Rc::new(|_, a, _| {
                 if let Some(Value::Object(o)) = a.first() { o.borrow_mut().props.insert("__frozen".into(), Value::Bool(true)); return Ok(Value::Object(o.clone())); }
                 Ok(a.first().cloned().unwrap_or(Value::Undefined))
@@ -447,6 +510,42 @@ impl Interp {
                 if let (Some(Value::Object(o)), Some(Value::Str(key))) = (a.first(), a.get(1)) {
                     let value = match a.get(2) { Some(Value::Object(d)) => d.borrow().props.get("value").cloned().unwrap_or(Value::Undefined), other => other.cloned().unwrap_or(Value::Undefined) };
                     o.borrow_mut().props.insert(key.clone(), value);
+                    return Ok(Value::Object(o.clone()));
+                }
+                Ok(Value::Undefined)
+            })));
+            object_global.borrow_mut().props.insert("is".into(), Value::Native(Rc::new(|_, a, _| {
+                let (x, y) = (a.first().unwrap_or(&Value::Undefined), a.get(1).unwrap_or(&Value::Undefined));
+                Ok(Value::Bool(match (x, y) {
+                    (Value::Num(x), Value::Num(y)) => (x == y) || (x.is_nan() && y.is_nan()),
+                    _ => strict_eq(x, y),
+                }))
+            })));
+            object_global.borrow_mut().props.insert("isFrozen".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(Value::Bool(matches!(a.first(), Some(Value::Object(o)) if matches!(o.borrow().props.get("__frozen"), Some(Value::Bool(true))))))
+            })));
+            object_global.borrow_mut().props.insert("isSealed".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(Value::Bool(matches!(a.first(), Some(Value::Object(o)) if matches!(o.borrow().props.get("__sealed"), Some(Value::Bool(true))))))
+            })));
+            object_global.borrow_mut().props.insert("getOwnPropertyDescriptor".into(), Value::Native(Rc::new(|_, a, _| {
+                if let (Some(Value::Object(o)), Some(Value::Str(key))) = (a.first(), a.get(1)) {
+                    let d = JsObject::new(ObjKind::Plain);
+                    d.borrow_mut().props.insert("value".into(), o.borrow().props.get(key).cloned().unwrap_or(Value::Undefined));
+                    d.borrow_mut().props.insert("enumerable".into(), Value::Bool(true));
+                    d.borrow_mut().props.insert("configurable".into(), Value::Bool(true));
+                    d.borrow_mut().props.insert("writable".into(), Value::Bool(true));
+                    return Ok(Value::Object(d));
+                }
+                Ok(Value::Undefined)
+            })));
+            object_global.borrow_mut().props.insert("hasOwn".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(Value::Bool(matches!((a.first(), a.get(1)), (Some(Value::Object(o)), Some(Value::Str(k))) if o.borrow().props.contains_key(k))))
+            })));
+            object_global.borrow_mut().props.insert("preventExtensions".into(), Value::Native(Rc::new(|_, a, _| Ok(a.first().cloned().unwrap_or(Value::Undefined)))));
+            object_global.borrow_mut().props.insert("isExtensible".into(), Value::Native(Rc::new(|_, _, _| Ok(Value::Bool(true)))));
+            object_global.borrow_mut().props.insert("setPrototypeOf".into(), Value::Native(Rc::new(|_, a, _| {
+                if let (Some(Value::Object(o)), Some(proto)) = (a.first(), a.get(1)) {
+                    o.borrow_mut().props.insert("__proto__".into(), proto.clone());
                     return Ok(Value::Object(o.clone()));
                 }
                 Ok(Value::Undefined)
@@ -479,6 +578,23 @@ impl Interp {
                     return Ok(Value::Bool(o.borrow_mut().props.remove(key).is_some()));
                 }
                 Ok(Value::Bool(false))
+            })));
+            reflect.borrow_mut().props.insert("apply".into(), Value::Native(Rc::new(|it, a, _| {
+                let f = a.first().cloned().unwrap_or(Value::Undefined);
+                let this = a.get(1).cloned().unwrap_or(Value::Undefined);
+                let args = match a.get(2) { Some(Value::Object(o)) => {
+                    let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                    (0..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect()
+                }, _ => Vec::new() };
+                it.call_value(&f, this, &args)
+            })));
+            reflect.borrow_mut().props.insert("construct".into(), Value::Native(Rc::new(|it, a, _| {
+                let f = a.first().cloned().unwrap_or(Value::Undefined);
+                let args = match a.get(1) { Some(Value::Object(o)) => {
+                    let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                    (0..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect()
+                }, _ => Vec::new() };
+                it.call_value(&f, Value::Undefined, &args)
             })));
             g.define("Reflect", Value::Object(reflect));
             g.define("Proxy", Value::Native(Rc::new(|_, a, _| {
@@ -519,6 +635,18 @@ impl Interp {
                     (0..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect()
                 } else { Vec::new() };
                 Ok(promise_of(Value::Object(array_of(values))))
+            })));
+            promise.borrow_mut().props.insert("allSettled".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(promise_of(a.first().cloned().unwrap_or(Value::Undefined)))
+            })));
+            promise.borrow_mut().props.insert("any".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(promise_of(a.first().cloned().unwrap_or(Value::Undefined)))
+            })));
+            promise.borrow_mut().props.insert("race".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(promise_of(a.first().cloned().unwrap_or(Value::Undefined)))
+            })));
+            promise.borrow_mut().props.insert("resolve".into(), Value::Native(Rc::new(|_, a, _| {
+                Ok(promise_of(a.first().cloned().unwrap_or(Value::Undefined)))
             })));
             g.define("Promise", Value::Object(promise));
             g.define("fetch", Value::Native(Rc::new(|it, a, _| {
@@ -715,18 +843,141 @@ impl Interp {
             nav.borrow_mut().props.insert("userAgent".into(), Value::Str("Ferrum/0.1 (rust-browser)".into()));
             nav.borrow_mut().props.insert("language".into(), Value::Str("ru".into()));
             g.define("navigator", Value::Object(nav));
+            g.define("Date", Value::Native(Rc::new(|_, a, _| {
+                let ms = if a.is_empty() { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0) }
+                    else if a.len() == 1 { match &a[0] { Value::Object(o) if o.borrow().props.get("__kind").and_then(|v| matches!(v, Value::Str(s) if s == "Date").then_some(())) .is_some() => date_value_ms(&a[0]), other => to_num(other) } }
+                    else { date_from_parts(&a) };
+                Ok(date_value(ms))
+            })));
+            g.define("Worker", Value::Native(Rc::new(|_, a, _| {
+                let url = a.first().map(to_string).unwrap_or_default();
+                let worker = JsObject::new(ObjKind::Plain);
+                worker.borrow_mut().props.insert("__kind".into(), Value::Str("Worker".into()));
+                worker.borrow_mut().props.insert("url".into(), Value::Str(url));
+                worker.borrow_mut().props.insert("__sent".into(), Value::Object(array_of(Vec::new())));
+                event_target_methods(&Value::Object(worker.clone()));
+                worker.borrow_mut().props.insert("postMessage".into(), Value::Native(Rc::new(|it, a, this| {
+                    let data = a.first().cloned().unwrap_or(Value::Undefined);
+                    if let Value::Object(o) = &this {
+                        let sent = o.borrow().props.get("__sent").cloned().unwrap_or_else(|| Value::Object(array_of(Vec::new())));
+                        if let Value::Object(s) = sent {
+                            let n = to_num(s.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                            s.borrow_mut().props.insert(n.to_string(), data.clone());
+                            s.borrow_mut().props.insert("length".into(), Value::Num((n + 1) as f64));
+                        }
+                    }
+                    let event = JsObject::new(ObjKind::Plain);
+                    event.borrow_mut().props.insert("type".into(), Value::Str("message".into()));
+                    event.borrow_mut().props.insert("data".into(), data);
+                    queue_event(it, &this, Value::Object(event));
+                    Ok(Value::Undefined)
+                })));
+                worker.borrow_mut().props.insert("terminate".into(), Value::Native(Rc::new(|_, _, _| Ok(Value::Undefined))));
+                Ok(Value::Object(worker))
+            })));
+            g.define("WebSocket", Value::Native(Rc::new(|_, a, _| {
+                let url = a.first().map(to_string).unwrap_or_default();
+                let socket = JsObject::new(ObjKind::Plain);
+                socket.borrow_mut().props.insert("__kind".into(), Value::Str("WebSocket".into()));
+                socket.borrow_mut().props.insert("url".into(), Value::Str(url));
+                socket.borrow_mut().props.insert("readyState".into(), Value::Num(1.0));
+                socket.borrow_mut().props.insert("protocol".into(), Value::Str(String::new()));
+                socket.borrow_mut().props.insert("bufferedAmount".into(), Value::Num(0.0));
+                event_target_methods(&Value::Object(socket.clone()));
+                socket.borrow_mut().props.insert("send".into(), Value::Native(Rc::new(|_, a, _| {
+                    Ok(Value::Num(a.first().map(to_string).unwrap_or_default().len() as f64))
+                })));
+                socket.borrow_mut().props.insert("close".into(), Value::Native(Rc::new(|it, _, this| {
+                    if let Value::Object(o) = &this { o.borrow_mut().props.insert("readyState".into(), Value::Num(3.0)); }
+                    let event = JsObject::new(ObjKind::Plain);
+                    event.borrow_mut().props.insert("type".into(), Value::Str("close".into()));
+                    queue_event(it, &this, Value::Object(event));
+                    Ok(Value::Undefined)
+                })));
+                Ok(Value::Object(socket))
+            })));
         }
     }
 
     pub fn run_scripts(&mut self, scripts: &[(String, String)]) -> Result<(), String> {
         for (code, _) in scripts {
-            let stmts = crate::parse(code)?;
+            let stmts = self.parse_cached(code)?;
             match self.exec_block(&stmts, self.global.clone(), Value::Undefined) {
                 Flow::Throw(v) => return Err(format!("uncaught: {}", to_string(&v))),
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Queue inline scripts without parsing them. Parsing happens on `flush_inline_scripts`.
+    pub fn queue_inline_scripts(&mut self, scripts: &[(String, String)]) {
+        for (code, url) in scripts { self.lazy_scripts.push((code.clone(), url.clone())); }
+    }
+
+    /// Parse and execute queued inline scripts; ASTs are cached for repeated code.
+    pub fn flush_inline_scripts(&mut self) -> Result<(), String> {
+        let queued = std::mem::take(&mut self.lazy_scripts);
+        self.run_scripts(&queued)
+    }
+
+    /// Number of parsed ASTs kept for reuse (lazy inline-script compilation).
+    pub fn cached_ast_count(&self) -> usize { self.ast_cache.len() }
+    /// Number of cached builtin method descriptors.
+    pub fn cached_builtin_count(&self) -> usize { self.builtin_cache.len() }
+
+    fn cached_builtin(&self, family: u8, key: &str) -> Option<Value> {
+        self.builtin_cache.get(&(family, key.to_string())).cloned()
+    }
+    fn remember_builtin(&mut self, family: u8, key: &str, value: Value) -> Value {
+        self.builtin_cache.insert((family, key.to_string()), value.clone());
+        value
+    }
+
+    fn parse_cached(&mut self, source: &str) -> Result<Vec<Stmt>, String> {
+        if let Some(stmts) = self.ast_cache.get(source) { return Ok(stmts.clone()); }
+        let stmts = crate::parse(source)?;
+        self.ast_cache.insert(source.to_string(), stmts.clone());
+        Ok(stmts)
+    }
+
+    /// Register an in-memory ES module source keyed by specifier.
+    pub fn register_module(&mut self, spec: &str, source: &str) {
+        self.modules.insert(spec.to_string(), source.to_string());
+        self.module_cache.remove(spec);
+    }
+
+    /// Evaluate a registered module and return its namespace object.
+    pub fn run_module(&mut self, spec: &str) -> Result<Value, String> {
+        if let Some(ns) = self.module_cache.get(spec) { return Ok(ns.clone()); }
+        let source = match self.modules.get(spec).cloned() {
+            Some(source) => source,
+            None => return Err(format!("module not found: {spec}")),
+        };
+        let namespace = JsObject::new(ObjKind::Plain);
+        self.module_cache.insert(spec.to_string(), Value::Object(namespace.clone()));
+        let previous = self.current_module.take();
+        self.current_module = Some((spec.to_string(), namespace.clone()));
+        let env = Env::new(Some(self.global.clone()));
+        let stmts = self.parse_cached(&source)?;
+        let result = match self.exec_block(&stmts, env.clone(), Value::Undefined) {
+            Flow::Throw(v) => Err(to_string(&v)),
+            _ => Ok(()),
+        };
+        if result.is_ok() {
+            let vars: Vec<(String, Value)> = env.borrow().vars.iter()
+                .filter(|(k, _)| !k.starts_with("__"))
+                .map(|(k, v)| (k.clone(), v.clone())).collect();
+            for (k, v) in vars { namespace.borrow_mut().props.entry(k).or_insert(v); }
+        }
+        self.current_module = previous;
+        result?;
+        Ok(Value::Object(namespace))
+    }
+
+    fn module_promise(&mut self, spec: &str) -> Value {
+        let namespace = self.run_module(spec).unwrap_or(Value::Undefined);
+        promise_of(namespace)
     }
 
     pub fn run_inline_scripts(&mut self) -> Result<(), String> {
@@ -855,7 +1106,7 @@ impl Interp {
             chain.push(node);
             current = self.dom.nodes[node].parent;
         }
-        if self.dom.root != 0 && !chain.contains(&self.dom.root) { chain.push(self.dom.root); }
+        if self.dom.root != NodeId::from(0) && !chain.contains(&self.dom.root) { chain.push(self.dom.root); }
         chain.reverse();
         if chain.last() != Some(&id) { chain.push(id); }
         let bubbles = matches!(event.borrow().props.get("bubbles"), Some(Value::Bool(true)));
@@ -968,6 +1219,13 @@ impl Interp {
     /// Recorded drawing commands tagged with the canvas element they target.
     pub fn take_canvas_commands(&mut self) -> Vec<(NodeId, CanvasCommand)> {
         std::mem::take(&mut self.canvas_commands)
+    }
+
+    fn attr_removed(&self, id: NodeId, name: &str) -> bool {
+        self.removed_attrs.get(&id).map(|v| v.iter().any(|n| n == name)).unwrap_or(false)
+    }
+    fn clear_removed_attr(&mut self, id: NodeId, name: &str) {
+        if let Some(list) = self.removed_attrs.get_mut(&id) { list.retain(|n| n != name); }
     }
 
     pub fn record_mutation(&mut self, target: NodeId, kind: &str, attr: &str, old: String, new: String, added: Vec<NodeId>, removed: Vec<NodeId>) {
@@ -1086,6 +1344,37 @@ impl Interp {
 
     fn exec(&mut self, stmt: &Stmt, env: EnvRef, this: Value) -> Flow {
         match stmt {
+            Stmt::Import { spec, bindings, default, namespace } => {
+                let module = match self.run_module(spec) { Ok(v) => v, Err(e) => return Flow::Throw(Value::Str(e)) };
+                if let Some(name) = default {
+                    let value = self.get_prop(module.clone(), "default").unwrap_or(Value::Undefined);
+                    env.borrow_mut().define(name, value);
+                }
+                if let Some(name) = namespace { env.borrow_mut().define(name, module.clone()); }
+                for (imported, local) in bindings {
+                    let value = self.get_prop(module.clone(), imported).unwrap_or(Value::Undefined);
+                    env.borrow_mut().define(local, value);
+                }
+                Flow::Normal
+            }
+            Stmt::Export { decl, names, default } => {
+                if let Some(decl) = decl {
+                    let flow = self.exec(decl, env.clone(), this.clone());
+                    if !matches!(flow, Flow::Normal) { return flow; }
+                }
+                let namespace = self.current_module.as_ref().map(|(_, ns)| ns.clone());
+                for (local, exported) in names {
+                    let value = env.borrow().get(local).unwrap_or(Value::Undefined);
+                    if let Some(ns) = &namespace { ns.borrow_mut().props.insert(exported.clone(), value); }
+                    else { self.global.borrow_mut().define(exported, value); }
+                }
+                if let Some(expr) = default {
+                    let value = match self.eval(expr, env.clone(), this.clone()) { Ok(v) => v, Err(v) => return Flow::Throw(v) };
+                    if let Some(ns) = &namespace { ns.borrow_mut().props.insert("default".into(), value); }
+                    else { self.global.borrow_mut().define("__default".into(), value); }
+                }
+                Flow::Normal
+            }
             Stmt::Empty => Flow::Normal,
             Stmt::Expr(e) => match self.eval(e, env, this) { Ok(_) => Flow::Normal, Err(v) => Flow::Throw(v) },
             Stmt::Var { kind: _, name, init } => {
@@ -1097,7 +1386,7 @@ impl Interp {
                 let v = match init { Some(e) => match self.eval(e, env.clone(), this) { Ok(v) => v, Err(v) => return Flow::Throw(v) }, None => Value::Undefined };
                 match self.destructure(pattern, v, env) { Ok(()) => Flow::Normal, Err(v) => Flow::Throw(v) }
             }
-            Stmt::Class { name, parent, methods, statics } => {
+            Stmt::Class { name, parent, methods, statics, private_fields, decorators } => {
                 let parent_value = match parent {
                     Some(expr) => self.eval(expr, env.clone(), Value::Undefined).ok().unwrap_or(Value::Undefined),
                     None => Value::Undefined,
@@ -1109,6 +1398,7 @@ impl Interp {
                 let proto = JsObject::new(ObjKind::Plain);
                 if !matches!(parent_proto, Value::Undefined) { proto.borrow_mut().props.insert("__proto__".into(), parent_proto.clone()); }
                 let method_env = Env::new(Some(env.clone()));
+                let field_env = method_env.clone();
                 if let Value::Object(p) = &parent_proto { method_env.borrow_mut().define("super", Value::Object(p.clone())); }
                 for (method_name, method) in methods {
                     if method_name == "constructor" { continue; }
@@ -1126,10 +1416,18 @@ impl Interp {
                 };
                 let proto_for_ctor = proto.clone();
                 let ctor_fn = constructor_fn.clone();
+                let private_for_ctor = private_fields.clone();
                 let constructor_native = Value::Native(Rc::new(move |it, args, _| {
                     let instance = JsObject::new(ObjKind::Plain);
                     instance.borrow_mut().props.insert("__proto__".into(), Value::Object(proto_for_ctor.clone()));
-                    let instance_value = Value::Object(instance);
+                    let instance_value = Value::Object(instance.clone());
+                    for (field, init) in &private_for_ctor {
+                        let value = match init {
+                            Some(expr) => it.eval(expr, field_env.clone(), instance_value.clone())?,
+                            None => Value::Undefined,
+                        };
+                        instance.borrow_mut().props.insert(format!("#{field}"), value);
+                    }
                     if !matches!(ctor_fn, Value::Undefined) {
                         it.call_value(&ctor_fn, instance_value.clone(), args)?;
                     }
@@ -1147,7 +1445,16 @@ impl Interp {
                         class_object.borrow_mut().props.insert(static_name.clone(), value);
                     }
                 }
-                env.borrow_mut().define(name, Value::Object(class_object));
+                let mut class_value = Value::Object(class_object);
+                for decorator in decorators {
+                    if let Some(f) = env.borrow().get(decorator).or_else(|| self.global.borrow().get(decorator)) {
+                        match self.call_value(&f, Value::Undefined, &[class_value.clone()]) {
+                            Ok(Value::Undefined) | Err(_) => {}
+                            Ok(v) => class_value = v,
+                        }
+                    }
+                }
+                env.borrow_mut().define(name, class_value);
                 Flow::Normal
             }
             Stmt::Switch { expr, cases } => {
@@ -1348,7 +1655,7 @@ impl Interp {
                 let b = o.borrow();
                 match b.kind {
                     ObjKind::Array => (0..to_num(b.props.get("length").unwrap_or(&Value::Num(0.0))) as usize).map(|i| i.to_string()).collect(),
-                    _ => b.props.keys().filter(|k| !k.starts_with('_')).cloned().collect(),
+                    _ => { let mut keys: Vec<String> = b.props.keys().filter(|k| !k.starts_with('_')).cloned().collect(); keys.sort(); keys },
                 }
             }
             Value::Str(s) => s.chars().enumerate().map(|(i, _)| i.to_string()).collect(),
@@ -1367,7 +1674,9 @@ impl Interp {
     fn eval_inner(&mut self, expr: &Expr, env: EnvRef, this: Value) -> Result<Value, Value> {
         match expr {
             Expr::Num(v) => Ok(Value::Num(*v)),
+            Expr::BigInt(v) => Ok(Value::BigInt(*v)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
+            Expr::Import(spec) => Ok(self.module_promise(spec)),
             Expr::RegexLit(p, f) => Ok(regex_value(p, f)),
             Expr::Bool(v) => Ok(Value::Bool(*v)),
             Expr::Null => Ok(Value::Null),
@@ -1422,6 +1731,13 @@ impl Interp {
                 }
                 Ok(v)
             }
+            Expr::Decorate { decorator, inner } => {
+                let target = self.eval(inner, env.clone(), this.clone())?;
+                let decorator_value = env.borrow().get(decorator).or_else(|| self.global.borrow().get(decorator)).unwrap_or(Value::Undefined);
+                if matches!(decorator_value, Value::Undefined) { return Ok(target); }
+                let decorated = self.call_value(&decorator_value, Value::Undefined, &[target.clone()])?;
+                Ok(if matches!(decorated, Value::Undefined) { target } else { decorated })
+            }
             Expr::Function { name: _, params, body } => Ok(Value::Func(Rc::new(Function {
                 name: None, params: params.clone(), body: body.clone(), env: env.clone(),
             }))),
@@ -1434,12 +1750,13 @@ impl Interp {
                 let v = self.eval(expr, env, this)?;
                 Ok(match op.as_str() {
                     "!" => Value::Bool(!truthy(&v)),
-                    "-" => Value::Num(-to_num(&v)),
-                    "+" => Value::Num(to_num(&v)),
-                    "~" => Value::Num((!(to_num(&v) as i64)) as f64),
+                    "-" => match &v { Value::BigInt(n) => Value::BigInt(-n), _ => Value::Num(-to_num(&v)) },
+                    "+" => match &v { Value::BigInt(n) => Value::BigInt(*n), _ => Value::Num(to_num(&v)) },
+                    "~" => match &v { Value::BigInt(n) => Value::BigInt(!n), _ => Value::Num((!(to_num(&v) as i64)) as f64) },
                     "typeof" => Value::Str(match v {
                         Value::Undefined => "undefined", Value::Null => "object", Value::Bool(_) => "boolean",
-                        Value::Num(_) => "number", Value::Str(_) => "string", Value::Func(_) | Value::Native(_) => "function", _ => "object",
+                        Value::Num(_) => "number", Value::BigInt(_) => "bigint", Value::Str(_) => "string",
+                        Value::Func(_) | Value::Native(_) => "function", _ => "object",
                     }.into()),
                     "void" => Value::Undefined,
                     _ => Value::Undefined,
@@ -1447,8 +1764,10 @@ impl Interp {
             }
             Expr::Update { op, expr, prefix } => {
                 let old = self.eval(expr, env.clone(), this.clone())?;
-                let delta = if op == "++" { 1.0 } else { -1.0 };
-                let new = Value::Num(to_num(&old) + delta);
+                let new = match &old {
+                    Value::BigInt(n) => Value::BigInt(if op == "++" { n + 1 } else { n - 1 }),
+                    _ => Value::Num(to_num(&old) + if op == "++" { 1.0 } else { -1.0 }),
+                };
                 self.assign(expr, new.clone(), env, this)?;
                 Ok(if *prefix { new } else { old })
             }
@@ -1659,7 +1978,12 @@ impl Interp {
         match &v {
             Value::Str(s) => {
                 if key == "then" { return Some(Value::Native(Self::primitive_then(v.clone()))); }
-                return string_prop(s, key);
+                if key == "length" { return string_prop(s, key); }
+                if let Some(cached) = self.cached_builtin(1, key) { return Some(cached); }
+                match string_prop(s, key) {
+                    Some(value) => return Some(self.remember_builtin(1, key, value)),
+                    None => return None,
+                }
             }
             Value::Num(n) => {
                 if key == "then" { return Some(Value::Native(Self::primitive_then(v.clone()))); }
@@ -1669,6 +1993,14 @@ impl Interp {
                         let digits = a.first().map(to_num).unwrap_or(0.0).clamp(0.0, 100.0) as usize;
                         Ok(Value::Str(format!("{value:.digits$}")))
                     })));
+                }
+                return None;
+            }
+            Value::BigInt(n) => {
+                if key == "then" { return Some(Value::Native(Self::primitive_then(v.clone()))); }
+                if key == "toString" || key == "valueOf" {
+                    let value = *n;
+                    return Some(Value::Native(Rc::new(move |_, _, _| Ok(Value::Str(value.to_string())))));
                 }
                 return None;
             }
@@ -1713,7 +2045,7 @@ impl Interp {
                         if key == "addEventListener" {
                             return Some(Value::Native(Rc::new(|it, a, _| {
                                 if let (Some(t), Some(Value::Func(f))) = (a.first(), a.get(1)) {
-                                    it.listeners.push((0, to_string(t), Value::Func(f.clone())));
+                                    it.listeners.push((NodeId::from(0), to_string(t), Value::Func(f.clone())));
                                 }
                                 Ok(Value::Undefined)
                             })));
@@ -1738,7 +2070,8 @@ impl Interp {
                     ObjKind::Math => {
                         if key == "PI" { return Some(Value::Num(std::f64::consts::PI)); }
                         if key == "E" { return Some(Value::Num(std::f64::consts::E)); }
-                        if let Some(f) = math_prop(key) { return Some(Value::Native(f)); }
+                        if let Some(cached) = self.cached_builtin(3, key) { return Some(cached); }
+                        if let Some(f) = math_prop(key) { return Some(self.remember_builtin(3, key, Value::Native(f))); }
                     }
                     ObjKind::Location => return self.location_prop(key),
                     ObjKind::Event | ObjKind::CanvasCtx(_) => return b.props.get(key).cloned(),
@@ -1749,7 +2082,9 @@ impl Interp {
                             return Some(Value::Native(Rc::new(move |_, _, _| Ok(iterator_object(values.clone())))));
                         }
                         if let Some(p) = b.props.get(key) { return Some(p.clone()); }
-                        if let Some(f) = array_prop(key) { return Some(Value::Native(f)); }
+                        drop(b);
+                        if let Some(cached) = self.cached_builtin(2, key) { return Some(cached); }
+                        if let Some(f) = array_prop(key) { return Some(self.remember_builtin(2, key, Value::Native(f))); }
                     }
                     ObjKind::Plain => {
                         let proxy = {
@@ -1774,6 +2109,9 @@ impl Interp {
                         if key == "buffer" {
                             if let Some(buffer) = buffer { return Some(buffer); }
                         }
+                        if kind.as_deref() == Some("Date") {
+                            if let Some(f) = date_method(key) { return Some(Value::Native(f)); }
+                        }
                         if let Some(kind) = kind {
                             if element_size(&kind) > 0 && key.chars().all(|c| c.is_ascii_digit()) {
                                 if let Ok(index) = key.parse::<usize>() {
@@ -1789,9 +2127,12 @@ impl Interp {
                             return Some(Value::Native(Rc::new(move |_, _, this| Ok(this))));
                         }
                         if let Some(p) = b.props.get(key) { return Some(p.clone()); }
+                        drop(b);
+                        if let Some(f) = find_accessor(o, "__get:", key) {
+                            return self.call_value(&f, v.clone(), &[]).ok();
+                        }
+                        let parent = { o.borrow().props.get("__proto__").cloned() };
                         if key != "__proto__" {
-                            let parent = b.props.get("__proto__").cloned();
-                            drop(b);
                             if let Some(Value::Object(proto)) = parent {
                                 return self.get_prop(Value::Object(proto), key);
                             }
@@ -1815,6 +2156,67 @@ impl Interp {
                     return Some(Value::Native(Rc::new(|_, a, _| {
                         Ok(Value::Bool(matches!(a.first(), Some(Value::Object(o)) if o.borrow().kind == ObjKind::Array)))
                     })));
+                }
+                if key == "isNaN" {
+                    return Some(Value::Native(Rc::new(|_, a, _| Ok(Value::Bool(a.first().map(to_num).map(|n| n.is_nan()).unwrap_or(true))))));
+                }
+                if key == "isSafeInteger" {
+                    return Some(Value::Native(Rc::new(|_, a, _| Ok(Value::Bool(a.first().map(to_num).map(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0).unwrap_or(false))))));
+                }
+                if key == "MAX_SAFE_INTEGER" { return Some(Value::Num(9_007_199_254_740_991.0)); }
+                if key == "MIN_SAFE_INTEGER" { return Some(Value::Num(-9_007_199_254_740_991.0)); }
+                if key == "EPSILON" { return Some(Value::Num(f64::EPSILON)); }
+                if key == "MAX_VALUE" { return Some(Value::Num(f64::MAX)); }
+                if key == "MIN_VALUE" { return Some(Value::Num(f64::MIN_POSITIVE)); }
+                if key == "NaN" { return Some(Value::Num(f64::NAN)); }
+                if key == "from" {
+                    return Some(Value::Native(Rc::new(|it, a, _| {
+                        let values = it.values(a.first().unwrap_or(&Value::Undefined));
+                        let map = a.get(1).cloned();
+                        let mut mapped = Vec::new();
+                        for (i, value) in values.into_iter().enumerate() {
+                            let result = match &map {
+                                Some(f) => it.call_value(f, Value::Undefined, &[value, Value::Num(i as f64)])?,
+                                None => value,
+                            };
+                            mapped.push(result);
+                        }
+                        Ok(Value::Object(array_of(mapped)))
+                    })));
+                }
+                if key == "of" {
+                    return Some(Value::Native(Rc::new(|_, a, _| Ok(Value::Object(array_of(a.to_vec()))))));
+                }
+                if key == "fromCharCode" {
+                    return Some(Value::Native(Rc::new(|_, a, _| Ok(Value::Str(a.iter().map(|v| char::from_u32(to_num(v) as u32).unwrap_or('\0')).collect())))));
+                }
+                if key == "now" {
+                    return Some(Value::Native(Rc::new(|_, _, _| Ok(Value::Num(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0))))));
+                }
+                if key == "UTC" {
+                    return Some(Value::Native(Rc::new(|_, a, _| Ok(Value::Num(date_from_parts(a))))));
+                }
+                if key == "parse" {
+                    return Some(Value::Native(Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_string).map(|s| date_parse(&s)).unwrap_or(f64::NAN))))));
+                }
+                if key == "asIntN" || key == "asUintN" {
+                    let signed = key == "asIntN";
+                    return Some(Value::Native(Rc::new(move |_, a, _| {
+                        let bits = a.first().map(to_num).unwrap_or(64.0).clamp(1.0, 64.0) as u32;
+                        let n = a.get(1).map(as_bigint).flatten().unwrap_or(0);
+                        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                        let truncated = (n as u64) & mask;
+                        let value = if signed && bits > 0 && (truncated & (1u64 << (bits - 1))) != 0 {
+                            (truncated as i64) - (1i64 << bits)
+                        } else { truncated as i64 };
+                        Ok(Value::BigInt(value as i128))
+                    })));
+                }
+                if key == "isView" {
+                    return Some(Value::Native(Rc::new(|_, a, _| Ok(Value::Bool(matches!(a.first(), Some(Value::Object(o)) if o.borrow().props.contains_key("__buffer")))))));
+                }
+                if key == "allSettled" || key == "any" || key == "race" {
+                    return Some(Value::Native(Rc::new(|_, a, _| Ok(promise_of(a.first().cloned().unwrap_or(Value::Undefined))))));
                 }
             }
             _ => {}
@@ -1887,6 +2289,10 @@ impl Interp {
                             }
                         }
                     }
+                    if let Some(f) = find_accessor(o, "__set:", key) {
+                        let _ = self.call_value(&f, v.clone(), &[value.clone()]);
+                        return;
+                    }
                     o.borrow_mut().props.insert(key.to_string(), value);
                 }
                 ObjKind::Array => {
@@ -1955,7 +2361,7 @@ impl Interp {
             }))),
             "createElement" => Some(Value::Native(Rc::new(|it, a, _| {
                 let tag = a.first().map(to_string).unwrap_or_else(|| "div".into());
-                let id = it.dom.create(ferrum_html::NodeKind::Element { tag, attrs: Vec::new() });
+                let id = it.dom.create(ferrum_html::NodeKind::Element { tag: tag.into(), attrs: Vec::new() });
                 Ok(it.dom_value(id))
             }))),
             "evaluate" => Some(Value::Native(Rc::new(|it, a, _| {
@@ -1972,15 +2378,15 @@ impl Interp {
             }))),
             "createTextNode" => Some(Value::Native(Rc::new(|it, a, _| {
                 let text = a.first().map(to_string).unwrap_or_default();
-                let id = it.dom.create(ferrum_html::NodeKind::Text(text));
+                let id = it.dom.create(ferrum_html::NodeKind::Text(text.into()));
                 Ok(it.dom_value(id))
             }))),
             "addEventListener" => Some(Value::Native(Rc::new(|it, a, _| {
                 if let (Some(t), Some(Value::Func(f))) = (a.first(), a.get(1)) {
                     let capture = matches!(a.get(2), Some(Value::Bool(true)))
                         || matches!(a.get(2), Some(Value::Object(o)) if matches!(o.borrow().props.get("capture"), Some(Value::Bool(true))));
-                    if capture { it.capture_listeners.push((0, to_string(t), Value::Func(f.clone()))); }
-                    else { it.listeners.push((0, to_string(t), Value::Func(f.clone()))); }
+                    if capture { it.capture_listeners.push((NodeId::from(0), to_string(t), Value::Func(f.clone()))); }
+                    else { it.listeners.push((NodeId::from(0), to_string(t), Value::Func(f.clone()))); }
                 }
                 Ok(Value::Undefined)
             }))),
@@ -2045,15 +2451,14 @@ impl Interp {
                 let mode = key.to_string();
                 Some(Value::Native(Rc::new(move |it, a, _| {
                     let name = a.first().map(to_string).unwrap_or_default();
-                    let exists = it.dom.attr(id, &name).is_some();
+                    let exists = it.dom.attr(id, &name).is_some() && !it.attr_removed(id, &name);
                     match mode.as_str() {
                         "hasAttribute" => return Ok(Value::Bool(exists)),
                         "removeAttribute" => {
                             if exists {
                                 let old = it.dom.attr(id, &name).unwrap_or("").to_string();
-                                if let ferrum_html::NodeKind::Element { attrs, .. } = &mut it.dom.nodes[id].kind {
-                                    attrs.retain(|attr| attr.0 != name);
-                                }
+                                it.dom.set_attr(id, &name, "");
+                                it.removed_attrs.entry(id).or_default().push(name.clone());
                                 it.record_mutation(id, "attributes", &name, old, String::new(), Vec::new(), Vec::new());
                             }
                         }
@@ -2062,11 +2467,11 @@ impl Interp {
                             let add = force.unwrap_or(!exists);
                             if add && !exists {
                                 it.dom.set_attr(id, &name, "");
+                                it.clear_removed_attr(id, &name);
                                 it.record_mutation(id, "attributes", &name, String::new(), String::new(), Vec::new(), Vec::new());
                             } else if !add && exists {
-                                if let ferrum_html::NodeKind::Element { attrs, .. } = &mut it.dom.nodes[id].kind {
-                                    attrs.retain(|attr| attr.0 != name);
-                                }
+                                it.dom.set_attr(id, &name, "");
+                                it.removed_attrs.entry(id).or_default().push(name.clone());
                                 it.record_mutation(id, "attributes", &name, String::new(), String::new(), Vec::new(), Vec::new());
                             }
                             return Ok(Value::Bool(add));
@@ -2087,9 +2492,9 @@ impl Interp {
                 let parent = if matches!(position.as_str(), "beforebegin" | "afterend") {
                     it.dom.nodes[id].parent.unwrap_or(it.dom.root)
                 } else { id };
-                let before = it.dom.nodes[parent].children.len();
+                let before = it.dom.children(parent).len();
                 parse_fragment(&html, &mut it.dom, parent);
-                let added: Vec<NodeId> = it.dom.nodes[parent].children[before..].to_vec();
+                let added: Vec<NodeId> = it.dom.children(parent)[before..].to_vec();
                 match position.as_str() {
                     "beforebegin" => {
                         for node in added.iter().copied() { it.dom.insert_before(parent, node, Some(id)); }
@@ -2108,6 +2513,7 @@ impl Interp {
             }))),
             "getAttribute" => Some(Value::Native(Rc::new(move |it, a, _| {
                 let k = a.first().map(to_string).unwrap_or_default();
+                if it.attr_removed(id, &k) { return Ok(Value::Null); }
                 Ok(it.dom.attr(id, &k).map(|v| Value::Str(v.to_string())).unwrap_or(Value::Null))
             }))),
             "addEventListener" => Some(Value::Native(Rc::new(move |it, a, _| {
@@ -2171,7 +2577,7 @@ impl Interp {
             }))),
             "cloneNode" => Some(Value::Native(Rc::new(move |it, a, _| {
                 let deep = a.first().map(truthy).unwrap_or(false);
-                let parent = it.dom.nodes[id].parent.unwrap_or(0);
+                let parent = it.dom.nodes[id].parent.unwrap_or(NodeId::from(0));
                 let copy = it.dom.clone_node(id, parent, deep);
                 it.dom.detach(copy);
                 Ok(it.dom_value(copy))
@@ -2277,7 +2683,7 @@ impl Interp {
         match key {
             "textContent" | "innerText" => self.dom.set_text_content(id, &v),
             "innerHTML" => {
-                let children: Vec<NodeId> = self.dom.nodes[id].children.clone();
+                let children: Vec<NodeId> = self.dom.children(id);
                 for c in children { self.dom.remove(c); }
                 parse_fragment(&v, &mut self.dom, id);
             }
@@ -2337,6 +2743,7 @@ pub fn truthy(v: &Value) -> bool {
         Value::Undefined | Value::Null => false,
         Value::Bool(b) => *b,
         Value::Num(n) => *n != 0.0 && !n.is_nan(),
+        Value::BigInt(n) => *n != 0,
         Value::Str(s) => !s.is_empty(),
         _ => true,
     }
@@ -2345,10 +2752,17 @@ pub fn truthy(v: &Value) -> bool {
 pub fn to_num(v: &Value) -> f64 {
     match v {
         Value::Num(n) => *n,
+        Value::BigInt(n) => *n as f64,
         Value::Bool(b) => if *b { 1.0 } else { 0.0 },
         Value::Null => 0.0,
         Value::Undefined => f64::NAN,
-        Value::Str(s) => s.trim().parse().unwrap_or(f64::NAN),
+        Value::Str(s) => {
+            let t = s.trim();
+            if t.is_empty() { return 0.0; }
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).map(|v| v as f64).unwrap_or(f64::NAN)
+            } else { t.parse().unwrap_or(f64::NAN) }
+        }
         Value::Object(_) => f64::NAN,
         _ => f64::NAN,
     }
@@ -2366,6 +2780,7 @@ pub fn to_string(v: &Value) -> String {
             else { n.to_string() }
         }
         Value::Str(s) => s.clone(),
+        Value::BigInt(n) => n.to_string(),
         Value::Func(_) | Value::Native(_) => "function".into(),
         Value::Object(o) => {
             let b = o.borrow();
@@ -2380,6 +2795,7 @@ fn strict_eq(a: &Value, b: &Value) -> bool {
         (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::BigInt(x), Value::BigInt(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
         (Value::Func(x), Value::Func(y)) => Rc::ptr_eq(x, y),
@@ -2392,11 +2808,54 @@ fn loose_eq(a: &Value, b: &Value) -> bool {
         (Value::Null, Value::Undefined) | (Value::Undefined, Value::Null) => true,
         (Value::Num(_) | Value::Str(_) | Value::Bool(_), Value::Num(_) | Value::Str(_) | Value::Bool(_)) => to_num(a) == to_num(b),
         (Value::Bool(_), _) | (_, Value::Bool(_)) => to_num(a) == to_num(b),
+        (Value::BigInt(_), _) | (_, Value::BigInt(_)) => to_num(a) == to_num(b),
         _ => strict_eq(a, b),
     }
 }
 
+fn as_bigint(v: &Value) -> Option<i128> {
+    match v {
+        Value::BigInt(n) => Some(*n),
+        Value::Num(n) if n.fract() == 0.0 && n.is_finite() => Some(*n as i128),
+        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+        Value::Str(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 fn binary_op(op: &str, l: &Value, r: &Value) -> Result<Value, Value> {
+    let big_l = matches!(l, Value::BigInt(_));
+    let big_r = matches!(r, Value::BigInt(_));
+    if (big_l || big_r) && !matches!(op, "==" | "!=" | "===" | "!==")
+        && !(op == "+" && (matches!(l, Value::Str(_)) || matches!(r, Value::Str(_)))) {
+        if let (Some(a), Some(b)) = (as_bigint(l), as_bigint(r)) {
+            return Ok(match op {
+                "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" => {
+                    if (big_l && !matches!(l, Value::BigInt(_))) || (big_r && !matches!(r, Value::BigInt(_))) {
+                        return Err(Value::Str("TypeError: Cannot mix BigInt and other types".into()));
+                    }
+                    let value = match op {
+                        "+" => a.checked_add(b).unwrap_or(0),
+                        "-" => a.checked_sub(b).unwrap_or(0),
+                        "*" => a.checked_mul(b).unwrap_or(0),
+                        "/" => if b == 0 { 0 } else { a / b },
+                        "%" => if b == 0 { 0 } else { a % b },
+                        "**" => a.checked_pow(b.max(0) as u32).unwrap_or(0),
+                        "&" => a & b,
+                        "|" => a | b,
+                        "^" => a ^ b,
+                        "<<" => a << (b as u32 & 63),
+                        ">>" => a >> (b as u32 & 63),
+                        _ => 0,
+                    };
+                    Value::BigInt(value)
+                }
+                "<" => Value::Bool(a < b), ">" => Value::Bool(a > b),
+                "<=" => Value::Bool(a <= b), ">=" => Value::Bool(a >= b),
+                _ => Value::Undefined,
+            });
+        }
+    }
     Ok(match op {
         "+" => match (l, r) {
             (Value::Str(_), _) | (_, Value::Str(_)) => Value::Str(format!("{}{}", to_string(l), to_string(r))),
@@ -2420,6 +2879,7 @@ fn binary_op(op: &str, l: &Value, r: &Value) -> Result<Value, Value> {
         "^" => Value::Num((to_num(l) as i64 ^ to_num(r) as i64) as f64),
         "<<" => Value::Num(((to_num(l) as i64) << (to_num(r) as u32 & 63)) as f64),
         ">>" => Value::Num((to_num(l) as i64 >> (to_num(r) as u32 & 63)) as f64),
+        ">>>" => Value::Num(((to_num(l) as i64 as u64) >> (to_num(r) as u32 & 63)) as f64),
         _ => Value::Undefined,
     })
 }
@@ -2429,6 +2889,7 @@ fn json_stringify(v: &Value) -> String {
         Value::Undefined | Value::Null | Value::Func(_) | Value::Native(_) => "null".into(),
         Value::Bool(b) => b.to_string(),
         Value::Num(n) => if n.is_finite() { n.to_string() } else { "null".into() },
+        Value::BigInt(n) => n.to_string(),
         Value::Str(s) => {
             let mut out = String::from("\"");
             for c in s.chars() {
@@ -2593,28 +3054,113 @@ fn query_pairs(query: &str) -> Vec<(String, String)> {
 
 fn search_params_object(pairs: Vec<(String, String)>) -> Value {
     let o = JsObject::new(ObjKind::Plain);
-    o.borrow_mut().props.insert("__pairs".into(), Value::Str(pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")));
-    o.borrow_mut().props.insert("get".into(), Value::Native(Rc::new(|_, a, this| {
+    let stored = array_of(pairs.into_iter().map(|(k, v)| {
+        Value::Object(array_of(vec![Value::Str(k), Value::Str(v)]))
+    }).collect());
+    o.borrow_mut().props.insert("__pairs".into(), Value::Object(stored));
+    let read_pairs = |this: &Value| -> Vec<(String, String)> {
+        match this {
+            Value::Object(o) => match o.borrow().props.get("__pairs") { Some(Value::Object(a)) => {
+                let n = to_num(a.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                (0..n).filter_map(|i| match a.borrow().props.get(&i.to_string()) {
+                    Some(Value::Object(pair)) => Some((
+                        pair.borrow().props.get("0").map(to_string).unwrap_or_default(),
+                        pair.borrow().props.get("1").map(to_string).unwrap_or_default(),
+                    )),
+                    _ => None,
+                }).collect()
+            }, _ => Vec::new() },
+            _ => Vec::new(),
+        }
+    };
+    let write_pairs = |this: &Value, pairs: Vec<(String, String)>| {
+        if let Value::Object(o) = this {
+            o.borrow_mut().props.insert("__pairs".into(), Value::Object(array_of(pairs.into_iter().map(|(k, v)| {
+                Value::Object(array_of(vec![Value::Str(k), Value::Str(v)]))
+            }).collect())));
+        }
+    };
+    o.borrow_mut().props.insert("get".into(), Value::Native(Rc::new(move |_, a, this| {
         let key = a.first().map(to_string).unwrap_or_default();
-        let pairs = match &this { Value::Object(o) => match o.borrow().props.get("__pairs") { Some(Value::Str(s)) => query_pairs(s), _ => Vec::new() }, _ => Vec::new() };
-        Ok(pairs.into_iter().find(|(k, _)| k == &key).map(|(_, v)| Value::Str(v)).unwrap_or(Value::Null))
+        Ok(read_pairs(&this).into_iter().find(|(k, _)| k == &key).map(|(_, v)| Value::Str(v)).unwrap_or(Value::Null))
     })));
-    o.borrow_mut().props.insert("set".into(), Value::Native(Rc::new(|_, a, this| {
+    o.borrow_mut().props.insert("getAll".into(), Value::Native(Rc::new(move |_, a, this| {
+        let key = a.first().map(to_string).unwrap_or_default();
+        let values = read_pairs(&this).into_iter().filter(|(k, _)| k == &key).map(|(_, v)| Value::Str(v)).collect();
+        Ok(Value::Object(array_of(values)))
+    })));
+    o.borrow_mut().props.insert("has".into(), Value::Native(Rc::new(move |_, a, this| {
+        let key = a.first().map(to_string).unwrap_or_default();
+        Ok(Value::Bool(read_pairs(&this).iter().any(|(k, _)| k == &key)))
+    })));
+    o.borrow_mut().props.insert("set".into(), Value::Native(Rc::new(move |_, a, this| {
         let key = a.first().map(to_string).unwrap_or_default();
         let value = a.get(1).map(to_string).unwrap_or_default();
-        let mut pairs = match &this { Value::Object(o) => match o.borrow().props.get("__pairs") { Some(Value::Str(s)) => query_pairs(s), _ => Vec::new() }, _ => Vec::new() };
+        let mut pairs = read_pairs(&this);
         if let Some(entry) = pairs.iter_mut().find(|(k, _)| k == &key) { entry.1 = value; }
         else { pairs.push((key, value)); }
-        if let Value::Object(o) = &this {
-            o.borrow_mut().props.insert("__pairs".into(), Value::Str(pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")));
+        write_pairs(&this, pairs);
+        Ok(Value::Undefined)
+    })));
+    o.borrow_mut().props.insert("append".into(), Value::Native(Rc::new(move |_, a, this| {
+        let key = a.first().map(to_string).unwrap_or_default();
+        let value = a.get(1).map(to_string).unwrap_or_default();
+        let mut pairs = read_pairs(&this);
+        pairs.push((key, value));
+        write_pairs(&this, pairs);
+        Ok(Value::Undefined)
+    })));
+    o.borrow_mut().props.insert("delete".into(), Value::Native(Rc::new(move |_, a, this| {
+        let key = a.first().map(to_string).unwrap_or_default();
+        let pairs = read_pairs(&this).into_iter().filter(|(k, _)| k != &key).collect();
+        write_pairs(&this, pairs);
+        Ok(Value::Undefined)
+    })));
+    o.borrow_mut().props.insert("sort".into(), Value::Native(Rc::new(move |_, _, this| {
+        let mut pairs = read_pairs(&this);
+        pairs.sort();
+        write_pairs(&this, pairs);
+        Ok(Value::Undefined)
+    })));
+    o.borrow_mut().props.insert("forEach".into(), Value::Native(Rc::new(move |it, a, this| {
+        let callback = a.first().cloned().unwrap_or(Value::Undefined);
+        for (v, k) in read_pairs(&this) {
+            let _ = it.call_value(&callback, Value::Undefined, &[Value::Str(v), Value::Str(k), this.clone()])?;
         }
         Ok(Value::Undefined)
     })));
-    o.borrow_mut().props.insert("toString".into(), Value::Native(Rc::new(|_, _, this| {
-        let pairs = match &this { Value::Object(o) => match o.borrow().props.get("__pairs") { Some(Value::Str(s)) => query_pairs(s), _ => Vec::new() }, _ => Vec::new() };
-        Ok(Value::Str(pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")))
+    o.borrow_mut().props.insert("keys".into(), Value::Native(Rc::new(move |_, _, this| {
+        Ok(iterator_object(read_pairs(&this).into_iter().map(|(k, _)| Value::Str(k)).collect()))
+    })));
+    o.borrow_mut().props.insert("values".into(), Value::Native(Rc::new(move |_, _, this| {
+        Ok(iterator_object(read_pairs(&this).into_iter().map(|(_, v)| Value::Str(v)).collect()))
+    })));
+    o.borrow_mut().props.insert("entries".into(), Value::Native(Rc::new(move |_, _, this| {
+        Ok(iterator_object(read_pairs(&this).into_iter().map(|(k, v)| Value::Object(array_of(vec![Value::Str(k), Value::Str(v)]))).collect()))
+    })));
+    o.borrow_mut().props.insert("Symbol.iterator".into(), Value::Native(Rc::new(move |_, _, this| {
+        Ok(iterator_object(read_pairs(&this).into_iter().map(|(k, v)| Value::Object(array_of(vec![Value::Str(k), Value::Str(v)]))).collect()))
+    })));
+    o.borrow_mut().props.insert("toString".into(), Value::Native(Rc::new(move |_, _, this| {
+        Ok(Value::Str(read_pairs(&this).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")))
     })));
     Value::Object(o)
+}
+
+fn find_accessor(root: &Rc<RefCell<JsObject>>, prefix: &str, key: &str) -> Option<Value> {
+    let mut current = Some(root.clone());
+    let mut guard = 0;
+    while let Some(o) = current {
+        guard += 1;
+        if guard > 64 { return None; }
+        let (found, parent) = {
+            let b = o.borrow();
+            (b.props.get(&format!("{prefix}{key}")).cloned(), b.props.get("__proto__").cloned())
+        };
+        if let Some(f) = found { return Some(f); }
+        current = match parent { Some(Value::Object(p)) => Some(p), _ => None };
+    }
+    None
 }
 
 fn event_target_methods(target: &Value) {
@@ -2686,6 +3232,192 @@ fn event_target_methods(target: &Value) {
     o.borrow_mut().props.insert("addEventListener".into(), Value::Native(add));
     o.borrow_mut().props.insert("removeEventListener".into(), Value::Native(remove));
     o.borrow_mut().props.insert("dispatchEvent".into(), Value::Native(dispatch));
+}
+
+fn queue_event(it: &mut Interp, target: &Value, event: Value) {
+    let target = target.clone();
+    let event_type = match &event {
+        Value::Object(o) => o.borrow().props.get("type").map(to_string).unwrap_or_default(),
+        other => to_string(other),
+    };
+    let callback: NativeFn = Rc::new(move |it, _, _| {
+        let dispatch = it.get_prop(target.clone(), "dispatchEvent").unwrap_or(Value::Undefined);
+        let _ = it.call_value(&dispatch, target.clone(), &[event.clone()]);
+        let handler = it.get_prop(target.clone(), &format!("on{event_type}")).unwrap_or(Value::Undefined);
+        if matches!(handler, Value::Func(_) | Value::Native(_)) {
+            let _ = it.call_value(&handler, target.clone(), &[event.clone()]);
+        }
+        Ok(Value::Undefined)
+    });
+    it.microtasks.push(Value::Native(callback));
+}
+
+fn date_value_ms(value: &Value) -> f64 {
+    match value {
+        Value::Num(n) => *n,
+        Value::BigInt(n) => *n as f64,
+        Value::Str(s) => s.trim().parse().unwrap_or_else(|_| date_parse(s)),
+        Value::Object(o) if matches!(o.borrow().props.get("__kind"), Some(Value::Str(s)) if s == "Date") =>
+            to_num(o.borrow().props.get("__time").unwrap_or(&Value::Num(0.0))),
+        other => to_num(other),
+    }
+}
+
+fn date_parse(text: &str) -> f64 {
+    let trimmed = text.trim();
+    if let Ok(ms) = trimmed.parse::<f64>() { return ms; }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 10 {
+        let year = trimmed[0..4].parse::<i64>().unwrap_or(1970);
+        let month = trimmed[5..7].parse::<i64>().unwrap_or(1);
+        let day = trimmed[8..10].parse::<i64>().unwrap_or(1);
+        let mut hour = 0i64; let mut minute = 0i64; let mut second = 0i64;
+        if bytes.len() >= 19 {
+            hour = trimmed[11..13].parse().unwrap_or(0);
+            minute = trimmed[14..16].parse().unwrap_or(0);
+            second = trimmed[17..19].parse().unwrap_or(0);
+        }
+        let days = days_from_civil(year, month.clamp(1, 12), day.clamp(1, 31));
+        (days as f64) * 86_400_000.0 + (hour * 3600 + minute * 60 + second) as f64 * 1000.0
+    } else { f64::NAN }
+}
+
+fn date_from_parts(args: &[Value]) -> f64 {
+    let num = |i: usize, default: i64| args.get(i).map(to_num).unwrap_or(default as f64) as i64;
+    let year = num(0, 1970);
+    let month = if args.len() > 1 { num(1, 0) + 1 } else { 1 };
+    let day = num(2, 1);
+    let hour = num(3, 0);
+    let minute = num(4, 0);
+    let second = num(5, 0);
+    let ms = num(6, 0);
+    days_from_civil(year, month.clamp(1, 12), day.clamp(1, 31)) as f64 * 86_400_000.0
+        + (hour * 3600 + minute * 60 + second) as f64 * 1000.0 + ms as f64
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+fn date_parts(ms: f64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
+    if !ms.is_finite() { return (0, 1, 1, 0, 0, 0, 0, 4); }
+    let total = ms.floor() as i64;
+    let days = total.div_euclid(86_400_000);
+    let within = total.rem_euclid(86_400_000);
+    let (y, m, d) = civil_from_days(days);
+    let hour = within / 3_600_000;
+    let minute = (within % 3_600_000) / 60_000;
+    let second = (within % 60_000) / 1000;
+    let milli = within % 1000;
+    let weekday = (days + 4).rem_euclid(7);
+    (y, m, d, hour, minute, second, milli, weekday)
+}
+
+fn date_iso(ms: f64) -> String {
+    if !ms.is_finite() { return "Invalid Date".into(); }
+    let (y, m, d, h, min, s, milli, _) = date_parts(ms);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", y, m, d, h, min, s, milli)
+}
+
+fn date_value(ms: f64) -> Value {
+    let o = JsObject::new(ObjKind::Plain);
+    o.borrow_mut().props.insert("__kind".into(), Value::Str("Date".into()));
+    o.borrow_mut().props.insert("__time".into(), Value::Num(ms));
+    Value::Object(o)
+}
+
+fn date_method(key: &str) -> Option<NativeFn> {
+    let is_json = key == "toJSON";
+    let getter = |index: usize| -> NativeFn {
+        Rc::new(move |_, _, this| {
+            let ms = date_value_ms(&this);
+            let parts = date_parts(ms);
+            if ms.is_nan() { return Ok(Value::Num(f64::NAN)); }
+            Ok(Value::Num(match index { 0 => parts.0, 1 => parts.1, 2 => parts.2, 3 => parts.3, 4 => parts.4, 5 => parts.5, 6 => parts.6, 7 => parts.7, _ => 0 } as f64))
+        })
+    };
+    Some(match key {
+        "getTime" | "valueOf" | "toJSON" => { let is_json = is_json; Rc::new(move |_, _, this| {
+            let ms = date_value_ms(&this);
+            if is_json && !ms.is_finite() { return Ok(Value::Null); }
+            Ok(Value::Num(ms))
+        }) },
+        "getFullYear" | "getUTCFullYear" => getter(0),
+        "getMonth" | "getUTCMonth" => Rc::new(|_, _, this| Ok(Value::Num(date_parts(date_value_ms(&this)).1 as f64 - 1.0))),
+        "getDate" | "getUTCDate" => getter(2),
+        "getDay" | "getUTCDay" => getter(7),
+        "getHours" | "getUTCHours" => getter(3),
+        "getMinutes" | "getUTCMinutes" => getter(4),
+        "getSeconds" | "getUTCSeconds" => getter(5),
+        "getMilliseconds" | "getUTCMilliseconds" => getter(6),
+        "getTimezoneOffset" => Rc::new(|_, _, _| Ok(Value::Num(0.0))),
+        "setTime" => Rc::new(|_, a, this| {
+            let ms = a.first().map(date_value_ms).unwrap_or(f64::NAN);
+            if let Value::Object(o) = this { o.borrow_mut().props.insert("__time".into(), Value::Num(ms)); }
+            Ok(Value::Num(ms))
+        }),
+        "toISOString" => Rc::new(|_, _, this| Ok(Value::Str(date_iso(date_value_ms(&this))))),
+        "toString" | "toUTCString" => Rc::new(|_, _, this| Ok(Value::Str(date_iso(date_value_ms(&this))))),
+        "toLocaleString" => Rc::new(|_, _, this| Ok(Value::Str(date_iso(date_value_ms(&this)).replace('T', " ").trim_end_matches('Z').into()))),
+        _ => return None,
+    })
+}
+
+fn format_number_locale(value: f64, locale: &str, options: Option<&Value>) -> String {
+    let opts = options.and_then(|v| match v { Value::Object(o) => Some(o.borrow().props.clone()), _ => None });
+    let get_num = |key: &str, default: usize| -> usize {
+        opts.as_ref().and_then(|o| o.get(key)).map(|v| to_num(v).clamp(0.0, 20.0) as usize).unwrap_or(default)
+    };
+    let max = get_num("maximumFractionDigits", 2);
+    let min = get_num("minimumFractionDigits", if options.is_some() { 0 } else { 2 }).min(max);
+    let style = opts.as_ref().and_then(|o| o.get("style")).map(to_string).unwrap_or_else(|| "decimal".into());
+    let currency = opts.as_ref().and_then(|o| o.get("currency")).map(to_string).unwrap_or_else(|| "USD".into());
+    let grouping = opts.as_ref().and_then(|o| o.get("useGrouping")).map(truthy).unwrap_or(true);
+    let mut scaled = value;
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    match style.as_str() {
+        "percent" => { scaled = value * 100.0; suffix = "%".into(); }
+        "currency" => { prefix = match currency.as_str() { "EUR" => "€".into(), "RUB" => "₽".into(), _ => "$".into() }; }
+        _ => {}
+    }
+    let mut rounded = format!("{scaled:.max$}");
+    if rounded.contains('.') {
+        while rounded.ends_with('0') { rounded.pop(); }
+        if rounded.ends_with('.') { rounded.pop(); }
+    }
+    let (integer, fraction) = rounded.split_once('.').unwrap_or((&rounded, ""));
+    let negative = integer.starts_with('-');
+    let raw = integer.trim_start_matches('-');
+    let separator = if locale.starts_with("ru") || locale.starts_with("de") { "." } else { "," };
+    let mut grouped = String::new();
+    for (i, ch) in raw.chars().enumerate() {
+        if grouping && i > 0 && (raw.len() - i) % 3 == 0 { grouped.push_str(separator); }
+        grouped.push(ch);
+    }
+    let mut frac = fraction.to_string();
+    while frac.len() < min { frac.push('0'); }
+    format!("{}{}{}{}{}", if negative { "-" } else { "" }, prefix, grouped,
+        if frac.is_empty() { String::new() } else { format!(".{frac}") }, suffix)
 }
 
 fn bytes_to_string(bytes: &[u8]) -> String { bytes.iter().map(|&b| b as char).collect() }
@@ -2798,6 +3530,7 @@ fn collection_key(value: &Value) -> String {
         Value::Null => "z".into(),
         Value::Bool(b) => format!("b:{b}"),
         Value::Num(n) => format!("n:{:x}", n.to_bits()),
+        Value::BigInt(n) => format!("i:{n}"),
         Value::Str(s) => format!("s:{s}"),
         Value::Object(o) => format!("o:{:p}", Rc::as_ptr(o) as *const ()),
         Value::Func(f) => format!("f:{:p}", Rc::as_ptr(f) as *const ()),
@@ -3340,6 +4073,47 @@ fn string_prop(s: &str, key: &str) -> Option<Value> {
                 }
             }
         }))),
+        "concat" => Some(Value::Native(Rc::new(move |_, a, this| {
+            let mut text = to_string(&this);
+            for arg in a { text.push_str(&to_string(arg)); }
+            Ok(Value::Str(text))
+        }))),
+        "charCodeAt" | "codePointAt" => Some(Value::Native(Rc::new(move |_, a, this| {
+            let chars: Vec<char> = to_string(&this).chars().collect();
+            let index = a.first().map(to_num).unwrap_or(0.0) as isize;
+            let resolved = if index < 0 { chars.len() as isize + index } else { index };
+            Ok(chars.get(resolved.max(0) as usize).map(|c| Value::Num(*c as u32 as f64)).unwrap_or(Value::Num(f64::NAN)))
+        }))),
+        "lastIndexOf" => Some(Value::Native(Rc::new(move |_, a, this| {
+            let text = to_string(&this);
+            let needle = a.first().map(to_string).unwrap_or_default();
+            Ok(Value::Num(text.rfind(&needle).map(|i| i as f64).unwrap_or(-1.0)))
+        }))),
+        "substr" => Some(Value::Native(Rc::new(move |_, a, this| {
+            let chars: Vec<char> = to_string(&this).chars().collect();
+            let start = a.first().map(to_num).unwrap_or(0.0) as usize;
+            let len = a.get(1).map(to_num).map(|n| n as usize).unwrap_or(chars.len());
+            Ok(Value::Str(chars[start.min(chars.len())..(start + len).min(chars.len())].iter().collect()))
+        }))),
+        "localeCompare" => Some(Value::Native(Rc::new(move |_, a, this| {
+            let left = to_string(&this);
+            let right = a.first().map(to_string).unwrap_or_default();
+            Ok(Value::Num(match left.cmp(&right) { std::cmp::Ordering::Less => -1.0, std::cmp::Ordering::Equal => 0.0, std::cmp::Ordering::Greater => 1.0 }))
+        }))),
+        "matchAll" => Some(Value::Native(Rc::new(move |_, a, this| {
+            let text = to_string(&this);
+            let (src, fl) = regex_arg(a).unwrap_or_default();
+            let mut flags = fl;
+            if !flags.contains('g') { flags.push('g'); }
+            let matches = compile_regex(&src, &flags).map(|re| {
+                let chars = spans_to_chars(&text);
+                regex_all_matches(&re, &chars).into_iter().map(|(_, _, groups)| {
+                    Value::Object(array_of(groups.into_iter().map(|g| g.map(Value::Str).unwrap_or(Value::Undefined)).collect()))
+                }).collect()
+            }).unwrap_or_default();
+            Ok(iterator_object(matches))
+        }))),
+        "normalize" | "valueOf" | "toString" | "toWellFormed" | "isWellFormed" => Some(Value::Native(Rc::new(move |_, _, this| Ok(Value::Str(to_string(&this)))))),
         "search" => Some(Value::Native(Rc::new(move |_, a, this| {
             let text = to_string(&this);
             if let Some((src, fl)) = regex_arg(a) {
@@ -3387,7 +4161,7 @@ fn math_prop(key: &str) -> Option<NativeFn> {
     Some(match key {
         "floor" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).floor()))),
         "ceil" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).ceil()))),
-        "round" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).round()))),
+        "round" => Rc::new(|_, a, _| Ok(Value::Num((a.first().map(to_num).unwrap_or(0.0) + 0.5).floor()))),
         "abs" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).abs()))),
         "sqrt" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).sqrt()))),
         "pow" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).powf(a.get(1).map(to_num).unwrap_or(0.0))))),
@@ -3403,6 +4177,18 @@ fn math_prop(key: &str) -> Option<NativeFn> {
         "log2" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).log2()))),
         "log10" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).log10()))),
         "hypot" => Rc::new(|_, a, _| Ok(Value::Num(a.iter().map(to_num).map(|x| x * x).sum::<f64>().sqrt()))),
+        "log" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).ln()))),
+        "log1p" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).ln_1p()))),
+        "exp" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).exp()))),
+        "expm1" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).exp_m1()))),
+        "fround" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0) as f32 as f64))),
+        "clz32" => Rc::new(|_, a, _| Ok(Value::Num((a.first().map(to_num).unwrap_or(0.0) as u32).leading_zeros() as f64))),
+        "imul" => Rc::new(|_, a, _| Ok(Value::Num((a.first().map(to_num).unwrap_or(0.0) as i32).wrapping_mul(a.get(1).map(to_num).unwrap_or(0.0) as i32) as f64))),
+        "asinh" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).asinh()))),
+        "acosh" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).acosh()))),
+        "atanh" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).atanh()))),
+        "atan2" => Rc::new(|_, a, _| Ok(Value::Num(a.first().map(to_num).unwrap_or(0.0).atan2(a.get(1).map(to_num).unwrap_or(0.0))))),
+        "sum" => Rc::new(|_, a, _| Ok(Value::Num(a.iter().map(to_num).sum()))),
         _ => return None,
     })
 }
@@ -3460,11 +4246,11 @@ fn array_prop(key: &str) -> Option<NativeFn> {
             } else { Ok(Value::Undefined) }
         }),
         "reverse" => Rc::new(|_, _, this| {
-            if let Value::Object(o) = this {
+            if let Value::Object(o) = &this {
                 let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
                 let vals: Vec<Value> = (0..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect();
                 for (i, v) in vals.into_iter().rev().enumerate() { o.borrow_mut().props.insert(i.to_string(), v); }
-                return Ok(Value::Object(o));
+                if let Value::Object(o) = &this { return Ok(Value::Object(o.clone())); }
             }
             Ok(Value::Undefined)
         }),
@@ -3566,6 +4352,166 @@ fn array_prop(key: &str) -> Option<NativeFn> {
             if let Value::Object(o) = this {
                 let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
                 return Ok(Value::Object(array_of((0..n).map(|i| Value::Num(i as f64)).collect())));
+            }
+            Ok(Value::Object(array_of(Vec::new())))
+        }),
+        "values" | "Symbol.iterator" => Rc::new(|_, _, this| {
+            let values = if let Value::Object(o) = this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                (0..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect()
+            } else { Vec::new() };
+            Ok(iterator_object(values))
+        }),
+        "entries" => Rc::new(|_, _, this| {
+            let entries = if let Value::Object(o) = this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                (0..n).map(|i| {
+                    let pair = JsObject::new(ObjKind::Array);
+                    pair.borrow_mut().props.insert("0".into(), Value::Num(i as f64));
+                    pair.borrow_mut().props.insert("1".into(), o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined));
+                    pair.borrow_mut().props.insert("length".into(), Value::Num(2.0));
+                    Value::Object(pair)
+                }).collect()
+            } else { Vec::new() };
+            Ok(iterator_object(entries))
+        }),
+        "findIndex" | "findLastIndex" => Rc::new(move |it, a, this| {
+            let Value::Object(o) = &this else { return Ok(Value::Num(-1.0)) };
+            let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+            let f = a.first().cloned().unwrap_or(Value::Undefined);
+            let indices: Vec<usize> = if key == "findLastIndex" { (0..n).rev().collect() } else { (0..n).collect() };
+            for i in indices {
+                let value = o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined);
+                if truthy(&it.call_value(&f, Value::Undefined, &[value, Value::Num(i as f64), this.clone()])?) {
+                    return Ok(Value::Num(i as f64));
+                }
+            }
+            Ok(Value::Num(-1.0))
+        }),
+        "findLast" => Rc::new(|it, a, this| {
+            let Value::Object(o) = &this else { return Ok(Value::Undefined) };
+            let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+            let f = a.first().cloned().unwrap_or(Value::Undefined);
+            for i in (0..n).rev() {
+                let value = o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined);
+                if truthy(&it.call_value(&f, Value::Undefined, &[value.clone(), Value::Num(i as f64), this.clone()])?) { return Ok(value); }
+            }
+            Ok(Value::Undefined)
+        }),
+        "flatMap" => Rc::new(|it, a, this| {
+            let f = a.first().cloned().unwrap_or(Value::Undefined);
+            let mut mapped = Vec::new();
+            if let Value::Object(o) = &this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                for i in 0..n {
+                    let value = o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined);
+                    mapped.push(it.call_value(&f, Value::Undefined, &[value, Value::Num(i as f64), this.clone()])?);
+                }
+            }
+            let nested = Value::Object(array_of(mapped));
+            let flatten: NativeFn = array_prop("flat").unwrap();
+            flatten(it, &[], nested)
+        }),
+        "fill" => Rc::new(|_, a, this| {
+            if let Value::Object(ref o) = this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                let value = a.first().cloned().unwrap_or(Value::Undefined);
+                let start = a.get(1).map(to_num).unwrap_or(0.0).max(0.0) as usize;
+                let end = a.get(2).map(to_num).map(|x| x as usize).unwrap_or(n).min(n);
+                for i in start..end { o.borrow_mut().props.insert(i.to_string(), value.clone()); }
+                return Ok(this);
+            }
+            Ok(Value::Undefined)
+        }),
+        "concat" => Rc::new(|_, a, this| {
+            let mut values = if let Value::Object(o) = &this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                (0..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect()
+            } else { Vec::new() };
+            for other in a {
+                if let Value::Object(o) = other {
+                    if o.borrow().kind == ObjKind::Array {
+                        let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                        for i in 0..n { values.push(o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)); }
+                        continue;
+                    }
+                }
+                values.push(other.clone());
+            }
+            Ok(Value::Object(array_of(values)))
+        }),
+        "shift" => Rc::new(|_, _, this| {
+            if let Value::Object(o) = this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                if n == 0 { return Ok(Value::Undefined); }
+                let first = o.borrow().props.get("0").cloned().unwrap_or(Value::Undefined);
+                for i in 1..n {
+                    let value = o.borrow().props.get(&i.to_string()).cloned();
+                    match value { Some(v) => { o.borrow_mut().props.insert((i - 1).to_string(), v); }, None => { o.borrow_mut().props.remove(&(i - 1).to_string()); } }
+                }
+                o.borrow_mut().props.remove(&(n - 1).to_string());
+                o.borrow_mut().props.insert("length".into(), Value::Num((n - 1) as f64));
+                return Ok(first);
+            }
+            Ok(Value::Undefined)
+        }),
+        "unshift" => Rc::new(|_, a, this| {
+            if let Value::Object(o) = this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                let vals: Vec<Value> = (0..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect();
+                for (i, value) in a.iter().enumerate() { o.borrow_mut().props.insert(i.to_string(), value.clone()); }
+                for (i, value) in vals.into_iter().enumerate() { o.borrow_mut().props.insert((a.len() + i).to_string(), value); }
+                o.borrow_mut().props.insert("length".into(), Value::Num((n + a.len()) as f64));
+                return Ok(Value::Num((n + a.len()) as f64));
+            }
+            Ok(Value::Undefined)
+        }),
+        "sort" => Rc::new(|it, a, this| {
+            if let Value::Object(o) = &this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                let mut vals: Vec<Value> = (0..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect();
+                let comparator = a.first().cloned();
+                for i in 0..vals.len() {
+                    for j in (i + 1)..vals.len() {
+                        let cmp = match &comparator {
+                            Some(f) => it.call_value(f, Value::Undefined, &[vals[i].clone(), vals[j].clone()])
+                                .map(|v| to_num(&v)).unwrap_or(0.0),
+                            None => to_string(&vals[i]).cmp(&to_string(&vals[j])) as i8 as f64,
+                        };
+                        if cmp > 0.0 { vals.swap(i, j); }
+                    }
+                }
+                for (i, value) in vals.into_iter().enumerate() { o.borrow_mut().props.insert(i.to_string(), value); }
+                return Ok(this);
+            }
+            Ok(Value::Undefined)
+        }),
+        "lastIndexOf" => Rc::new(|_, a, this| {
+            let want = a.first().cloned().unwrap_or(Value::Undefined);
+            if let Value::Object(o) = this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                for i in (0..n).rev() {
+                    if strict_eq(&o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined), &want) { return Ok(Value::Num(i as f64)); }
+                }
+            }
+            Ok(Value::Num(-1.0))
+        }),
+        "splice" => Rc::new(|_, a, this| {
+            if let Value::Object(o) = this {
+                let n = to_num(o.borrow().props.get("length").unwrap_or(&Value::Num(0.0))) as usize;
+                let start = a.first().map(to_num).unwrap_or(0.0) as isize;
+                let start = if start < 0 { (n as isize + start).max(0) as usize } else { (start as usize).min(n) };
+                let delete = a.get(1).map(to_num).unwrap_or((n - start) as f64).max(0.0) as usize;
+                let removed: Vec<Value> = (start..(start + delete).min(n)).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect();
+                let tail: Vec<Value> = ((start + delete)..n).map(|i| o.borrow().props.get(&i.to_string()).cloned().unwrap_or(Value::Undefined)).collect();
+                let mut b = o.borrow_mut();
+                for i in start..n { b.props.remove(&i.to_string()); }
+                for (i, value) in a.get(2..).unwrap_or(&[]).iter().enumerate() { b.props.insert((start + i).to_string(), value.clone()); }
+                let shift = a.len().saturating_sub(2);
+                for (i, value) in tail.into_iter().enumerate() { b.props.insert((start + shift + i).to_string(), value); }
+                let new_len = n - delete.min(n - start) + shift;
+                b.props.insert("length".into(), Value::Num(new_len as f64));
+                return Ok(Value::Object(array_of(removed)));
             }
             Ok(Value::Object(array_of(Vec::new())))
         }),

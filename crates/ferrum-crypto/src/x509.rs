@@ -260,7 +260,10 @@ pub fn verify_chain(chain: &[Vec<u8>], roots: &[Vec<u8>], host: &str, now: i64) 
     }
 }
 
+static SYSTEM_ROOTS: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+
 pub fn load_system_roots() -> Vec<Vec<u8>> {
+    if let Some(roots) = SYSTEM_ROOTS.get() { return roots.clone(); }
     let candidates = [
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/pki/tls/certs/ca-bundle.crt",
@@ -272,7 +275,7 @@ pub fn load_system_roots() -> Vec<Vec<u8>> {
                 .filter_map(|block| crate::encoding::pem_decode(
                     &format!("-----BEGIN CERTIFICATE-----{block}"), "CERTIFICATE"))
                 .collect();
-            if !roots.is_empty() { return roots; }
+            if !roots.is_empty() { return SYSTEM_ROOTS.get_or_init(|| roots.clone()).clone(); }
         }
     }
     Vec::new()

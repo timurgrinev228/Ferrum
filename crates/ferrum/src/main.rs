@@ -82,7 +82,8 @@ fn builtin_page(html: &str, url: &str, width: f32) -> Page {
     }
 }
 
-fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String> {
+fn load_page(client: &mut Client, url: &str, width: f32, image_tx: Option<std::sync::mpsc::Sender<(usize, Image)>>) -> Result<Page, String> {
+    let nav_tx = image_tx.clone();
     let __t = std::time::Instant::now();
     if url == "about:blank" { return Ok(builtin_page("<html><body></body></html>", url, width)); }
     if url.starts_with("ferrum://") { return Ok(builtin_page(HOME_HTML, url, width)); }
@@ -188,14 +189,27 @@ fn load_page(client: &mut Client, url: &str, width: f32) -> Result<Page, String>
             }
         }
     }
-    for (id, handle) in fetch_handles {
-        if let Ok(Ok(r)) = handle.join() {
-            if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
-                images.insert(id, img);
+    if let Some(tx) = image_tx {
+        for (id, handle) in fetch_handles {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(Ok(r)) = handle.join() {
+                    if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
+                        let _ = tx.send((id, img));
+                    }
+                }
+            });
+        }
+    } else {
+        for (id, handle) in fetch_handles {
+            if let Ok(Ok(r)) = handle.join() {
+                if let Ok(ferrum_codec::Media::Image(img)) = ferrum_codec::decode(r.content_type(), &r.body) {
+                    images.insert(id, img);
+                }
             }
         }
     }
-    if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width); }
+    if let Some(nav) = &interp.pending_navigation { return load_page(client, nav, width, nav_tx); }
 
     let layout = layout(&interp.dom, &interp.sheets, width);
     let mut bg_images = HashMap::new();
@@ -400,7 +414,7 @@ fn main() {
     let mut client = Client::new();
     if opts.insecure { client = client.insecure(); }
 
-    match load_page(&mut client, &opts.url, (opts.width - 16) as f32) {
+    match load_page(&mut client, &opts.url, (opts.width - 16) as f32, None) {
         Ok(mut page) => {
             if opts.dump_dom { println!("{}", page.dom.serialize(page.dom.root)); }
             if opts.dump_text {
@@ -460,6 +474,9 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
         mods: ModifiersState,
         focused_input: Option<usize>,
         anim_clock: std::time::Instant,
+        image_tx: std::sync::mpsc::Sender<(usize, Image)>,
+        image_rx: std::sync::mpsc::Receiver<(usize, Image)>,
+        image_until: std::time::Instant,
         history: Vec<String>,
         hist_idx: usize,
         tx: std::sync::mpsc::Sender<Result<Page, String>>,
@@ -484,12 +501,14 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
             self.focused_input = None;
             self.editing = true;
             self.pending = true;
+            self.image_until = std::time::Instant::now() + std::time::Duration::from_secs(6);
             self.dirty = true;
             let mut client = self.client.clone();
             let width = (self.opts.width - 16) as f32;
             let tx = self.tx.clone();
+            let image_tx = self.image_tx.clone();
             std::thread::spawn(move || {
-                let result = load_page(&mut client, &target, width);
+                let result = load_page(&mut client, &target, width, Some(image_tx));
                 let _ = tx.send(result);
             });
         }
@@ -668,6 +687,10 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
             }
         }
         fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+            while let Ok((node, img)) = self.image_rx.try_recv() {
+                self.page.images.insert(node, img);
+                self.dirty = true;
+            }
             let now = std::time::Instant::now();
             let dt = now.duration_since(self.anim_clock).as_secs_f32();
             self.anim_clock = now;
@@ -687,7 +710,8 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
                 }
                 self.dirty = true;
             }
-            el.set_control_flow(if self.pending || animating { ControlFlow::Poll } else { ControlFlow::Wait });
+            let images_pending = std::time::Instant::now() < self.image_until;
+            el.set_control_flow(if self.pending || animating || images_pending { ControlFlow::Poll } else { ControlFlow::Wait });
             if self.pending {
                 if let Ok(result) = self.rx.try_recv() {
                     self.pending = false;
@@ -729,10 +753,11 @@ fn run_gui(client: &mut Client, page: &mut Page, opts: &Options) {
     let address = page.url.to_string();
     let history = vec![address.clone()];
     let (tx, rx) = std::sync::mpsc::channel();
+    let (image_tx, image_rx) = std::sync::mpsc::channel();
     let mut app = App {
         client, page, opts, window: None, surface: None, context: None,
         address, editing: true, selection: true, dirty: true, cursor: (0.0, 0.0), mods: ModifiersState::empty(), focused_input: None, anim_clock: std::time::Instant::now(),
-        history, hist_idx: 0, tx, rx, pending: false,
+        image_tx, image_rx, image_until: std::time::Instant::now(), history, hist_idx: 0, tx, rx, pending: false,
     };
     event_loop.run_app(&mut app).unwrap();
 }

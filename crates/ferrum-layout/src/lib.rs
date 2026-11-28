@@ -3187,8 +3187,16 @@ pub fn layout_viewport(dom: &Dom, sheets: &[Stylesheet], options: LayoutOptions)
     layout_with(dom, sheets, options)
 }
 
+fn rss_hwm_kb() -> usize {
+    std::fs::read_to_string("/proc/self/status").ok().and_then(|s|
+        s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l|
+            l.split_whitespace().nth(1).and_then(|v| v.parse::<usize>().ok()))).unwrap_or(0)
+}
+
 fn layout_with(dom: &Dom, sheets: &[Stylesheet], options: LayoutOptions) -> Layout {
     let viewport_width = options.viewport_width;
+    let mem_prof = std::env::var_os("FERRUM_LAYOUT_MEM").is_some();
+    if mem_prof { eprintln!("LAYOUT-MEM-ENTER hwm={}kb nodes={}", rss_hwm_kb(), dom.nodes.len()); }
     let prof = std::env::var_os("FERRUM_LAYOUT_PROF").is_some();
     let mark = |label: &str, t: std::time::Instant| {
         if prof { eprintln!("LAYOUT-PROF {label} {:?}", t.elapsed()); }
@@ -3297,6 +3305,17 @@ fn layout_with(dom: &Dom, sheets: &[Stylesheet], options: LayoutOptions) -> Layo
         }
     }
     l.boxes.sort_by_key(|b| b.z_index);
+    if std::env::var_os("FERRUM_LAYOUT_MEM").is_some() {
+        let rss = rss_hwm_kb();
+        eprintln!("LAYOUT-MEM hwm={}kb boxes={} runs={} styles={} decls={} matches={} rule_results={} rules_index={} heights={} facts={} counters={}",
+            rss, l.boxes.len(), l.runs.len(),
+            STYLE_CACHE.with(|c| c.borrow().len()), DECL_CACHE.with(|c| c.borrow().len()),
+            MATCH_CACHE.with(|c| c.borrow().len()), MATCH_RESULT_CACHE.with(|c| c.borrow().len()),
+            RULE_INDEX.with(|c| c.borrow().len()),
+            LAYOUT_CTX.with(|c| c.borrow().heights.len()),
+            LAYOUT_CTX.with(|c| c.borrow().classes.len() + c.borrow().tags.len() + c.borrow().ids.len()),
+            l.counter_values.len());
+    }
     l
 }
 

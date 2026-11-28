@@ -146,6 +146,7 @@ time_limit_for_url() {
   case "$1" in
     *example.com*)   printf '%s\n' "${BENCH_EXAMPLE_TIME_S:-1.0}" ;;
     *wikipedia.org*) printf '%s\n' "${BENCH_WIKI_TIME_S:-1.0}" ;;
+    *500k*)          printf '%s\n' "${BENCH_500K_TIME_S:-1.0}" ;;
     *)               printf '0\n' ;;
   esac
 }

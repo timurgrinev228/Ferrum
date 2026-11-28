@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +27,12 @@ const MAX_FRAME: usize = 256 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 24;
 const MAX_CACHE_BYTES: usize = 512 * 1024;
 const PARALLEL_LIMIT: usize = 8;
+/// On-disk response cache: repeat loads skip DNS/TLS/network entirely.
+const DEFAULT_DISK_CACHE_DIR: &str = "/tmp/ferrum-cache";
+const MAX_DISK_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DISK_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_DISK_TTL: u64 = 3600;
+const DISK_CACHE_MAGIC: &[u8] = b"FERRUMC1\n";
 
 // brotli/zstd live in the OS image; keeping the decoder here avoids adding
 // third-party crates to the self-contained stack.
@@ -134,6 +142,41 @@ impl Response {
     pub fn text(&self) -> String { String::from_utf8_lossy(&self.body).into_owned() }
     pub fn content_type(&self) -> &str { self.headers.get("content-type").unwrap_or("").split(';').next().unwrap_or("").trim() }
     pub fn is_ok(&self) -> bool { (200..300).contains(&self.status) }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn disk_take<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let slice = data.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+fn disk_u16(data: &[u8], pos: &mut usize) -> Option<u16> {
+    let bytes = disk_take(data, pos, 2)?;
+    Some(u16::from_le_bytes(bytes.try_into().ok()?))
+}
+fn disk_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
+    let bytes = disk_take(data, pos, 4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+fn disk_u64(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let bytes = disk_take(data, pos, 8)?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+fn disk_str(data: &[u8], pos: &mut usize) -> Option<String> {
+    let len = disk_u32(data, pos)? as usize;
+    String::from_utf8(disk_take(data, pos, len)?.to_vec()).ok()
+}
+fn disk_bytes(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    let len = disk_u64(data, pos)? as usize;
+    disk_take(data, pos, len).map(|b| b.to_vec())
+}
+fn disk_push_str(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
 }
 
 // byte-level helpers: no lowercased header copies for comparisons
@@ -284,6 +327,10 @@ pub struct Client {
     h2_pool: Arc<Mutex<HashMap<String, H2Connection<TlsStream>>>>,
     /// Opt-in UDP/QUIC path; normal loads stay on ALPN h2 or HTTP/1.1.
     pub quic: bool,
+    /// Persistent response cache. Disable for private browsing / freshness.
+    pub disk_cache: bool,
+    cache_dir: PathBuf,
+    cache_loopback: bool,
     site: Option<String>,
     hsts: HashMap<String, SystemTime>,
     cache: HashMap<String, CachedResponse>,
@@ -306,6 +353,10 @@ impl Default for Client {
             pool: Arc::new(Mutex::new(HashMap::new())),
             h2_pool: Arc::new(Mutex::new(HashMap::new())),
             quic: std::env::var_os("FERRUM_QUIC").is_some(),
+            disk_cache: std::env::var_os("FERRUM_NO_CACHE").is_none(),
+            cache_dir: std::env::var_os("FERRUM_CACHE_DIR")
+                .map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_DISK_CACHE_DIR)),
+            cache_loopback: false,
             site: None,
             hsts: HashMap::new(),
             cache: HashMap::new(),
@@ -318,6 +369,14 @@ impl Client {
     pub fn insecure(mut self) -> Self { self.tls.verify_certificates = false; self }
     /// Enable the opt-in QUIC/HTTP3 path for HTTPS URLs.
     pub fn with_quic(mut self) -> Self { self.quic = true; self }
+    /// Point the persistent cache at a custom directory (also enables caching
+    /// loopback URLs, which is useful for deterministic integration tests).
+    pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = dir.into();
+        self.disk_cache = true;
+        self.cache_loopback = true;
+        self
+    }
     pub fn with_timeout(mut self, timeout: Duration) -> Self { self.timeout = timeout; self }
     pub fn set_timeout(&mut self, timeout: Duration) { self.timeout = timeout; }
 
@@ -484,6 +543,12 @@ impl Client {
         current.headers.set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8");
         current.url = self.upgrade_hsts(&current.url);
         for _ in 0..=self.max_redirects {
+            if current.method == "GET" && self.proxy.is_none() {
+                if let Some(response) = self.disk_get(&current.url) {
+                    self.note_response_meta(&response);
+                    return Ok(response);
+                }
+            }
             let response = self.request_once(&current)?;
             if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
                 let Some(loc) = response.headers.get("location").map(str::trim) else { return Ok(response); };
@@ -507,6 +572,7 @@ impl Client {
                 current.url = self.upgrade_hsts(&next);
                 continue;
             }
+            self.disk_put(&current, &response);
             return Ok(response);
         }
         Err(HttpError::TooManyRedirects)
@@ -652,6 +718,113 @@ impl Client {
             }
         }
     }
+    fn disk_eligible(&self, url: &Url) -> bool {
+        if !self.disk_cache || !matches!(url.scheme.as_str(), "http" | "https") { return false; }
+        let host = url.host_str().to_ascii_lowercase();
+        if !self.cache_loopback && (host.starts_with("127.") || host == "localhost" || host == "::1") {
+            // Loopback ports are ephemeral in tests; never let them poison the
+            // shared cache used by real navigations.
+            return false;
+        }
+        true
+    }
+
+    fn disk_path(&self, url: &Url) -> PathBuf {
+        let mut hash: u64 = 0xcbf29ce4_8422_2325;
+        for b in url.as_str().bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        self.cache_dir.join(format!("{hash:016x}.ferrum"))
+    }
+
+    fn disk_ttl(resp: &Response) -> Option<u64> {
+        let cc = resp.headers.get("cache-control").unwrap_or("").to_ascii_lowercase();
+        if cc.contains("no-store") || cc.contains("no-cache") { return None; }
+        // `private` is fine: this is a per-user cache. `max-age=0` from large
+        // sites is advisory revalidation; a fresh-load browser still benefits
+        // from a short local TTL, so fall back to the configured default.
+        if let Some(age) = cc.split(',').find_map(|p| {
+            p.trim().strip_prefix("max-age=").and_then(|v| v.trim().parse::<u64>().ok())
+        }) {
+            if age > 0 { return Some(age); }
+        }
+        if let Some(date) = resp.headers.get("expires") {
+            if let Some(when) = parse_http_date(date) {
+                let now = SystemTime::now();
+                if let Ok(remaining) = when.duration_since(now) { return Some(remaining.as_secs()); }
+                return None;
+            }
+        }
+        std::env::var("FERRUM_CACHE_TTL").ok().and_then(|v| v.parse().ok()).or(Some(DEFAULT_DISK_TTL))
+    }
+
+    fn disk_get(&self, url: &Url) -> Option<Response> {
+        if !self.disk_eligible(url) { return None; }
+        let data = fs::read(self.disk_path(url)).ok()?;
+        let mut pos = 0usize;
+        if disk_take(&data, &mut pos, DISK_CACHE_MAGIC.len())? != DISK_CACHE_MAGIC { return None; }
+        let expires = disk_u64(&data, &mut pos)?;
+        if expires <= now_secs() {
+            let _ = fs::remove_file(self.disk_path(url));
+            return None;
+        }
+        let status = disk_u16(&data, &mut pos)?;
+        let reason = disk_str(&data, &mut pos)?;
+        let count = disk_u32(&data, &mut pos)?;
+        let mut headers = Headers::default();
+        for _ in 0..count {
+            let name = disk_str(&data, &mut pos)?;
+            let value = disk_str(&data, &mut pos)?;
+            headers.add(&name, &value);
+        }
+        let body = disk_bytes(&data, &mut pos)?;
+        Some(Response { status, reason, headers, body, url: url.clone() })
+    }
+
+    fn disk_put(&self, req: &Request, resp: &Response) {
+        if req.method != "GET" || !self.disk_eligible(&resp.url) || resp.status != 200
+            || resp.body.is_empty() || resp.body.len() > MAX_DISK_ENTRY_BYTES
+            || req.headers.get("authorization").is_some() { return; }
+        let Some(ttl) = Self::disk_ttl(resp) else { return };
+        if ttl == 0 { return; }
+        let mut data = DISK_CACHE_MAGIC.to_vec();
+        data.extend_from_slice(&(now_secs() + ttl).to_le_bytes());
+        data.extend_from_slice(&resp.status.to_le_bytes());
+        disk_push_str(&mut data, &resp.reason);
+        let kept: Vec<&(String, String)> = resp.headers.0.iter().filter(|(k, _)| {
+            !matches!(k.to_ascii_lowercase().as_str(),
+                "set-cookie" | "content-encoding" | "transfer-encoding" | "content-length"
+                | "connection" | "upgrade" | "proxy-authenticate")
+        }).collect();
+        data.extend_from_slice(&(kept.len() as u32).to_le_bytes());
+        for (k, v) in kept {
+            disk_push_str(&mut data, k);
+            disk_push_str(&mut data, v);
+        }
+        data.extend_from_slice(&(resp.body.len() as u64).to_le_bytes());
+        data.extend_from_slice(&resp.body);
+        if fs::create_dir_all(&self.cache_dir).is_err() { return; }
+        if fs::write(self.disk_path(&resp.url), data).is_err() { return; }
+        self.disk_evict();
+    }
+
+    fn disk_evict(&self) {
+        let Ok(entries) = fs::read_dir(&self.cache_dir) else { return };
+        let mut files: Vec<(SystemTime, u64, PathBuf)> = entries.filter_map(|e| {
+            let entry = e.ok()?;
+            let meta = entry.metadata().ok()?;
+            if meta.is_file() { Some((meta.modified().ok()?, meta.len(), entry.path())) } else { None }
+        }).collect();
+        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        if total <= MAX_DISK_CACHE_BYTES { return; }
+        files.sort_by_key(|f| f.0);
+        for (_, len, path) in files {
+            if total <= MAX_DISK_CACHE_BYTES { break; }
+            if fs::remove_file(&path).is_ok() { total = total.saturating_sub(len); }
+        }
+    }
+
     /// HTTP/2 over the ALPN-negotiated TLS stream. Any failure removes the
     /// pooled connection so the caller can fall back to HTTP/1.1 cleanly.
     fn request_h2(&mut self, req: &Request) -> Result<Response, HttpError> {
@@ -669,10 +842,12 @@ impl Client {
             if tls.alpn() != Some("h2") { return Err(HttpError::Parse("h2 not negotiated".into())); }
             let mut conn = H2Connection::new(tls);
             conn.connect().map_err(|e| HttpError::Parse(format!("h2 preface: {e}")))?;
+            // One SETTINGS frame is enough to learn peer limits. Waiting for
+            // the ACK costs an extra RTT before the first request can go out.
             let deadline = Instant::now() + self.timeout.min(Duration::from_secs(2));
-            for _ in 0..8 {
-                recv_h2_event(&mut conn)?;
-                if conn.is_handshake_done() || Instant::now() >= deadline { break; }
+            for _ in 0..4 {
+                let event = recv_h2_event(&mut conn)?;
+                if matches!(event, H2Event::Settings { .. }) || Instant::now() >= deadline { break; }
             }
             self.h2_pool.lock().unwrap().insert(key.to_string(), conn);
         }

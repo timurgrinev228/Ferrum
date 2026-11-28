@@ -7,7 +7,7 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrum_compress::{deflate_stored, gzip_compress};
 use ferrum_http::{Client, Request};
@@ -330,6 +330,30 @@ fn proxy_uses_absolute_form() {
     let response = c.get("http://example.invalid/p?q=1").unwrap();
     assert_eq!(response.text(), "via proxy");
     assert!(logged(&log).iter().any(|r| r.contains("GET http://example.invalid/p?q=1 HTTP/1.1")));
+}
+
+#[test]
+fn disk_cache_avoids_second_network_request() {
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-disk-cache-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    let (base, log) = serve(move |mut peer, seen| {
+        let request = peer.request();
+        seen.lock().unwrap().push(request.clone());
+        assert!(request.contains("GET /doc HTTP/1.1"), "{request}");
+        peer.respond(&raw(200, "Cache-Control: max-age=3600\r\n", b"cached"));
+    });
+    let target = url(&base, "/doc");
+    let mut first = Client::new().with_cache_dir(dir.clone());
+    assert_eq!(first.get(&target).unwrap().text(), "cached");
+    // A brand-new client has no in-memory state: the second load must come
+    // from disk, with no DNS/TCP/TLS work at all.
+    let mut second = Client::new().with_cache_dir(dir.clone());
+    assert_eq!(second.get(&target).unwrap().text(), "cached");
+    assert_eq!(logged(&log).len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

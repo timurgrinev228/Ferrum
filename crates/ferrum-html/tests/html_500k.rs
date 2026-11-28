@@ -98,6 +98,19 @@ fn streaming_500k_divs_under_budget() {
 }
 
 #[test]
+fn real_fixture_parse_budget() {
+    let html = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/500k.html"))
+        .expect("tests/fixtures/500k.html (run scripts/bench.sh bench-500k once)");
+    let baseline = peak_rss_kb();
+    let started = Instant::now();
+    let dom = parse(&html);
+    report("real fixture", started.elapsed().as_millis(), LARGE_LIMIT_MS, baseline);
+    assert!(dom.nodes.len() >= NODES);
+    assert_eq!(dom.get_elements_by_tag_name("div").len(), NODES);
+    assert_eq!(dom.attr(dom.by_id("root").unwrap(), "id"), Some("root"));
+}
+
+#[test]
 fn typical_page_parses_under_80ms() {
     let html = typical_page();
     let started = Instant::now();

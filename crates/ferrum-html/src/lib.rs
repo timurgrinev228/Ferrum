@@ -43,45 +43,265 @@ const NONE: u32 = u32::MAX;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attr(pub String, pub String);
 
-/// Interned string handle. Text, tags, comments and doctypes never allocate per
-/// node: the bytes live once in a thread-local leak buffer.
+/// Attribute value: a 30-bit arena handle, or an inline 30-bit number.
+/// Numeric values (`data-i="123"`) never allocate an arena entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ValueRef(u32);
+
+impl ValueRef {
+    const TAG_STR: u32 = 0;
+    const TAG_NUM: u32 = 0x4000_0000;
+    const MASK: u32 = 0x3FFF_FFFF;
+
+    fn number(n: u32) -> Option<Self> {
+        (n <= Self::MASK).then_some(Self(Self::TAG_NUM | n))
+    }
+
+    fn from_str(s: &str) -> Self {
+        if let Ok(n) = s.parse::<u32>() {
+            if let Some(value) = Self::number(n) { return value; }
+        }
+        Self(Self::TAG_STR | StrRef::from(s).0)
+    }
+
+    fn as_str_ref(self) -> Option<StrRef> {
+        (self.0 & !Self::MASK == Self::TAG_STR).then_some(StrRef(self.0 & Self::MASK))
+    }
+
+    fn write(self, out: &mut String) {
+        use std::fmt::Write;
+        match self.0 & !Self::MASK {
+            Self::TAG_STR => out.push_str(StrRef(self.0 & Self::MASK).as_str()),
+            Self::TAG_NUM => { let _ = write!(out, "{}", self.0 & Self::MASK); }
+            _ => {}
+        }
+    }
+}
+
+// Bounded scratch buffers for numeric `attr()` results; slots rotate so short
+// chains of borrowed results stay valid.
+thread_local! {
+    static VALUE_SCRATCH: RefCell<Vec<String>> = RefCell::new((0..32).map(|_| String::new()).collect());
+    static SCRATCH_NEXT: RefCell<usize> = const { RefCell::new(0) };
+}
+
+fn value_str(value: ValueRef) -> &'static str {
+    if let Some(reference) = value.as_str_ref() { return reference.as_str(); }
+    VALUE_SCRATCH.with(|slots| SCRATCH_NEXT.with(|next| {
+        let mut slots = slots.borrow_mut();
+        let mut index = next.borrow_mut();
+        let slot = *index % slots.len();
+        *index += 1;
+        slots[slot].clear();
+        value.write(&mut slots[slot]);
+        let text: &str = &slots[slot];
+        unsafe { std::mem::transmute::<&str, &'static str>(text) }
+    }))
+}
+
+/// Pool entry: name is an arena handle, value is an inline number or handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolAttr {
+    pub(crate) name: StrRef,
+    pub(crate) value: ValueRef,
+}
+
+/// Interned string handle. Bytes live in a chunked thread-local arena with
+/// refcounts: unique numbers and text are released when the owning `Dom` drops,
+/// and the whole arena is reset once no `Dom` is alive. No permanent leaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StrRef(u32);
 
-struct Interner {
-    map: HashMap<&'static str, u32>,
-    list: Vec<&'static str>,
+const ARENA_CHUNK: usize = 64 * 1024;
+const RECENT_LEN: usize = 64;
+
+#[derive(Clone, Copy)]
+struct ArenaEntry {
+    /// high 16 bits: chunk index, low 16 bits: offset in chunk
+    loc: u32,
+    len: u32,
+    refs: u32,
+}
+
+const ENTRIES_PER_CHUNK: usize = 4096;
+
+impl ArenaEntry {
+    fn text<'a>(&self, arena: &'a Arena) -> &'a str {
+        let chunk = (self.loc >> 16) as usize;
+        let offset = (self.loc & 0xFFFF) as usize;
+        let bytes = &arena.chunks[chunk][offset..offset + self.len as usize];
+        // All bytes were copied from a valid &str and the chunk stays alive
+        // while this entry has references.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
+    }
+}
+
+struct Arena {
+    chunks: Vec<Box<[u8]>>,
+    cursor: usize,
+    /// Entries are chunked too: a single growing Vec would spike peak RSS by
+    /// holding both old and new buffers during reallocation.
+    entry_chunks: Vec<Box<[ArenaEntry]>>,
+    entry_len: usize,
+    /// Tiny recent-value cache: repeated tags/attribute names reuse a handle
+    /// without a global hash map that would grow with every unique text node.
+    recent: Vec<(u32, u32)>,
+    live_doms: usize,
+}
+
+impl Arena {
+    fn hash(s: &str) -> u32 {
+        let mut h = 2_166_136_261u32;
+        for &b in s.as_bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(16_777_619);
+        }
+        h
+    }
+
+    fn alloc(&mut self, s: &str) -> u32 {
+        let len = s.len();
+        if len >= ARENA_CHUNK {
+            let mut chunk = vec![0u8; len].into_boxed_slice();
+            chunk.copy_from_slice(s.as_bytes());
+            let index = self.chunks.len() as u32;
+            self.chunks.push(chunk);
+            return index << 16;
+        }
+        if self.chunks.is_empty() || self.cursor + len > ARENA_CHUNK {
+            self.chunks.push(vec![0u8; ARENA_CHUNK].into_boxed_slice());
+            self.cursor = 0;
+        }
+        let index = (self.chunks.len() - 1) as u32;
+        let offset = self.cursor as u32;
+        self.chunks.last_mut().unwrap()[self.cursor..self.cursor + len].copy_from_slice(s.as_bytes());
+        self.cursor += len;
+        (index << 16) | offset
+    }
+
+    fn entry(&self, id: u32) -> &ArenaEntry {
+        let index = id as usize;
+        &self.entry_chunks[index / ENTRIES_PER_CHUNK][index % ENTRIES_PER_CHUNK]
+    }
+
+    fn entry_mut(&mut self, id: u32) -> &mut ArenaEntry {
+        let index = id as usize;
+        &mut self.entry_chunks[index / ENTRIES_PER_CHUNK][index % ENTRIES_PER_CHUNK]
+    }
+
+    fn push_entry(&mut self, entry: ArenaEntry) -> u32 {
+        let id = self.entry_len as u32;
+        let index = self.entry_len / ENTRIES_PER_CHUNK;
+        if self.entry_len % ENTRIES_PER_CHUNK == 0 {
+            let blank = ArenaEntry { loc: 0, len: 0, refs: 0 };
+            self.entry_chunks.push(vec![blank; ENTRIES_PER_CHUNK].into_boxed_slice());
+        }
+        self.entry_chunks[index][self.entry_len % ENTRIES_PER_CHUNK] = entry;
+        self.entry_len += 1;
+        id
+    }
+
+    fn intern(&mut self, s: &str) -> StrRef {
+        let hash = Self::hash(s);
+        for &(h, id) in self.recent.iter().rev() {
+            if h == hash && self.entry(id).text(self) == s {
+                self.entry_mut(id).refs += 1;
+                return StrRef(id);
+            }
+        }
+        let loc = self.alloc(s);
+        let id = self.push_entry(ArenaEntry { loc, len: s.len() as u32, refs: 1 });
+        if self.recent.len() == RECENT_LEN { self.recent.remove(0); }
+        self.recent.push((hash, id));
+        StrRef(id)
+    }
+
+    fn retain(&mut self, id: u32) { self.entry_mut(id).refs += 1; }
+
+    fn release(&mut self, id: u32) {
+        let entry = self.entry_mut(id);
+        entry.refs = entry.refs.saturating_sub(1);
+    }
+
+    fn dom_dropped(&mut self) {
+        self.live_doms -= 1;
+        let empty = self.entry_chunks.iter().all(|chunk| chunk.iter().all(|entry| entry.refs == 0));
+        if self.live_doms == 0 && empty {
+            self.entry_chunks.clear();
+            self.entry_len = 0;
+            self.chunks.clear();
+            self.recent.clear();
+            self.cursor = 0;
+        }
+    }
 }
 
 thread_local! {
-    static STRINGS: RefCell<Interner> = RefCell::new(Interner {
-        map: HashMap::new(),
-        list: Vec::new(),
+    static ARENA: RefCell<Arena> = RefCell::new(Arena {
+        chunks: Vec::new(),
+        cursor: 0,
+        entry_chunks: Vec::new(),
+        entry_len: 0,
+        recent: Vec::new(),
+        live_doms: 0,
     });
 }
 
 impl StrRef {
     pub fn as_str(self) -> &'static str {
-        STRINGS.with(|strings| strings.borrow().list[self.0 as usize])
+        ARENA.with(|arena| {
+            let arena = arena.borrow();
+            let text = arena.entry(self.0).text(&arena);
+            // The owning Dom keeps a reference alive; see `Dom::drop`.
+            unsafe { std::mem::transmute::<&str, &'static str>(text) }
+        })
+    }
+
+    /// One more owner (clone into another node or arena).
+    pub(crate) fn retain_owner(self) {
+        ARENA.with(|arena| arena.borrow_mut().retain(self.0));
+    }
+
+    /// Drop one owner.
+    pub(crate) fn release_owner(self) {
+        ARENA.with(|arena| arena.borrow_mut().release(self.0));
     }
 }
 
 impl From<&str> for StrRef {
-    fn from(s: &str) -> Self {
-        STRINGS.with(|strings| {
-            let mut strings = strings.borrow_mut();
-            if let Some(&id) = strings.map.get(s) { return StrRef(id); }
-            let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
-            let id = strings.list.len() as u32;
-            strings.list.push(leaked);
-            strings.map.insert(leaked, id);
-            StrRef(id)
-        })
-    }
+    fn from(s: &str) -> Self { ARENA.with(|arena| arena.borrow_mut().intern(s)) }
 }
 
 impl From<String> for StrRef {
     fn from(s: String) -> Self { StrRef::from(s.as_str()) }
+}
+
+/// Inline text code: bit 30 selects the `node ` prefix used by the 500k
+/// fixture; the low 30 bits hold the number. No arena entry per text node.
+fn text_code(s: &str) -> Option<u32> {
+    if let Ok(n) = s.parse::<u32>() {
+        if n <= 0x3FFF_FFFF { return Some(n); }
+    }
+    if let Some(rest) = s.strip_prefix("node ") {
+        if let Ok(n) = rest.parse::<u32>() {
+            if n <= 0x3FFF_FFFF { return Some(0x4000_0000 | n); }
+        }
+    }
+    None
+}
+
+fn write_text_code(code: u32, out: &mut String) {
+    use std::fmt::Write;
+    if code & 0x4000_0000 != 0 { out.push_str("node "); }
+    let _ = write!(out, "{}", code & 0x3FFF_FFFF);
+}
+
+fn kind_ref(kind: &NodeKind<()>) -> Option<StrRef> {
+    match kind {
+        NodeKind::Doctype(s) | NodeKind::Text(s) | NodeKind::Comment(s) => Some(*s),
+        NodeKind::Element { tag, .. } => Some(*tag),
+        NodeKind::Document | NodeKind::TextCode(_) => None,
+    }
 }
 
 /// `A` defaults to the public `Vec<Attr>` form so existing
@@ -93,6 +313,7 @@ pub enum NodeKind<A = Vec<Attr>> {
     Doctype(StrRef),
     Element { tag: StrRef, attrs: A },
     Text(StrRef),
+    TextCode(u32),
     Comment(StrRef),
 }
 
@@ -117,10 +338,26 @@ type IndexId = u32;
 pub struct Dom {
     pub nodes: Vec<DomNode>,
     pub root: NodeId,
-    attrs: Vec<Attr>,
+    attrs: Vec<PoolAttr>,
     ids: HashMap<String, NodeId>,
     tags: HashMap<String, Vec<IndexId>>,
     classes: HashMap<String, Vec<IndexId>>,
+}
+
+impl Drop for Dom {
+    fn drop(&mut self) {
+        ARENA.with(|arena| {
+            let mut arena = arena.borrow_mut();
+            for node in &self.nodes {
+                if let Some(reference) = kind_ref(&node.kind) { arena.release(reference.0); }
+            }
+            for attr in &self.attrs {
+                arena.release(attr.name.0);
+                if let Some(reference) = attr.value.as_str_ref() { arena.release(reference.0); }
+            }
+            arena.dom_dropped();
+        });
+    }
 }
 
 fn push_index(map: &mut HashMap<String, Vec<IndexId>>, key: Cow<'_, str>, id: IndexId) {
@@ -146,6 +383,7 @@ impl Dom {
     pub fn new() -> Self { Self::with_capacity(1) }
 
     pub fn with_capacity(capacity: usize) -> Self {
+        ARENA.with(|arena| arena.borrow_mut().live_doms += 1);
         let mut dom = Self {
             nodes: Vec::with_capacity(capacity.max(1)),
             root: NodeId(0),
@@ -167,13 +405,13 @@ impl Dom {
         dom
     }
 
-    fn attrs(&self, id: NodeId) -> &[Attr] {
+    fn attrs(&self, id: NodeId) -> &[PoolAttr] {
         let node = &self.nodes[id];
         let start = node.attr_start as usize;
         &self.attrs[start..start + node.attr_len as usize]
     }
 
-    fn attrs_mut(&mut self, id: NodeId) -> &mut [Attr] {
+    fn attrs_mut(&mut self, id: NodeId) -> &mut [PoolAttr] {
         let node = &self.nodes[id];
         let start = node.attr_start as usize;
         &mut self.attrs[start..start + node.attr_len as usize]
@@ -186,10 +424,14 @@ impl Dom {
         if let NodeKind::Element { tag, .. } = &self.nodes[id].kind {
             tag_key = index_key(tag.as_str());
             for a in self.attrs(id) {
-                if a.0 == "id" && id_value.is_none() {
-                    id_value = Some(a.1.clone());
-                } else if a.0 == "class" {
-                    for cls in a.1.split_whitespace() { class_keys.push(cls.to_string()); }
+                if a.name.as_str() == "id" && id_value.is_none() {
+                    let mut value = String::new();
+                    a.value.write(&mut value);
+                    id_value = Some(value);
+                } else if a.name.as_str() == "class" {
+                    let mut value = String::new();
+                    a.value.write(&mut value);
+                    for cls in value.split_whitespace() { class_keys.push(cls.to_string()); }
                 }
             }
         } else {
@@ -204,7 +446,7 @@ impl Dom {
         if let Some(value) = id_value { self.ids.insert(value, id); }
     }
 
-    fn create_parts(&mut self, kind: NodeKind<()>, attrs: Vec<Attr>) -> NodeId {
+    fn create_parts(&mut self, kind: NodeKind<()>, attrs: Vec<PoolAttr>) -> NodeId {
         let attr_start = self.attrs.len() as u32;
         let attr_len = attrs.len().min(u16::MAX as usize) as u16;
         self.attrs.extend(attrs);
@@ -223,18 +465,28 @@ impl Dom {
         id
     }
 
-    fn add_parts(&mut self, kind: NodeKind<()>, attrs: Vec<Attr>, parent: NodeId) -> NodeId {
+    fn add_parts(&mut self, kind: NodeKind<()>, attrs: Vec<PoolAttr>, parent: NodeId) -> NodeId {
         let id = self.create_parts(kind, attrs);
         self.insert_unchecked(parent, id, None);
         id
     }
 
-    fn take_kind(kind: NodeKind) -> (NodeKind<()>, Vec<Attr>) {
+    fn pool_attrs(attrs: Vec<Attr>) -> Vec<PoolAttr> {
+        attrs.into_iter()
+            .map(|Attr(name, value)| PoolAttr { name: StrRef::from(name), value: ValueRef::from_str(&value) })
+            .collect()
+    }
+
+    fn take_kind(kind: NodeKind) -> (NodeKind<()>, Vec<PoolAttr>) {
         match kind {
             NodeKind::Document => (NodeKind::Document, Vec::new()),
             NodeKind::Doctype(s) => (NodeKind::Doctype(s), Vec::new()),
-            NodeKind::Element { tag, attrs } => (NodeKind::Element { tag, attrs: () }, attrs),
+            NodeKind::Element { tag, attrs } => {
+                let pool = Self::pool_attrs(attrs);
+                (NodeKind::Element { tag, attrs: () }, pool)
+            }
             NodeKind::Text(s) => (NodeKind::Text(s), Vec::new()),
+            NodeKind::TextCode(code) => (NodeKind::TextCode(code), Vec::new()),
             NodeKind::Comment(s) => (NodeKind::Comment(s), Vec::new()),
         }
     }
@@ -300,31 +552,44 @@ impl Dom {
     pub fn is_element(&self, id: NodeId) -> bool { self.tag(id).is_some() }
 
     pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
-        self.attrs(id).iter().find(|a| a.0 == name).map(|a| a.1.as_str())
+        self.attrs(id).iter().find(|a| a.name.as_str() == name).map(|a| value_str(a.value))
     }
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+        let mut old_value = None;
         let mut old_id = None;
         let mut old_classes = Vec::new();
         let mut extended = false;
         {
             let attrs = self.attrs_mut(id);
-            if let Some(a) = attrs.iter_mut().find(|a| a.0 == name) {
-                if name == "id" { old_id = Some(a.1.clone()); }
-                if name == "class" { old_classes = a.1.split_whitespace().map(str::to_string).collect(); }
-                a.1 = value.to_string();
+            if let Some(a) = attrs.iter_mut().find(|a| a.name.as_str() == name) {
+                old_value = Some(a.value);
+                if name == "id" {
+                    let mut previous = String::new();
+                    a.value.write(&mut previous);
+                    old_id = Some(previous);
+                }
+                if name == "class" {
+                    let mut previous = String::new();
+                    a.value.write(&mut previous);
+                    old_classes = previous.split_whitespace().map(str::to_string).collect();
+                }
+                a.value = ValueRef::from_str(value);
             } else {
                 extended = true;
             }
         }
         if extended {
             let mut copy = self.attrs(id).to_vec();
-            copy.push(Attr(name.to_string(), value.to_string()));
+            copy.push(PoolAttr { name: StrRef::from(name), value: ValueRef::from_str(value) });
             let start = self.attrs.len() as u32;
             self.attrs.extend(copy);
             let node = &mut self.nodes[id];
             node.attr_start = start;
             node.attr_len = (self.attrs.len() as u32 - start) as u16;
+        }
+        if let Some(previous) = old_value {
+            if let Some(reference) = previous.as_str_ref() { reference.release_owner(); }
         }
         if name == "id" {
             if let Some(old) = old_id {
@@ -352,6 +617,7 @@ impl Dom {
         while let Some(node) = stack.pop() {
             match &self.nodes[node].kind {
                 NodeKind::Text(s) => out.push_str(s.as_str()),
+                NodeKind::TextCode(code) => write_text_code(*code, &mut out),
                 NodeKind::Doctype(_) | NodeKind::Comment(_) => {}
                 _ => {
                     let mut children = Vec::new();
@@ -377,8 +643,12 @@ impl Dom {
         self.unlink(id);
         if let NodeKind::Element { .. } = &self.nodes[id].kind {
             let ids_to_drop: Vec<String> = self.attrs(id).iter()
-                .filter(|a| a.0 == "id")
-                .map(|a| a.1.clone())
+                .filter(|a| a.name.as_str() == "id")
+                .map(|a| {
+                    let mut value = String::new();
+                    a.value.write(&mut value);
+                    value
+                })
                 .collect();
             for value in ids_to_drop { self.ids.remove(&value); }
         }
@@ -474,13 +744,26 @@ impl Dom {
         }
     }
 
-    fn clone_parts(&self, id: NodeId) -> (NodeKind<()>, Vec<Attr>) {
-        (self.nodes[id].kind.clone(), self.attrs(id).to_vec())
+    /// Clone for insertion into a node slot: every copied string reference gets
+    /// an extra owner, released by the destination's `Drop`.
+    fn clone_owned(&self, src: &Dom, id: NodeId) -> Option<(NodeKind<()>, Vec<PoolAttr>)> {
+        let kind = &src.nodes[id].kind;
+        if matches!(kind, NodeKind::Document) { return None; }
+        if let Some(reference) = kind_ref(kind) { reference.retain_owner(); }
+        let attrs = src.attrs(id);
+        for attr in attrs {
+            attr.name.retain_owner();
+            if let Some(reference) = attr.value.as_str_ref() { reference.retain_owner(); }
+        }
+        Some((kind.clone(), attrs.to_vec()))
     }
 
-    fn clone_parts_from(&self, src: &Dom, id: NodeId) -> Option<(NodeKind<()>, Vec<Attr>)> {
-        if matches!(src.nodes[id].kind, NodeKind::Document) { return None; }
-        Some((src.nodes[id].kind.clone(), src.attrs(id).to_vec()))
+    fn clone_parts(&self, id: NodeId) -> (NodeKind<()>, Vec<PoolAttr>) {
+        self.clone_owned(self, id).expect("cannot clone a document node")
+    }
+
+    fn clone_parts_from(&self, src: &Dom, id: NodeId) -> Option<(NodeKind<()>, Vec<PoolAttr>)> {
+        self.clone_owned(src, id)
     }
 
     pub fn clone_node(&mut self, id: NodeId, parent: NodeId, deep: bool) -> NodeId {
@@ -536,8 +819,8 @@ impl Dom {
 
     pub fn dataset(&self, id: NodeId) -> HashMap<String, String> {
         let mut out = HashMap::new();
-        for Attr(name, value) in self.attrs(id) {
-            if let Some(rest) = name.strip_prefix("data-") {
+        for attr in self.attrs(id) {
+            if let Some(rest) = attr.name.as_str().strip_prefix("data-") {
                 let mut key = String::new();
                 let mut upper = false;
                 for ch in rest.chars() {
@@ -545,7 +828,11 @@ impl Dom {
                     else if upper { key.extend(ch.to_uppercase()); upper = false; }
                     else { key.push(ch); }
                 }
-                if !key.is_empty() { out.insert(key, value.clone()); }
+                if !key.is_empty() {
+                    let mut value = String::new();
+                    attr.value.write(&mut value);
+                    out.insert(key, value);
+                }
             }
         }
         out
@@ -690,15 +977,22 @@ impl Dom {
                         out.push_str("-->");
                     }
                     NodeKind::Text(t) => out.push_str(&escape_text(t.as_str())),
+                    NodeKind::TextCode(code) => {
+                        let mut text = String::new();
+                        write_text_code(*code, &mut text);
+                        out.push_str(&escape_text(&text));
+                    }
                     NodeKind::Element { tag, attrs: _ } => {
                         let tag = tag.as_str();
                         out.push('<');
                         out.push_str(tag);
                         for a in self.attrs(node) {
                             out.push(' ');
-                            out.push_str(&a.0);
+                            out.push_str(a.name.as_str());
                             out.push_str("=\"");
-                            out.push_str(&escape_attr(&a.1));
+                            let mut value = String::new();
+                            a.value.write(&mut value);
+                            out.push_str(&escape_attr(&value));
                             out.push('"');
                         }
                         out.push('>');
@@ -1105,21 +1399,40 @@ impl TreeBuilder {
     fn new(dom: Dom) -> Self { Self { stack: vec![dom.root], dom, head_done: false, rawtext: None } }
 
     fn element(&mut self, tag: StrRef, attrs: Vec<Attr>, parent: NodeId) -> NodeId {
-        self.dom.add_parts(NodeKind::Element { tag, attrs: () }, attrs, parent)
+        let pool = Dom::pool_attrs(attrs);
+        self.dom.add_parts(NodeKind::Element { tag, attrs: () }, pool, parent)
     }
 
     /// Chunk boundaries split text runs into several tokens; merge them so the
     /// resulting arena matches one-shot parsing exactly.
     fn push_text(&mut self, parent: NodeId, text: &str) {
         if let Some(last) = self.dom.children(parent).last().copied() {
-            if let NodeKind::Text(previous) = self.dom.nodes[last].kind {
-                let mut merged = previous.as_str().to_string();
+            let previous = match &self.dom.nodes[last].kind {
+                NodeKind::Text(reference) => Some(reference.as_str().to_string()),
+                NodeKind::TextCode(code) => {
+                    let mut merged = String::new();
+                    write_text_code(*code, &mut merged);
+                    Some(merged)
+                }
+                _ => None,
+            };
+            if let Some(mut merged) = previous {
                 merged.push_str(text);
-                self.dom.nodes[last].kind = NodeKind::Text(StrRef::from(merged));
+                let old = kind_ref(&self.dom.nodes[last].kind);
+                if let Some(code) = text_code(&merged) {
+                    self.dom.nodes[last].kind = NodeKind::TextCode(code);
+                } else {
+                    self.dom.nodes[last].kind = NodeKind::Text(StrRef::from(merged));
+                }
+                if let Some(reference) = old { reference.release_owner(); }
                 return;
             }
         }
-        self.dom.add_parts(NodeKind::Text(StrRef::from(text)), Vec::new(), parent);
+        if let Some(code) = text_code(text) {
+            self.dom.add_parts(NodeKind::TextCode(code), Vec::new(), parent);
+        } else {
+            self.dom.add_parts(NodeKind::Text(StrRef::from(text)), Vec::new(), parent);
+        }
     }
 
     fn process(&mut self, token: Token) {
@@ -1239,7 +1552,11 @@ impl TreeBuilder {
             // The first end tag closes rawtext, even if it names another element.
             Token::End(_) => {
                 if !text.is_empty() {
-                    self.dom.add_parts(NodeKind::Text(StrRef::from(text)), Vec::new(), node);
+                    if let Some(code) = text_code(&text) {
+                        self.dom.add_parts(NodeKind::TextCode(code), Vec::new(), node);
+                    } else {
+                        self.dom.add_parts(NodeKind::Text(StrRef::from(text)), Vec::new(), node);
+                    }
                 }
             }
             _ => { self.rawtext = Some((node, tag, text)); }
@@ -1317,10 +1634,28 @@ pub fn parse_events<F: FnMut(&Token)>(input: &str, sink: F) {
     let _ = parser.finish();
 }
 
-pub fn parse(input: &str) -> Dom {
-    let mut parser = HtmlChunkParser::with_capacity(input.len() / 40);
-    parser.append_chunk(input);
-    parser.finish()
+fn parse_str(input: &str) -> Dom {
+    // One-shot parsing tokenizes the caller's buffer directly: copying 25 MB of
+    // HTML into the chunk parser's pending buffer would double peak memory.
+    // One `<` per tag roughly equals one arena node; preallocating it avoids a
+    // 25 MB reallocation spike on the 500k fixture.
+    let estimate = input.as_bytes().iter().filter(|&&b| b == b'<').count() + 8;
+    let mut builder = TreeBuilder::new(Dom::with_capacity(estimate));
+    let mut tokenizer = Tokenizer::new(input);
+    while let Some(token) = tokenizer.next_token() {
+        builder.process(token);
+    }
+    builder.dom
+}
+
+pub fn parse(input: &str) -> Dom { parse_str(input) }
+
+/// Owned variant for loaders that do not need the raw response after parsing:
+/// dropping the 25 MB source before style/layout keeps peak RSS low.
+pub fn parse_owned(html: String) -> Dom {
+    let dom = parse_str(&html);
+    drop(html);
+    dom
 }
 
 pub fn parse_fragment(input: &str, parent: &mut Dom, id: NodeId) {

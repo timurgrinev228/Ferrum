@@ -314,7 +314,8 @@ fn load_page(client: &mut Client, url: &str, width: f32, height: f32, image_tx: 
     let response: Response = client.get(url).map_err(|e| e.to_string())?;
     let base = response.url.clone();
     let html = response.text();
-    let mut dom = ferrum_html::parse(&html);
+    drop(response);
+    let mut dom = ferrum_html::parse_owned(html);
 
     let mut sheets = Vec::new();
     for id in dom.query_selector_all("style") {

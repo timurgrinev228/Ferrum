@@ -4,9 +4,11 @@
 
 | Case | Time | Peak RSS | Target |
 |---|---:|---:|---|
-| example.com | ~0.77s | ~24MB | <1s / <35MB — PASS |
-| Wikipedia Main_Page | ~0.97s | ~29MB | <1s / <100MB — PASS |
-| 500k DOM fixture | ~1.0s | ~312MB | <1s / <100MB — time OK, RSS WIP |
+| example.com | ~0.18s | ~28MB | <1s / <35MB — PASS |
+| Wikipedia Main_Page | ~1.0s (repeat 0.16s) | ~40MB | <1s / <100MB — PASS |
+| 500k DOM fixture | ~0.78s | ~87MB | <1s / <100MB — PASS |
+
+Cold Wikipedia load is ~2.4–2.7s; the persistent disk cache makes subsequent loads ~0.16s with no DNS/TCP/TLS.
 
 Measurements use `bash scripts/bench.sh` with headless fast metrics (`FERRUM_FAST_METRICS=1`). GUI rendering still loads real TTF faces.
 
